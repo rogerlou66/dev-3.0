@@ -1,6 +1,7 @@
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import ActivityOverview from "../ActivityOverview";
+import { COORDINATOR_TITLE } from "../TaskRoleBand";
 import { I18nProvider } from "../../i18n";
 import type { Project, Task } from "../../../shared/types";
 import { getTaskTitle } from "../../../shared/types";
@@ -267,7 +268,7 @@ describe("ActivityOverview", () => {
 		expect(await screen.findByText("[ Operations ]")).toBeInTheDocument();
 		expect(screen.getByText("System")).toBeInTheDocument();
 		expect(screen.getByText("⌘0")).toBeInTheDocument();
-		expect(screen.getByText("Code-driven tasks · no git")).toBeInTheDocument();
+		expect(screen.getByText("Code-driven tasks · repo optional")).toBeInTheDocument();
 		// The synthetic on-disk path must never be shown to the user.
 		expect(screen.queryByText("/home/user/.dev3.0/ops/operations")).not.toBeInTheDocument();
 	});
@@ -807,6 +808,8 @@ describe("ActivityOverview row complete action", () => {
 		expect(mockedMove).toHaveBeenCalledWith(
 			expect.objectContaining({ newStatus: "completed", alwaysConfirm: true }),
 		);
+		// The Activity row asks in the centred modal; only the Active Tasks sidebar anchors it.
+		expect(mockedMove.mock.calls[0][0].anchor).toBeUndefined();
 		await waitFor(() => expect(screen.queryByTestId("activity-row-complete")).toBeNull());
 	});
 
@@ -1127,6 +1130,13 @@ describe("ActivityOverview — coordinator rows", () => {
 		expect(rows()[0].textContent).toContain("Agent is Working");
 		// Only the ordinary working task is left in the footer.
 		expect(screen.getByText("1 agent working")).toBeInTheDocument();
+	});
+
+	it("paints the coordinator row's title in the accent ink", async () => {
+		mockTasks([coordinator("c1", 10, "Run the migration", { status: "in-progress" })]);
+		renderActivityOverview();
+
+		expect((await screen.findByText("Run the migration")).className).toContain(COORDINATOR_TITLE);
 	});
 
 	it("lists a waiting coordinator once, above the ordinary attention rows, with no Complete check", async () => {

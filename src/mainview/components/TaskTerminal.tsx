@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type Dispatch, type ReactNode } from "react";
 import type { Task, Project, TaskSessionState } from "../../shared/types";
-import { getTaskTitle } from "../../shared/types";
+import { getTaskTitle, taskUsesWorktree } from "../../shared/types";
 import { getTaskOpenMode, taskClosedHomeRoute, type AppAction, type Route } from "../state";
 import { api } from "../rpc";
 import { debugLog } from "../debug-log";
@@ -31,6 +31,8 @@ import {
 	type ViewerSnapshot,
 } from "../../shared/native-terminal-stream";
 import { useNarrowViewport } from "../hooks/useNarrowViewport";
+import { useAgents } from "../hooks/useAgents";
+import ResumeAccountPicker, { savedResumeAccount } from "./ResumeAccountPicker";
 import { CAROUSEL_MAX_WIDTH } from "./MobileBoardCarousel";
 import { isElectrobun } from "../rpc";
 import { appendAndroidDraft, bindAndroidTerminal, isAndroidAppHost } from "../android-client-bridge";
@@ -104,6 +106,7 @@ function TaskTerminal({ projectId, taskId, tasks, projects, navigate, dispatch, 
 
 	// ── Tmux path state (unchanged) ────────────────────────────────────────────
 	const [ptyUrl, setPtyUrl] = useState<string | null>(null);
+	const [terminalGeneration, setTerminalGeneration] = useState(0);
 	const [nativeRole, setNativeRole] = useState<NativeStreamRole>("writer");
 	const [refusedAt, setRefusedAt] = useState(0);
 	const [refusedReason, setRefusedReason] = useState<NativeViewerStatus["refusedReason"]>(undefined);
@@ -118,6 +121,9 @@ function TaskTerminal({ projectId, taskId, tasks, projects, navigate, dispatch, 
 	const [termHandle, setTermHandle] = useState<TerminalHandle | null>(null);
 	const [error, setError] = useState<{ kind: ErrorKind; path: string } | null>(null);
 	const [recoverable, setRecoverable] = useState<TaskSessionState | null>(null);
+	// A per-resume account pick on the wake/recovery screen; undefined keeps the saved one.
+	const [resumeAccount, setResumeAccount] = useState<string | null | undefined>(undefined);
+	const agents = useAgents();
 	// The recovery offer came from hibernation, not from a session that died on
 	// its own: same two buttons, different wording, and waking is the explicit
 	// act that clears the flag.
@@ -242,7 +248,7 @@ function TaskTerminal({ projectId, taskId, tasks, projects, navigate, dispatch, 
 		try {
 			// Same criterion as the launch guard, or a folder without `.git` would
 			// offer Resume, fail, and offer Resume again.
-			const state = await api.request.checkWorktreeState({ path: worktreePath, requireGit: project?.kind !== "virtual" });
+			const state = await api.request.checkWorktreeState({ path: worktreePath, requireGit: !!project && !!task && taskUsesWorktree(project, task) });
 			setError({
 				kind: state === "present" ? "session-ended" : state === "unreadable" ? "worktree-unreadable" : "worktree-gone",
 				path: worktreePath,
@@ -353,10 +359,12 @@ function TaskTerminal({ projectId, taskId, tasks, projects, navigate, dispatch, 
 	// ── Fetch per-pane URLs when new panes appear ─────────────────────────────
 	useEffect(() => {
 		if (!nativePaneState) return;
+		let cancelled = false;
 		for (const pane of nativePaneState.panes) {
 			if (!paneUrls.has(pane.paneId)) {
 				api.request.getPanePtyUrl({ taskId, paneId: pane.paneId })
 					.then((result) => {
+						if (cancelled) return;
 						if ("gone" in result) {
 							markPaneGone(pane.paneId);
 							return;
@@ -368,10 +376,11 @@ function TaskTerminal({ projectId, taskId, tasks, projects, navigate, dispatch, 
 							return next;
 						});
 					})
-					.catch(() => markPaneGone(pane.paneId));
+					.catch(() => { if (!cancelled) markPaneGone(pane.paneId); });
 			}
 		}
-	}, [nativePaneState?.panes.map((p) => p.paneId).join(",")]);
+		return () => { cancelled = true; };
+	}, [nativePaneState?.panes.map((p) => p.paneId).join(","), terminalGeneration]);
 
 	// Which native pane this viewer types into. Computed here, above the native
 	// branch, because the focus effects below need it too.
@@ -387,8 +396,10 @@ function TaskTerminal({ projectId, taskId, tasks, projects, navigate, dispatch, 
 
 	// ── Someone asked for the keyboard ────────────────────────────────────────
 	useEffect(() => {
-		return subscribeTaskTerminalFocus(taskId, () => {
-			pendingFocusRef.current = { until: Date.now() + FOCUS_REQUEST_TTL_MS, awaitFreshPane: isNative };
+		return subscribeTaskTerminalFocus(taskId, ({ currentPane }) => {
+			// Handing the keyboard back after a viewer must not pop the on-screen keyboard.
+			if (currentPane && touchInput) return;
+			pendingFocusRef.current = { until: Date.now() + FOCUS_REQUEST_TTL_MS, awaitFreshPane: isNative && !currentPane };
 			setFocusRequestSeq((n) => n + 1);
 			// Do not wait out the poll interval for a pane that already exists on the
 			// server — ask now so the keystrokes have somewhere to land.
@@ -430,18 +441,20 @@ function TaskTerminal({ projectId, taskId, tasks, projects, navigate, dispatch, 
 		setHibernated(true);
 	}, [task?.hibernated, task?.sessionState]);
 
-	// `dev3 agent resume` brings the session back behind a recovery screen still on
-	// display; offering Resume again there would tear the fresh session down.
+	// A restart keeps the URL but replaces its terminal. Remount even a still-visible
+	// canvas: its old socket may have closed cleanly and will never reconnect itself.
 	useEffect(() => {
-		if (!recoverable && error?.kind !== "session-ended") return;
 		if (restarting) return;
 		function onResumed(e: Event) {
 			if ((e as CustomEvent<{ taskId: string }>).detail?.taskId !== taskId) return;
 			setRecoverable(null);
 			setHibernated(false);
 			setError(null);
+			setTerminalGeneration((generation) => generation + 1);
 			if (isNative) {
-				void fetchPaneState(taskId);
+				setGonePaneIds(new Set());
+				setPaneUrls(new Map());
+				void fetchPaneState(taskId).catch(() => { void classifyAndSetError(); });
 				return;
 			}
 			api.request.getPtyUrl({ taskId })
@@ -450,7 +463,7 @@ function TaskTerminal({ projectId, taskId, tasks, projects, navigate, dispatch, 
 		}
 		window.addEventListener("rpc:taskTerminalResumed", onResumed);
 		return () => window.removeEventListener("rpc:taskTerminalResumed", onResumed);
-	}, [taskId, recoverable, error?.kind, restarting, isNative]);
+	}, [taskId, restarting, isNative]);
 
 	// For getPtyUrl success + broken session: listen for ptyDied.
 	useEffect(() => {
@@ -486,6 +499,16 @@ function TaskTerminal({ projectId, taskId, tasks, projects, navigate, dispatch, 
 			revertOnFailure: false,
 			afterOptimistic: () => navigate(taskClosedHomeRoute(projectId, getTaskOpenMode())),
 		});
+	}
+
+	/** A restarted app has forgotten the session; ask for it again so the open view reconnects. */
+	async function reregisterTmuxSession(): Promise<boolean> {
+		const result = await api.request.getPtyUrl({ taskId });
+		if ("url" in result) return true;
+		setPtyUrl(null);
+		setRecoverable(result.sessionState);
+		setHibernated(result.hibernated === true);
+		return false;
 	}
 
 	async function handleRestart() {
@@ -531,16 +554,38 @@ function TaskTerminal({ projectId, taskId, tasks, projects, navigate, dispatch, 
 		}
 	}
 
+	async function showRecoveryIfOffered(): Promise<boolean> {
+		try {
+			const result = await api.request.getPtyUrl({ taskId });
+			if ("url" in result) {
+				if (isNative) await fetchPaneState(taskId);
+				else setPtyUrl(result.url);
+				return true;
+			}
+			setRecoverable(result.sessionState);
+			setHibernated(result.hibernated === true);
+			return true;
+		} catch {
+			return false;
+		}
+	}
+
 	async function handleResumeSession() {
+		const accountId = resumeAccount;
 		setRestarting(true);
 		setRecoverable(null);
 		setHibernated(false);
 		try {
-			const url = await api.request.resumeTask({ taskId });
-			setPtyUrl(url);
+			const url = await api.request.resumeTask({ taskId, ...(accountId !== undefined ? { accountId } : {}) });
+			setResumeAccount(undefined);
+			if (isNative) await fetchPaneState(taskId);
+			else setPtyUrl(url);
 		} catch (err) {
 			console.error("[TaskTerminal] Resume session failed:", err);
 			toast.error(err instanceof Error ? err.message : String(err));
+			// A refused account choice launched nothing, so the server still offers the same
+			// screen; any later failure is classified like a resume without one.
+			if (accountId !== undefined && await showRecoveryIfOffered()) return;
 			await classifyAndSetError();
 		} finally {
 			setRestarting(false);
@@ -756,6 +801,15 @@ function TaskTerminal({ projectId, taskId, tasks, projects, navigate, dispatch, 
 					<p className="text-fg-3 text-sm">
 						{hibernated ? t("terminal.hibernatedDesc") : t("terminal.recoveryDesc")}
 					</p>
+					{canResume && (
+						<ResumeAccountPicker
+							panes={recoverable.panes}
+							agents={agents}
+							value={resumeAccount !== undefined ? resumeAccount : savedResumeAccount(recoverable.panes, task?.accountId)}
+							onChange={setResumeAccount}
+							projectId={project?.id}
+						/>
+					)}
 					<div className="space-y-3 pt-2">
 						<div className="flex gap-3">
 							{canResume && (
@@ -988,6 +1042,7 @@ function TaskTerminal({ projectId, taskId, tasks, projects, navigate, dispatch, 
 				<div className="h-full w-full flex flex-col overflow-hidden">
 					{url ? (
 						<TerminalView
+							key={terminalGeneration}
 							ptyUrl={url}
 							taskId={taskId}
 							projectId={projectId}
@@ -1023,7 +1078,7 @@ function TaskTerminal({ projectId, taskId, tasks, projects, navigate, dispatch, 
 			const activePaneUrl = focusPaneId ? paneUrls.get(focusPaneId) : undefined;
 			const nativeTerminalArea = activePaneUrl ? (
 				<TerminalView
-					key={focusPaneId}
+					key={`${focusPaneId}:${terminalGeneration}`}
 					ptyUrl={activePaneUrl}
 					taskId={taskId}
 					projectId={projectId}
@@ -1204,6 +1259,7 @@ function TaskTerminal({ projectId, taskId, tasks, projects, navigate, dispatch, 
 
 	const terminalArea = ptyUrl ? (
 		<TerminalView
+			key={terminalGeneration}
 			ptyUrl={ptyUrl}
 			taskId={taskId}
 			projectId={projectId}
@@ -1212,6 +1268,7 @@ function TaskTerminal({ projectId, taskId, tasks, projects, navigate, dispatch, 
 				consumePendingFocus(handle);
 			}}
 			onNativeStatus={handleNativeStatus}
+			onSessionUnknown={reregisterTmuxSession}
 			touchComposeMode={touchInput && !rawMode}
 			onScrolledIntoHistory={scrollSignalFor(TMUX_VIEW)}
 		/>

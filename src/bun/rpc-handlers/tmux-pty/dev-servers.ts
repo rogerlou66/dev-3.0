@@ -24,6 +24,7 @@ import { resetDevServerLog } from "../../dev-server-log";
 import { devServerLogPath, DEV_SERVER_LOG_SINK_VERB } from "../../../shared/dev-server-log";
 import { dev3CliExecutable } from "../../task-pane-runs";
 import { resolveOperationalProjectConfig } from "../settings-config";
+import { rootProjectFor } from "../../ops-worktree";
 
 export const devViewerPaneIds = new Map<string, string>();
 
@@ -64,7 +65,7 @@ interface DevServerContext {
 async function loadDevServerContext(projectId: string, taskId: string): Promise<DevServerContext> {
 	const project = await data.getProject(projectId);
 	const task = await data.getTask(project, taskId);
-	const resolved = await resolveOperationalProjectConfig(project, task.worktreePath ?? undefined, {
+	const resolved = await resolveOperationalProjectConfig(rootProjectFor(project, task), task.worktreePath ?? undefined, {
 		foreignCode: task.foreignCode,
 	});
 	return {
@@ -765,7 +766,7 @@ async function startOneDevServer(
 	opId?: string,
 ): Promise<void> {
 	const { task, project, native, socket } = ctx;
-	const worktreePath = assertTaskWorkspacePresent(project, task.worktreePath);
+	const worktreePath = assertTaskWorkspacePresent(project, task.worktreePath, task);
 	// Never trust the caller: `devServer.start` is reachable from the CLI, the
 	// renderer, and any other socket client, and only the CLI validates.
 	const callerEnv = sanitizeDevServerEnv(env);
@@ -840,7 +841,7 @@ async function startOneDevServer(
 			callerEnv,
 			// Same workspace env the setup/cleanup hooks get, so a devScript can
 			// reference root-resolved hooks ("$DEV3_PROJECT_PATH/...") too.
-			buildTaskLifecycleEnv(project, task, worktreePath),
+			buildTaskLifecycleEnv(rootProjectFor(project, task), task, worktreePath),
 			positional.length > 0 ? portPool.buildPortEnv(positional) : {},
 			// EVERY server gets EVERY named port of the task: that is what lets the
 			// back office call the API without anyone wiring ports by hand.
@@ -849,7 +850,8 @@ async function startOneDevServer(
 		],
 		tmuxDetachCommand,
 	});
-	await writeLaunchScript(devScriptPath, wrappedScript);
+	// Private: the wrapper exports the caller's `--env` values verbatim.
+	await writeLaunchScript(devScriptPath, wrappedScript, { private: true });
 
 	const cwd = server.cwd ? `${worktreePath}/${server.cwd}` : worktreePath;
 	const paneEnv = { DEV3_TASK_ID: task.id, DEV3_WORKTREE_ROOT: worktreePath, DEV3_DEV_SERVER: server.name };
@@ -976,7 +978,9 @@ function devServerPaneTitle(server: ResolvedDevServer): string {
 }
 
 export async function checkDevServer(params: { taskId: string; projectId: string; opId?: string; server?: string }): Promise<{ running: boolean }> {
-	log.info("→ checkDevServer", params);
+	// The board polls this for every visible task; only an operation's own check is worth INFO.
+	const trace = params.opId ? log.info : log.debug;
+	trace("→ checkDevServer", params);
 	try {
 		const ctx = await loadDevServerContext(params.projectId, params.taskId);
 		// Without a name this answers for the TASK: any server up is "running",
@@ -991,7 +995,7 @@ export async function checkDevServer(params: { taskId: string; projectId: string
 		for (const name of names) {
 			if (await isDevServerRunning(ctx.task, ctx.socket, name)) { running = true; break; }
 		}
-		log.info("← checkDevServer", { taskId: params.taskId, ...(params.opId ? { opId: params.opId } : {}), running });
+		trace("← checkDevServer", { taskId: params.taskId, ...(params.opId ? { opId: params.opId } : {}), running });
 		return { running };
 	} catch {
 		return { running: false };
@@ -1122,10 +1126,10 @@ export async function restartDevServer(params: { taskId: string; projectId: stri
 }
 
 export async function getDevServerStatus(params: { taskId: string; projectId: string }): Promise<DevServerStatus> {
-	log.info("→ getDevServerStatus", params);
+	log.debug("→ getDevServerStatus", params);
 	const ctx = await loadDevServerContext(params.projectId, params.taskId);
 	const status = await buildDevServerStatus(ctx);
-	log.info("← getDevServerStatus", {
+	log.debug("← getDevServerStatus", {
 		running: status.running,
 		servers: status.servers.map((entry) => `${entry.name}:${entry.running ? "up" : "down"}`),
 	});

@@ -11,6 +11,7 @@ export const claudeAdapter: AgentAdapter = {
 	supportsResume: true,
 	supportsPreAssignedSessionId: true,
 	skillBody: CLAUDE_SKILL_BODY,
+	skillFamily: "claude",
 	trustKinds: ["claude"],
 
 	launchArgs(baseCmd, config, ctx, options) {
@@ -57,7 +58,7 @@ export const claudeAdapter: AgentAdapter = {
 			if (options?.systemPromptFile) {
 				args.push("--append-system-prompt-file", quoteIfUnsafe(options.systemPromptFile));
 			} else {
-				args.push("--append-system-prompt", shellEscape(CLAUDE_SKILL_BODY));
+				args.push("--append-system-prompt", shellEscape(options?.protocolBody ?? CLAUDE_SKILL_BODY));
 			}
 		}
 

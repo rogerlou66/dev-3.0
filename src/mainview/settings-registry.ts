@@ -44,6 +44,11 @@ export const SETTINGS_CATEGORIES = [
 		descriptionKey: "settings.categoryModelsDesc",
 	},
 	{
+		id: "extensions",
+		labelKey: "settings.categoryExtensions",
+		descriptionKey: "settings.categoryExtensionsDesc",
+	},
+	{
 		id: "workspace",
 		labelKey: "settings.categoryWorkspace",
 		descriptionKey: "settings.categoryWorkspaceDesc",
@@ -242,12 +247,21 @@ export const SETTINGS_ENTRIES = [
 		storage: "global",
 	},
 	{
-		id: "task-needs-you-sound",
+		id: "task-questions-sound",
 		category: "notifications",
-		titleKey: "settings.taskNeedsYouSound",
-		descriptionKey: "settings.taskNeedsYouSoundDesc",
-		anchor: "task-needs-you-sound",
-		globalField: "playSoundOnTaskNeedsYou",
+		titleKey: "settings.taskQuestionsSound",
+		descriptionKey: "settings.taskQuestionsSoundDesc",
+		anchor: "task-questions-sound",
+		globalField: "playSoundOnTaskQuestions",
+		storage: "global",
+	},
+	{
+		id: "task-review-sound",
+		category: "notifications",
+		titleKey: "settings.taskReviewSound",
+		descriptionKey: "settings.taskReviewSoundDesc",
+		anchor: "task-review-sound",
+		globalField: "playSoundOnTaskReview",
 		storage: "global",
 	},
 	{
@@ -443,6 +457,14 @@ export const SETTINGS_ENTRIES = [
 		storage: "global",
 	},
 	{
+		id: "project-claude-folder",
+		category: "agents",
+		titleKey: "settings.projectClaudeFolder",
+		descriptionKey: "settings.projectClaudeFolderDesc",
+		anchor: "project-claude-folder",
+		storage: "global",
+	},
+	{
 		id: "agent-env-defaults",
 		category: "agents",
 		titleKey: "settings.agentEnvDefaults",
@@ -450,6 +472,14 @@ export const SETTINGS_ENTRIES = [
 		anchor: "agent-env-defaults",
 		globalField: "agentEnvDefaults",
 		storage: "global",
+	},
+	{
+		id: "claude-mods",
+		category: "agents",
+		titleKey: "settings.claudeMods",
+		descriptionKey: "settings.claudeModsDesc",
+		anchor: "claude-mods",
+		storage: "surface",
 	},
 	{
 		id: "agent-accounts",
@@ -594,6 +624,15 @@ export const SETTINGS_ENTRIES = [
 		storage: "global",
 	},
 	{
+		id: "lean-agent-protocol",
+		category: "agents",
+		titleKey: "settings.leanAgentProtocol",
+		descriptionKey: "settings.leanAgentProtocolDesc",
+		anchor: "lean-agent-protocol",
+		globalField: "leanAgentProtocol",
+		storage: "global",
+	},
+	{
 		id: "auto-cleanup-task-history",
 		category: "system",
 		titleKey: "settings.autoCleanupTaskHistory",
@@ -625,6 +664,30 @@ export const SETTINGS_ENTRIES = [
 		descriptionKey: "catalog.sectionDesc",
 		anchor: "model-catalog",
 		storage: "surface",
+	},
+	{
+		id: "extensions-kill-switch",
+		category: "extensions",
+		titleKey: "extensions.killSwitch",
+		descriptionKey: "extensions.killSwitchDesc",
+		anchor: "extensions-kill-switch",
+		storage: "sidecar",
+	},
+	{
+		id: "board-view-builtins",
+		category: "extensions",
+		titleKey: "extensions.builtinsTitle",
+		descriptionKey: "extensions.builtinsDesc",
+		anchor: "board-view-builtins",
+		storage: "sidecar",
+	},
+	{
+		id: "extensions-installed",
+		category: "extensions",
+		titleKey: "extensions.installedTitle",
+		descriptionKey: "extensions.installedDesc",
+		anchor: "extensions-installed",
+		storage: "sidecar",
 	},
 	{
 		id: "token-saving-proxy",
@@ -700,11 +763,14 @@ export const SETTINGS_GLOBAL_FIELD_EXCLUSIONS = [
 	"customBinaryPaths",
 	"agentBinaryPaths",
 	"agentCustomBinaryPaths",
+	"strictAgentCustomBinaryPaths",
 	"importShellEnv",
 	"agentsLayoutRevision",
 	"favorites",
 	// Written by the account surfaces' "Auto (balanced)" default row, not a settings control.
 	"autoAccountDefault",
+	// Written by the accounts section's per-login Auto switch, not a settings control.
+	"autoAccountExclusions",
 	// One-way discovery flag for the header's `?`, set by opening help mode — not
 	// a preference and deliberately not user-resettable.
 	"helpModeDiscovered",
@@ -722,6 +788,8 @@ export const SETTINGS_GLOBAL_FIELD_EXCLUSIONS = [
 	"shellPromptCustom",
 	// The Add Project dialog's auto-configure switch, remembered where it is flipped.
 	"autoConfigureNewProjects",
+	// The Add Project dialog's in-project storage switch, remembered where it is flipped.
+	"newProjectsStoreInProject",
 	// Edited inside the artifact-template entry, which is registered by `artifactTemplate`.
 	"artifactTemplatePath",
 ] as const satisfies readonly (keyof GlobalSettings)[];
@@ -739,9 +807,11 @@ export const GLOBAL_SETTINGS_FIELDS = [
 	"staticAccessCode",
 	"cloneBaseDirectory",
 	"autoConfigureNewProjects",
+	"newProjectsStoreInProject",
 	"customBinaryPaths",
 	"agentBinaryPaths",
 	"agentCustomBinaryPaths",
+	"strictAgentCustomBinaryPaths",
 	"experimentalTerminalBidi",
 	"hiddenControls",
 	"personalHiddenControls",
@@ -751,7 +821,8 @@ export const GLOBAL_SETTINGS_FIELDS = [
 	"freezeDiagnosticsEnabled",
 	"agentTrafficExperiment",
 	"playSoundOnTaskComplete",
-	"playSoundOnTaskNeedsYou",
+	"playSoundOnTaskQuestions",
+	"playSoundOnTaskReview",
 	"externalApps",
 	"tipsDisabled",
 	"helpModeDiscovered",
@@ -765,6 +836,7 @@ export const GLOBAL_SETTINGS_FIELDS = [
 	"preventSleepWhileRunning",
 	"skipQuitDialog",
 	"autoCleanupTaskHistory",
+	"leanAgentProtocol",
 	"importShellEnv",
 	"agentEnvDefaults",
 	"terminalShell",
@@ -776,6 +848,7 @@ export const GLOBAL_SETTINGS_FIELDS = [
 	"focusMode",
 	"agentRateLimitTracking",
 	"autoAccountDefault",
+	"autoAccountExclusions",
 	"watchByDefault",
 	"suggestCompletingTasksAfterMerge",
 	"agentLaunchAutoApproveMinutes",

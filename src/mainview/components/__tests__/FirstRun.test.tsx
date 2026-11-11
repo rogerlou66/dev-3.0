@@ -10,7 +10,7 @@
 import { render, screen, waitFor } from "@testing-library/react";
 import ActivityOverview from "../ActivityOverview";
 import GlobalHeader from "../GlobalHeader";
-import KanbanColumn from "../KanbanColumn";
+import KanbanColumn from "../../board-views/kanban/KanbanColumn";
 import { I18nProvider } from "../../i18n";
 import { api } from "../../rpc";
 import type { HarnessReadinessReport, Project } from "../../../shared/types";
@@ -51,7 +51,7 @@ vi.mock("../../utils/moveTaskToStatus", () => ({ moveTaskToStatus: vi.fn(async (
 vi.mock("../../utils/confirmTaskCompletion", () => ({ confirmTaskCompletion: vi.fn().mockResolvedValue(true) }));
 vi.mock("../../utils/ansi-to-html", () => ({ ansiToHtml: vi.fn((s: string) => s) }));
 vi.mock("../TaskDetailModal", () => ({ default: () => null }));
-vi.mock("../LabelPicker", () => ({ default: () => null }));
+vi.mock("../LabelPicker", () => ({ default: () => null, LabelPickerPanel: () => null }));
 
 // happy-dom defaults to 1024px, which trips both the compact-column mode and the
 // header's compact breakpoint and hides the chrome these tests assert on.
@@ -252,23 +252,14 @@ function renderColumn(overrides: { status?: "todo" | "in-progress"; boardEmpty?:
 				status={status}
 				label={status === "todo" ? "To Do" : "Agent is Working"}
 				tasks={[]}
-				project={gitProject}
-				dispatch={vi.fn()}
-				navigate={vi.fn()}
+				TaskCard={() => null}
 				onAddTask={vi.fn()}
-				agents={[]}
-				onLaunchVariants={vi.fn()}
-				onAddAttempts={vi.fn()}
 				onTaskDrop={vi.fn()}
 				dragFromStatus={null}
 				dragFromCustomColumnId={null}
 				onDragStart={vi.fn()}
-				bellCounts={new Map()}
-				taskPorts={new Map()}
-				taskDevServers={new Map()}
 				movingTaskIds={new Set()}
 				onSetMoving={vi.fn()}
-				siblingMap={new Map()}
 				boardEmpty={overrides.boardEmpty}
 			/>
 		</I18nProvider>,

@@ -1,3 +1,5 @@
+import { parseRefUri } from "../shared/task-refs";
+import { activateTaskPrRef } from "./task-ref-open";
 import type { TFunction } from "./i18n";
 import { api, isElectrobun } from "./rpc";
 import { toast } from "./toast";
@@ -77,6 +79,10 @@ export interface Osc8ActivateContext {
  * new-window intercept forwards nothing but http(s) anyway.
  */
 export async function activateOsc8Uri(uri: string, ctx: Osc8ActivateContext): Promise<void> {
+	if (parseRefUri(uri)) {
+		await activateTaskPrRef(uri, { t: ctx.t, taskId: ctx.taskId, contextProjectId: ctx.projectId });
+		return;
+	}
 	const { t, taskId, projectId } = ctx;
 	const file = fileUriToLocalPath(uri);
 	if (!file) {

@@ -240,14 +240,59 @@ describe("saveSettings", () => {
 	});
 
 	// Opt-in: an install that never chose must stay silent on every agent turn.
-	it("defaults the needs-you chime to off and stores only an explicit opt-in", async () => {
-		expect((await loadSettings()).playSoundOnTaskNeedsYou).toBeUndefined();
+	it("defaults both needs-you chimes to off and keeps an explicit choice", async () => {
+		const loaded = await loadSettings();
+		expect(loaded.playSoundOnTaskQuestions).toBeUndefined();
+		expect(loaded.playSoundOnTaskReview).toBeUndefined();
 
-		writeFileSync(settingsPath, JSON.stringify(makeSettings({ playSoundOnTaskNeedsYou: true }), null, 2), "utf-8");
-		expect((await loadSettings()).playSoundOnTaskNeedsYou).toBe(true);
+		writeFileSync(settingsPath, JSON.stringify(makeSettings({ playSoundOnTaskQuestions: true, playSoundOnTaskReview: false }), null, 2), "utf-8");
+		const split = await loadSettings();
+		expect(split.playSoundOnTaskQuestions).toBe(true);
+		expect(split.playSoundOnTaskReview).toBe(false);
+	});
 
-		writeFileSync(settingsPath, JSON.stringify(makeSettings({ playSoundOnTaskNeedsYou: false }), null, 2), "utf-8");
-		expect((await loadSettings()).playSoundOnTaskNeedsYou).toBeUndefined();
+	// An older co-installed build reads only the legacy key, and must never chime more than the split asks.
+	it("writes the legacy needs-you key as on only while both new toggles are on", async () => {
+		vi.spyOn(Bun, "write").mockImplementation(async (target, data) => {
+			writeFileSync(String(target), String(data), "utf-8");
+			return 0;
+		});
+		const legacyOnDisk = async (s: Partial<GlobalSettings>) => {
+			await saveSettings(makeSettings(s));
+			return JSON.parse(readFileSync(settingsPath, "utf-8")).playSoundOnTaskNeedsYou;
+		};
+
+		expect(await legacyOnDisk({ playSoundOnTaskQuestions: true, playSoundOnTaskReview: true })).toBe(true);
+		expect(await legacyOnDisk({ playSoundOnTaskQuestions: true, playSoundOnTaskReview: false })).toBe(false);
+		expect(await legacyOnDisk({})).toBe(false);
+
+		// The written legacy value never overrides the toggles it was derived from.
+		await saveSettings(makeSettings({ playSoundOnTaskQuestions: true, playSoundOnTaskReview: false }));
+		const loaded = await loadSettings();
+		expect(loaded.playSoundOnTaskQuestions).toBe(true);
+		expect(loaded.playSoundOnTaskReview).toBe(false);
+	});
+
+	it("migrates the legacy needs-you toggle into both new toggles", async () => {
+		const write = (s: Record<string, unknown>) =>
+			writeFileSync(settingsPath, JSON.stringify(makeSettings(s as Partial<GlobalSettings>), null, 2), "utf-8");
+
+		write({ playSoundOnTaskNeedsYou: true });
+		const on = await loadSettings();
+		expect(on.playSoundOnTaskQuestions).toBe(true);
+		expect(on.playSoundOnTaskReview).toBe(true);
+		expect(on).not.toHaveProperty("playSoundOnTaskNeedsYou");
+
+		write({ playSoundOnTaskNeedsYou: false });
+		const off = await loadSettings();
+		expect(off.playSoundOnTaskQuestions).toBeUndefined();
+		expect(off.playSoundOnTaskReview).toBeUndefined();
+
+		// A choice made on the new toggles wins over the legacy value.
+		write({ playSoundOnTaskNeedsYou: true, playSoundOnTaskReview: false });
+		const chosen = await loadSettings();
+		expect(chosen.playSoundOnTaskQuestions).toBe(true);
+		expect(chosen.playSoundOnTaskReview).toBe(false);
 	});
 
 	// The dev3 template is the default, so only the two other modes are stored.
@@ -420,9 +465,11 @@ describe("saveSettings", () => {
 			resolvedTheme: "light",
 			cloneBaseDirectory: "/tmp/clones",
 			autoConfigureNewProjects: true,
+			newProjectsStoreInProject: true,
 			customBinaryPaths: { git: "/usr/bin/git" },
 			agentBinaryPaths: { "builtin-codex": "/usr/bin/codex" },
 			agentCustomBinaryPaths: { "builtin-codex": "/opt/wrappers/codex-wrapper" },
+			strictAgentCustomBinaryPaths: { "builtin-codex": "/opt/wrappers/codex-wrapper" },
 			keyboardShortcuts: { "go-to-project": { primary: "Mod+KeyJ", alias: null } },
 			experimentalTerminalBidi: true,
 			hiddenControls: ["bug-hunters", "stats-nav"],
@@ -432,12 +479,14 @@ describe("saveSettings", () => {
 			experimentalAgentTraffic: true,
 			freezeDiagnosticsEnabled: true,
 			autoCleanupTaskHistory: false,
+			leanAgentProtocol: true,
 			agentTrafficExperiment: "1",
 			lowBatteryEnabled: true,
 			lowBatteryDisabled: true,
 			lowBatteryAnnounced: true,
 			playSoundOnTaskComplete: false,
-			playSoundOnTaskNeedsYou: true,
+			playSoundOnTaskQuestions: true,
+			playSoundOnTaskReview: true,
 			externalApps: [{ id: "x", name: "X", macAppName: "X" }],
 			tipsDisabled: true,
 			helpModeDiscovered: true,
@@ -452,6 +501,7 @@ describe("saveSettings", () => {
 			focusMode: true,
 			agentRateLimitTracking: false,
 			autoAccountDefault: { claude: true },
+			autoAccountExclusions: ["system:claude"],
 			watchByDefault: true,
 			suggestCompletingTasksAfterMerge: false,
 			prOriginTaskLink: false,
@@ -517,8 +567,58 @@ describe("saveSettings", () => {
 		await saveSettings(makeSettings({ defaultAgentId: "builtin-codex" }));
 
 		expect(existsSync(settingsPath)).toBe(true);
-		expect(JSON.parse(readFileSync(settingsPath, "utf-8"))).toEqual(
-			makeSettings({ defaultAgentId: "builtin-codex" }),
-		);
+		expect(JSON.parse(readFileSync(settingsPath, "utf-8"))).toEqual({
+			...makeSettings({ defaultAgentId: "builtin-codex" }),
+			playSoundOnTaskNeedsYou: false,
+		});
+	});
+});
+
+describe("app-wide Auto exclusions survive an older build's save", () => {
+	const settingsPath = join(TEST_HOME, "settings.json");
+	const sidecarPath = join(TEST_HOME, "auto-account-exclusions.json");
+
+	beforeEach(() => {
+		rmSync(TEST_HOME, { recursive: true, force: true });
+		mkdirSync(TEST_HOME, { recursive: true });
+		vi.spyOn(Bun, "write").mockImplementation(async (target, data) => {
+			writeFileSync(String(target), String(data), "utf-8");
+			return 0;
+		});
+	});
+
+	afterEach(() => {
+		vi.restoreAllMocks();
+		rmSync(TEST_HOME, { recursive: true, force: true });
+	});
+
+	it("keeps them when an older build rewrites settings.json without the key", async () => {
+		await saveSettings(makeSettings({ autoAccountExclusions: ["system:claude", "cl-1"] }));
+		expect(JSON.parse(readFileSync(sidecarPath, "utf-8"))).toEqual({ version: 1, keys: ["system:claude", "cl-1"] });
+		// What an older build's whitelist loader writes back on startup.
+		const onDisk = JSON.parse(readFileSync(settingsPath, "utf-8"));
+		delete onDisk.autoAccountExclusions;
+		writeFileSync(settingsPath, JSON.stringify(onDisk));
+		expect((await loadSettings()).autoAccountExclusions).toEqual(["system:claude", "cl-1"]);
+		expect(loadSettingsSync().autoAccountExclusions).toEqual(["system:claude", "cl-1"]);
+	});
+
+	it("a cleared list stays cleared even while settings.json still carries a stale copy", async () => {
+		await saveSettings(makeSettings({ autoAccountExclusions: ["cl-1"] }));
+		await saveSettings(makeSettings({ autoAccountExclusions: undefined }));
+		writeFileSync(settingsPath, JSON.stringify({ ...JSON.parse(readFileSync(settingsPath, "utf-8")), autoAccountExclusions: ["cl-1"] }));
+		expect((await loadSettings()).autoAccountExclusions).toBeUndefined();
+	});
+
+	it("reads the settings.json copy when there is no sidecar yet, or one of an unknown version", async () => {
+		writeFileSync(settingsPath, JSON.stringify(makeSettings({ autoAccountExclusions: ["system:codex"] })));
+		expect((await loadSettings()).autoAccountExclusions).toEqual(["system:codex"]);
+		writeFileSync(sidecarPath, JSON.stringify({ version: 2, keys: [] }));
+		expect((await loadSettings()).autoAccountExclusions).toEqual(["system:codex"]);
+	});
+
+	it("keeps the settings.json copy for builds that read it but predate the sidecar", async () => {
+		await saveSettings(makeSettings({ autoAccountExclusions: ["cl-1"] }));
+		expect(JSON.parse(readFileSync(settingsPath, "utf-8")).autoAccountExclusions).toEqual(["cl-1"]);
 	});
 });

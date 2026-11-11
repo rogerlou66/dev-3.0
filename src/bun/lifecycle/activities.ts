@@ -2,13 +2,12 @@ import { isDeepStrictEqual } from "node:util";
 import type {
 	PRCIStatus,
 	PRInfo,
-	PRMergeState,
 	Project,
 	RefreshTaskPrStatusResult,
 	Task,
 	TaskPRStatusCache,
 } from "../../shared/types";
-import { resolveTaskCompareBaseBranch, taskCompletesManually } from "../../shared/types";
+import { resolveTaskCompareBaseBranch, taskCompletesManually, taskUsesWorktree } from "../../shared/types";
 import { savedPrMergedFromBranch } from "../../shared/task-pull-requests";
 import * as data from "../data";
 import * as git from "../git";
@@ -33,12 +32,9 @@ import {
 import { getMergeCompletionFingerprint } from "./merge-fingerprint";
 import {
 	computeSignalKey,
-	mapReviewDecision,
 	normalizeChecks,
-	parseAutoMergeEnabled,
-	parseReviewDecision,
+	prSummaryStatus,
 	reasonForSignal,
-	rollupCiStatus,
 } from "../rpc-handlers/pr-status";
 import {
 	dispatchLifecycleEvent,
@@ -130,16 +126,23 @@ export async function dismissMergeCompletionPrompt(params: { taskId: string; pro
 }
 
 let mergePollerInterval: ReturnType<typeof setInterval> | null = null;
+let mergeTickRunning = false;
 
 export function startMergeDetectionPoller(): void {
 	stopMergeDetectionPoller();
 	const POLL_INTERVAL = MERGE_POLL_INTERVAL_MS;
 
 	mergePollerInterval = setInterval(async () => {
+		// A tick still waiting on git must not be joined by another: each one would
+		// re-run the same still-due tasks and fork their git again (#2153).
+		if (mergeTickRunning) return;
+		mergeTickRunning = true;
 		try {
 			await checkMergedBranches();
 		} catch (err) {
 			log.error("Merge detection poller error", { error: String(err) });
+		} finally {
+			mergeTickRunning = false;
 		}
 	}, POLL_INTERVAL);
 
@@ -315,6 +318,7 @@ export function _resetMergePollerState(): void {
 		delete runtime.mergeNextDue;
 	});
 	mergeLastTickAt = 0;
+	mergeTickRunning = false;
 	scheduleRandom = Math.random;
 }
 
@@ -596,19 +600,7 @@ export async function reportTaskPrStatus(
 	const prUrl = typeof pr.url === "string" ? pr.url : task.prUrl ?? null;
 	if (prNumber === null) throw new Error("PR status is missing its number");
 
-	const ciStatus = rollupCiStatus(pr.statusCheckRollup);
-	const reviewDecision = parseReviewDecision(pr.reviewDecision);
-	const reviewState = mapReviewDecision(pr.reviewDecision);
-	const checks = normalizeChecks(pr.statusCheckRollup);
-	const unresolvedCount = pr.unresolvedCount;
-	const mergeState: PRMergeState = {
-		mergeable: typeof pr.mergeable === "string" ? pr.mergeable.toUpperCase() : null,
-		status: typeof pr.mergeStateStatus === "string" ? pr.mergeStateStatus.toUpperCase() : null,
-		state: typeof pr.state === "string" ? pr.state.toUpperCase() : null,
-	};
-	const prTitle = typeof pr.title === "string" ? pr.title : null;
-	const isDraft = typeof pr.isDraft === "boolean" ? pr.isDraft : null;
-	const autoMergeEnabled = parseAutoMergeEnabled(pr.autoMergeRequest);
+	const { ciStatus, reviewDecision, reviewState, checks, unresolvedCount, mergeState, prTitle, isDraft, autoMergeEnabled } = prSummaryStatus(pr);
 
 	const freshStatus: FreshPRStatus = {
 		number: prNumber,
@@ -825,7 +817,7 @@ export async function refreshTaskPrStatus(params: { taskId: string; projectId: s
 	if (!getPushMessage()) return { outcome: "skipped" };
 	const project = await data.getProject(params.projectId);
 	const task = await data.getTask(project, params.taskId);
-	if (project.kind === "virtual" || !task.worktreePath || TERMINAL_TASK_STATUSES.has(task.status)) return { outcome: "skipped" };
+	if (!taskUsesWorktree(project, task) || !task.worktreePath || TERMINAL_TASK_STATUSES.has(task.status)) return { outcome: "skipped" };
 	const settings = await loadSettings();
 	const suggestCompletion = settings.suggestCompletingTasksAfterMerge !== false;
 	const result = await pollTaskPrStatus(project, task, suggestCompletion, params.force !== false);

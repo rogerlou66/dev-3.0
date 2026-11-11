@@ -48,6 +48,7 @@ export const cursorAdapter: AgentAdapter = {
 	// --resume <uuid> creates the thread if missing, so a pre-assigned id works.
 	supportsPreAssignedSessionId: true,
 	skillBody: GENERIC_SKILL_BODY,
+	skillFamily: "generic",
 	trustKinds: ["claude"],
 	// Cursor bakes effort into the slug and `--list-models` lists only some tiers,
 	// so compare on the base family (see cursorModelBase) rather than exact slug.
@@ -85,7 +86,7 @@ export const cursorAdapter: AgentAdapter = {
 			let prompt = buildTaskPrompt(config?.appendPrompt, ctx);
 			// Cursor delivers the generic lifecycle protocol through the task prompt.
 			// Empty/scratch launches open an interactive window instead.
-			if (prompt) prompt = `${prompt}\n\n${GENERIC_SKILL_BODY}`;
+			if (prompt) prompt = `${prompt}\n\n${options?.protocolBody ?? GENERIC_SKILL_BODY}`;
 			if (prompt) args.push("--", shellEscape(prompt));
 		}
 

@@ -2,7 +2,7 @@
 
 Feature compatibility across supported AI coding agents.
 
-Last updated: 2026-10-26
+Last updated: 2026-11-03
 
 > **This matrix is now an interface, not prose.** The per-agent launch/trust/
 > hooks/skill differences live behind one `AgentAdapter` per agent
@@ -24,15 +24,19 @@ Last updated: 2026-10-26
 
 | Agent | CLI binary | Skill directories |
 |-------|-----------|-------------------|
-| Claude Code | `claude` | `~/.claude/skills/dev3/`, `~/.claude/skills/dev3-project-config/`, `~/.claude/skills/dev3-tmux/`, `~/.claude/skills/dev3-bug-hunter/`, `~/.claude/skills/ask-dev3/`, `~/.claude/skills/dev3-artifact/`, `~/.claude/skills/dev3-share-artifact/`, `~/.claude/skills/dev3-coordinator/` |
-| Cursor Agent | `agent` | `~/.cursor/skills/dev3/`, `~/.cursor/skills/dev3-project-config/`, `~/.cursor/skills/dev3-tmux/`, `~/.cursor/skills/dev3-bug-hunter/`, `~/.cursor/skills/ask-dev3/`, `~/.cursor/skills/dev3-artifact/`, `~/.cursor/skills/dev3-share-artifact/`, `~/.cursor/skills/dev3-coordinator/` |
-| Codex | `codex` | `~/.codex/skills/dev3/`, `~/.codex/skills/dev3-project-config/`, `~/.codex/skills/dev3-tmux/`, `~/.codex/skills/dev3-bug-hunter/`, `~/.codex/skills/ask-dev3/`, `~/.codex/skills/dev3-artifact/`, `~/.codex/skills/dev3-share-artifact/`, `~/.codex/skills/dev3-coordinator/` |
-| Gemini CLI | `gemini` | `~/.agents/skills/dev3/`, `~/.agents/skills/dev3-project-config/`, `~/.agents/skills/dev3-tmux/`, `~/.agents/skills/dev3-bug-hunter/`, `~/.agents/skills/ask-dev3/`, `~/.agents/skills/dev3-artifact/`, `~/.agents/skills/dev3-share-artifact/`, `~/.agents/skills/dev3-coordinator/` |
-| GitHub Copilot CLI | `copilot` | `~/.agents/skills/dev3/`, `~/.agents/skills/dev3-project-config/`, `~/.agents/skills/dev3-tmux/`, `~/.agents/skills/dev3-bug-hunter/`, `~/.agents/skills/ask-dev3/`, `~/.agents/skills/dev3-artifact/`, `~/.agents/skills/dev3-share-artifact/`, `~/.agents/skills/dev3-coordinator/` |
-| Antigravity CLI | `agy` | `~/.gemini/config/skills/dev3/`, `~/.gemini/config/skills/dev3-project-config/`, `~/.gemini/config/skills/dev3-tmux/`, `~/.gemini/config/skills/dev3-bug-hunter/`, `~/.gemini/config/skills/ask-dev3/`, `~/.gemini/config/skills/dev3-artifact/`, `~/.gemini/config/skills/dev3-share-artifact/`, `~/.gemini/config/skills/dev3-coordinator/` |
-| OpenCode | — | `~/.opencode/skills/dev3/`, `~/.config/opencode/skills/dev3/`, `~/.opencode/skills/dev3-project-config/`, `~/.config/opencode/skills/dev3-project-config/`, `~/.opencode/skills/dev3-tmux/`, `~/.config/opencode/skills/dev3-tmux/`, `~/.opencode/skills/dev3-bug-hunter/`, `~/.config/opencode/skills/dev3-bug-hunter/`, `~/.opencode/skills/ask-dev3/`, `~/.config/opencode/skills/ask-dev3/`, `~/.opencode/skills/dev3-artifact/`, `~/.opencode/skills/dev3-share-artifact/`, `~/.config/opencode/skills/dev3-artifact/`, `~/.config/opencode/skills/dev3-share-artifact/`, `~/.opencode/skills/dev3-coordinator/`, `~/.config/opencode/skills/dev3-coordinator/` |
+| Claude Code | `claude` | `~/.claude/skills/dev3/`, `~/.claude/skills/dev3-project-config/`, `~/.claude/skills/dev3-tmux/`, `~/.claude/skills/dev3-extensions/`, `~/.claude/skills/dev3-bug-hunter/`, `~/.claude/skills/ask-dev3/`, `~/.claude/skills/dev3-artifact/`, `~/.claude/skills/dev3-share-artifact/`, `~/.claude/skills/dev3-coordinator/` |
+| Cursor Agent | `agent` | `~/.cursor/skills/dev3/`, `~/.cursor/skills/dev3-project-config/`, `~/.cursor/skills/dev3-tmux/`, `~/.cursor/skills/dev3-extensions/`, `~/.cursor/skills/dev3-bug-hunter/`, `~/.cursor/skills/ask-dev3/`, `~/.cursor/skills/dev3-artifact/`, `~/.cursor/skills/dev3-share-artifact/`, `~/.cursor/skills/dev3-coordinator/` |
+| Codex | `codex` | `~/.codex/skills/dev3/`, `~/.codex/skills/dev3-project-config/`, `~/.codex/skills/dev3-tmux/`, `~/.codex/skills/dev3-extensions/`, `~/.codex/skills/dev3-bug-hunter/`, `~/.codex/skills/ask-dev3/`, `~/.codex/skills/dev3-artifact/`, `~/.codex/skills/dev3-share-artifact/`, `~/.codex/skills/dev3-coordinator/` |
+| Gemini CLI | `gemini` | `~/.agents/skills/dev3/`, `~/.agents/skills/dev3-project-config/`, `~/.agents/skills/dev3-tmux/`, `~/.agents/skills/dev3-extensions/`, `~/.agents/skills/dev3-bug-hunter/`, `~/.agents/skills/ask-dev3/`, `~/.agents/skills/dev3-artifact/`, `~/.agents/skills/dev3-share-artifact/`, `~/.agents/skills/dev3-coordinator/` |
+| GitHub Copilot CLI | `copilot` | `~/.agents/skills/dev3/`, `~/.agents/skills/dev3-project-config/`, `~/.agents/skills/dev3-tmux/`, `~/.agents/skills/dev3-extensions/`, `~/.agents/skills/dev3-bug-hunter/`, `~/.agents/skills/ask-dev3/`, `~/.agents/skills/dev3-artifact/`, `~/.agents/skills/dev3-share-artifact/`, `~/.agents/skills/dev3-coordinator/` |
+| Antigravity CLI | `agy` | `~/.gemini/config/skills/dev3/`, `~/.gemini/config/skills/dev3-project-config/`, `~/.gemini/config/skills/dev3-tmux/`, `~/.gemini/config/skills/dev3-extensions/`, `~/.gemini/config/skills/dev3-bug-hunter/`, `~/.gemini/config/skills/ask-dev3/`, `~/.gemini/config/skills/dev3-artifact/`, `~/.gemini/config/skills/dev3-share-artifact/`, `~/.gemini/config/skills/dev3-coordinator/` |
+| OpenCode | — | `~/.opencode/skills/dev3/`, `~/.config/opencode/skills/dev3/`, `~/.opencode/skills/dev3-project-config/`, `~/.config/opencode/skills/dev3-project-config/`, `~/.opencode/skills/dev3-tmux/`, `~/.opencode/skills/dev3-extensions/`, `~/.config/opencode/skills/dev3-tmux/`, `~/.config/opencode/skills/dev3-extensions/`, `~/.opencode/skills/dev3-bug-hunter/`, `~/.config/opencode/skills/dev3-bug-hunter/`, `~/.opencode/skills/ask-dev3/`, `~/.config/opencode/skills/ask-dev3/`, `~/.opencode/skills/dev3-artifact/`, `~/.opencode/skills/dev3-share-artifact/`, `~/.config/opencode/skills/dev3-artifact/`, `~/.config/opencode/skills/dev3-share-artifact/`, `~/.opencode/skills/dev3-coordinator/`, `~/.config/opencode/skills/dev3-coordinator/` |
 | Pi | `pi` | `~/.agents/skills/dev3/` and the other dev3 skills under the shared `~/.agents/skills/` alias, which pi reads natively — no pi-specific directory is written |
-| Oh My Pi | `omp` | `~/.omp/agent/skills/dev3/`, `~/.omp/agent/skills/dev3-project-config/`, `~/.omp/agent/skills/dev3-tmux/`, `~/.omp/agent/skills/dev3-bug-hunter/`, `~/.omp/agent/skills/ask-dev3/`, `~/.omp/agent/skills/dev3-artifact/`, `~/.omp/agent/skills/dev3-share-artifact/`, `~/.omp/agent/skills/dev3-coordinator/` |
+| Oh My Pi | `omp` | `~/.omp/agent/skills/dev3/`, `~/.omp/agent/skills/dev3-project-config/`, `~/.omp/agent/skills/dev3-tmux/`, `~/.omp/agent/skills/dev3-extensions/`, `~/.omp/agent/skills/dev3-bug-hunter/`, `~/.omp/agent/skills/ask-dev3/`, `~/.omp/agent/skills/dev3-artifact/`, `~/.omp/agent/skills/dev3-share-artifact/`, `~/.omp/agent/skills/dev3-coordinator/` |
+
+## Managed restart and hibernation
+
+Codex and Claude Code support task hibernation and resume through their saved conversation IDs; Codex's ID comes from its lifecycle hooks and is resolved in the original account store. Right-click a task → **Restart agent session…** reuses that recovery path while the terminal is still present, preserving managed accounts and future hibernation. It replaces the task terminal, closes its auxiliary panes and discards scrollback; commands and dev servers in those panes stop, while files remain intact. Restart refuses if a saved conversation would be replaced or started fresh. A resume can move Claude panes to another managed account (wake/recovery screen, the resume approval dialog, or `--account`); Codex panes keep the account their conversation lives in. See [`resume-on-another-claude-account`](decisions/2026/11/08/resume-on-another-claude-account.md). Native terminals currently restore only the main agent, so restart refuses a native task with extra panes before stopping anything. See [`restart-agents-through-managed-resume`](decisions/2026/11/03/restart-agents-through-managed-resume.md).
 
 ## Feature Matrix
 
@@ -48,7 +52,7 @@ Last updated: 2026-10-26
 | **Model selection** | `--model` (omitted on a third-party provider — see below) | `--model` | `--model` | `--model` | `--model` | `--model` (the account's plan decides which names it will accept; `auto` always does). Copilot also persists its own default in `~/.copilot/settings.json` via `/config model`; dev3's flag overrides it per launch | `--model` | `--model` (`provider/id`; no preset pins one — pi picks from what the user signed in to) | `--model` |
 | **Account model filter** (flag presets the signed-in account can't select) | — | Yes — `--list-models`, matched on the base model family (Cursor bakes effort into the slug) | Yes — `debug models`, `visibility=list` + `supported_in_api`, exact slug | — (open FR gemini-cli#27847) | — (`opencode models` lists configured providers, not the account's license) | — (no list command; a blocked model only fails at launch) | — | — | Yes (`agy models`) |
 | **LLM provider (backend)** | Anthropic / Amazon Bedrock (per-agent toggle) | — | — | — | — | — | — | — | — |
-| **Managed accounts** (Settings → Accounts, per-launch pick) | Yes — `CLAUDE_CONFIG_DIR` per account, plus API profiles | — | Yes — `CODEX_HOME` per account | — | — | — | Yes — `PI_CODING_AGENT_DIR` per account (own `agent.db` + sessions, the rest of `~/.omp/agent` symlinked); Add account runs `omp login` in the embedded sign-in terminal, the user picks any provider, dev3 verifies with `omp usage accounts --json`; the launch picker lists that account's signed-in providers' models (`omp models --json`), newest first | Yes — `PI_CODING_AGENT_DIR` per account (own `auth.json`, sessions and model cache, a copied `settings.json`, the rest of `~/.pi/agent` symlinked); Add account runs `pi --no-session` with a dev3 extension that types `/login`, the user adds any OAuth or API-key provider, dev3 reads the provider ids and types in that `auth.json` (never the values); the launch picker lists those providers' models (`pi --list-models`), pi's own default first | — |
+| **Managed accounts** (Settings → Accounts, per-launch pick) | Yes — `CLAUDE_CONFIG_DIR` per account, plus API profiles; only Claude can add an account without signing in (an identity-less dir Auto skips until a login appears) | — | Yes — `CODEX_HOME` per account | — | — | — | Yes — `PI_CODING_AGENT_DIR` per account (own `agent.db` + sessions, the rest of `~/.omp/agent` symlinked); Add account runs `omp login` in the embedded sign-in terminal, the user picks any provider, dev3 verifies with `omp usage accounts --json`; the launch picker lists that account's signed-in providers' models (`omp models --json`), newest first | Yes — `PI_CODING_AGENT_DIR` per account (own `auth.json`, sessions and model cache, a copied `settings.json`, the rest of `~/.pi/agent` symlinked); Add account runs `pi --no-session` with a dev3 extension that types `/login`, the user adds any OAuth or API-key provider, dev3 reads the provider ids and types in that `auth.json` (never the values); the launch picker lists those providers' models (`pi --list-models`), pi's own default first | — |
 | **Auto account routing** (usage-balanced `"auto"` pick) | Yes — subscription logins only, by 5h then weekly pace | — | Yes — subscription logins only, windows classified by `window_minutes` | — | — | — | — | — | — |
 | **Model roles (model catalog)** | Yes — Fable / Opus / Sonnet / Haiku slots, delivered as `ANTHROPIC_DEFAULT_<SLOT>_MODEL` + a rewritten `--model` | — | Yes — main / default-subagent / review, delivered as `-c` overrides (never written to `~/.codex`) | — | — | — | — (omp's 9 roles unbound) | — | — |
 | **Agent selection** | — | — | — | — | `--agent` | — | — | — | `--agent` via additional args |
@@ -58,7 +62,9 @@ Last updated: 2026-10-26
 | **Status management** | Automatic via hooks | Manual (SKILL.md) | Automatic via hooks with `user-questions`/legacy-session fallback | Manual (SKILL.md) | Manual (SKILL.md) | Automatic via hooks, `user-questions` included (read off the `ask_user` tool, not an event) | Automatic via the status extension, `user-questions` included (`tool_approval_requested`) | Automatic via the status extension; `user-questions` only for a blocking prompt raised by one of the user's own extensions (`ui_prompt_start`) | Automatic via hooks |
 | **Rate-limit tracking** | Yes (statusLine wrapper injected via `--settings`, `dev3 statusline`) | — | Yes (rollout files + cached live monthly credits via `codex app-server`) | — | — | — | — (`omp usage` unread) | — | — |
 | **Graceful exit before teardown** (`exitProgram`) — runs only where launch readiness can be PROVED, see below | Ctrl-C, `/exit`, Enter — command verified against 2.1.273; SessionEnd hooks run | Ctrl-C, `/exit`, Enter — command not validated | Ctrl-C, `/quit`, Enter — command not validated | Ctrl-C, `/quit`, Enter — command verified against gemini-cli 0.46.0 | Ctrl-C, `/exit`, Enter — command not validated | Ctrl-C, `/exit`, Enter — command not validated | — (no quit command observed) | Ctrl-C, `/quit`, Enter — command verified against pi 0.99.2 | Ctrl-C, `/quit`, Enter — command documented by agy (`/exit` is an alias), not validated |
+| **Agent exit report** (launch wrapper → `dev3 hook agent-exited`) | Yes — keyed by the pre-assigned session id: exit before `SessionStart` (any code) or a non-zero exit moves an in-progress card to Has Questions with an attention badge | Yes — exit-only, keyed by a per-launch id: a non-zero exit moves the card | Yes — exit-only (same) | Yes — exit-only (same) | Yes — exit-only (same) | Yes — exit-only (same) | Yes — exit-only (same) | Yes — exit-only (same) | — |
 | **Recent task notes at session start** (5 newest, ≤6000 chars, `dev3 note recent`) | Automatic — `SessionStart` hook on `startup`/`clear`/`compact` + `!` injection on every `/dev3` load | — | Automatic on `startup` only (existing `SessionStart` hook answers `additionalContext`); after `/clear` or resume the skill only *instructs* `dev3 note recent` | — | — | — (follow-up: its `sessionStart` already returns `additionalContext`) | — | — | Automatic — `SessionStart` hook appends the notes block to the injected protocol |
+| **Held `dev3 message` at the next tool call** (hook mailbox) | Yes, tmux backend: `PostToolUse` drains it as `additionalContext` | No | No (follow-up if its `PostToolUse` accepts `additionalContext`) | No | No | No | No (follow-up through the status extension) | No (follow-up through the extension) | No |
 | **dev3 artifact starter** | Yes (`DEV3_ARTIFACT_TEMPLATE_DIR`, restored by `dev3 artifact-template`) | Yes | Yes | Yes | Yes | Yes | Yes | Yes |
 
 ### Graceful exit — two separate conditions, and the row above answers only one
@@ -86,17 +92,20 @@ Cursor's separate accounting hooks are user-level and intentionally include loca
 
 Injected into `.claude/settings.local.json`, together with dev3's Bash allowlist for its metadata subcommands (`DEV3_AUTO_APPROVED_SUBCOMMANDS` — never `pane run`, `dev-server start` or anything else that executes a command, see `decisions/2026/10/26/narrow-dev3-agent-permissions.md`) and the launch's `permissions.defaultMode`. A committed `.claude/settings.json` is never written. When `.claude/` or `settings.local.json` is a symlink that leads outside the worktree (or nowhere), dev3 writes nothing there and logs a warning: the task then gets no status hooks. Links that stay inside the worktree are fine. The same rule covers `.codex/hooks.json` and the MCP pre-approval. See `decisions/2026/10/01/worktree-agent-config-local-only-no-symlinks.md`.
 
+In a folder dev3 does not own (a project with its git workflow off), nothing is written into the folder: the hooks, Bash rules and mode are merged with dev3's managed settings into one file under `<dev3 home>/data/agent-hooks/` and passed with `--settings`, which Claude also forwards to teammates. Codex gets no `.codex/hooks.json` there either. See `decisions/2026/10/04/gitless-claude-hooks-via-settings-flag.md`.
+
 | Hook event | Status transition | Purpose |
 |------------|------------------|---------|
 | `SessionStart` (`startup\|clear\|compact`) | none | `dev3 hook claude-session-start` answers with the task's 5 newest notes as `hookSpecificOutput.additionalContext` (bounded, see `src/shared/recent-notes-context.ts`). `resume`/`fork` are skipped: that transcript already holds a block. It also sends `agent.sessionStarted` (session id + pane): Claude does not fire this event while its trust or onboarding dialog is up, so a peer-launch handoff waits for that receipt before typing (`src/bun/agent-session-receipts.ts`). Quiet and exit 0 when offline or there are no notes |
 | `UserPromptSubmit` | → `in-progress` | User sent a message, agent starts working. A **second** entry on the same event, `dev3 hook claude-prompt`, reads the payload's `prompt` and `prompt_id` and reports the submission for Agent traffic; the status-move entry above is untouched, so recording can never cost a task its board position |
 | `PreToolUse` | → `in-progress` | Agent is about to call a tool (also catches post-permission resume) |
-| `PostToolUse` | → `in-progress` | A tool finished, including answers submitted to `AskUserQuestion` |
+| `PreToolUse` (`Edit\|Write\|MultiEdit\|NotebookEdit`, shared folders only) | none | `dev3 hook claude-claim` claims the file for this task. When another live task in the same folder holds it, the edit is denied with the holder's seq, title and a ready `dev3 message` command. Allows the edit when the app is offline. See `decisions/2026/10/04/advisory-file-leases-in-shared-folders.md`. Claude only: Codex, Copilot and omp do not claim files yet |
+| `PostToolUse` | → `in-progress` | A tool finished, including answers submitted to `AskUserQuestion`. Routed through `dev3 hook claude-post-tool`: the same request also drains the pane's held `dev3 message`s (agent-to-agent only, tmux backend only) and answers them as `hookSpecificOutput.additionalContext`, plus a one-line `systemMessage` per message so the user still sees mail arrive in the pane, so a busy agent reads its mail at its next tool call instead of after the 15 s hold. A subagent's call (payload carries `agent_id`) only moves the status. Always exits 0, so the `||` fallback to the plain move runs only when the installed CLI predates the subcommand. Windows keeps the plain move. See `decisions/2026/11/05/hook-mailbox-for-busy-claude-agents.md` |
 | `PermissionRequest` | → `user-questions` | Agent needs user approval for a tool call |
 | `Stop` | → `review-by-user` | Agent finished its turn |
 | `StopFailure` | → `user-questions` | An API error (usage limit, auth, billing, server) ended the turn. Fires **instead of** `Stop`, so without it the task would keep claiming the agent is working. Routed through `dev3 hook claude-stop-failure`, which also raises the attention badge and a desktop notification naming the reset time |
 
-Codex has no equivalent event — a Codex session that runs out of quota is still only visible in the rate-limit indicator.
+Codex has no equivalent event, so dev3 tails the turn's rollout instead — see the Codex section below.
 
 ### Codex
 
@@ -112,6 +121,8 @@ Generated in each task's `.codex/hooks.json` and **declared in `~/.codex/config.
 | `PermissionRequest` | → `user-questions` | Codex is waiting for a tool or network approval |
 | `PostToolUse` | → `in-progress` | Clears the waiting state after an approved tool finishes |
 | `Stop` | → `review-by-ai` / `review-by-user` | One atomic server-side transition selects the correct review target and returns valid JSON to Codex |
+
+Codex fires **no hook at all** when an API error (403, usage limit, auth) ends a turn, so `SessionStart`/`UserPromptSubmit` also forward the payload's `transcript_path` and the app tails that rollout (`src/bun/codex-turn-watch.ts`) until the turn's `task_complete` lands. One carrying an `error` parks the task in `user-questions` with an attention badge and desktop notification, exactly like Claude's `StopFailure`; `Stop`, `Interrupt` and `SessionEnd` end the watch. A `Stop` whose `last_assistant_message` asks the user to type `Approved <12-hex ref>` — a security policy hook denying a tool until the user replies in chat, which Codex cannot raise as a `PermissionRequest` — also lands in `user-questions`, with a badge naming the reply. See [`codex-turn-errors-from-rollout`](decisions/2026/11/05/codex-turn-errors-from-rollout.md).
 
 The `UserPromptSubmit` payload also carries the submitted `prompt` and a `turn_id`, both forwarded on the existing `task.agentHook` request so a human's terminal prompt reaches Agent traffic without a second dev3 process per prompt. Whether a submission was the human is decided app-side against the receipts dev3 leaves for everything it types itself (`decisions/2026/09/10/prove-a-terminal-prompt-is-the-user.md`).
 
@@ -248,11 +259,17 @@ The dev3 skill (`SKILL.md`) is installed into each agent's skill directory. Four
 - **pi variant** — the omp body with pi named in the hook-aware status section. It reaches pi only as a file through `--append-system-prompt`; dev3 writes no pi skill directory, so a pi session started outside the dev3 launcher finds the generic (manual-status) `SKILL.md` under `~/.agents/skills/`
 - **Generic variant** — full body (for Gemini it is the only protocol channel; Antigravity also receives it through its `SessionStart` hook); full manual status management instructions ("CRITICAL — NON-NEGOTIABLE"), requires agents to run `dev3 task move` at start/end of every turn
 
+With `DEV3_LEAN_PROTOCOL=1` on the server or the global Settings toggle (Agents, "Lean agent protocol"), the injected copy for Claude, Codex, omp, pi, Cursor and OpenCode is a lean body: the session-start, status, completion, overview and attention sections plus the path of the full body on disk. Copilot's hook-delivered copy stays full. See `decisions/2026/10/02/lean-protocol-opt-in.md`.
+
 All variants teach the same two-step dev3 bug-feedback flow: send the private anonymous vent first, then offer to create a public `h0x91b/dev-3.0` GitHub issue with the `Reported by AI` label after explicit user approval. They also treat an unqualified interactive artifact/report/dashboard request as a likely dev3 HTML artifact while preserving explicit Claude Artifact and build/package meanings. Each receives the same fixed six-file starter map, exact copy command, two-file edit boundary, and `dev3 show-artifact --assets` publish command.
 
 ### dev3-project-config (project configuration)
 
 A supplementary skill that teaches agents about `.dev3/config.json` and `.dev3/config.local.json`. Covers the schema, merge priority, when to create/modify config files, and CLI commands (`dev3 config show`, `dev3 config export`). Same content for all agents (no variant differences).
+
+### dev3-extensions (displayed as "dev3 Extensions")
+
+A user-invocable skill that teaches writing a board-view extension end to end: the manifest and a working `index.js` template, the `ctx.board` / `ctx.boardViews` contract and its Cordis traps, install and trust (a desktop click the user makes; never forged on the real `~/.dev3.0`), seeing it render in a scoped QA instance with a streamer-mode screenshot, and a symptom → cause table for load failures. It carries the contract itself, so it works for agents without a dev3 clone. Today's workarounds sit in one section meant to be replaced by the planned `dev3 extension` CLI. Same content for all agents.
 
 ### dev3-bug-hunter (displayed as "dev3 Bug Hunter")
 
@@ -301,14 +318,21 @@ and model table all read the registry. The toggle only appears on agents that
 have ≥1 registered backend.
 
 dev3 injects only the provider's enable flag + the pinned model (merged into the
-launch env; a config's own `envVars` still win). **Credentials, AWS
-region/profile are NOT set by dev3** — the customer configures those in their own
-global agent setup (shell env / `~/.claude/settings.json`).
+launch env; a config's own `envVars` still win). **Credentials are NOT set by
+dev3**. The customer configures those in their own global agent setup (shell env /
+`~/.claude/settings.json`). One exception: a Bedrock agent may list named **AWS
+profiles** (Settings → Coding Agents → the Bedrock section, or `dev3 agent
+aws-profiles set`). The launch dialog then shows an AWS profile dropdown, and the
+picked entry sets `AWS_PROFILE`/`AWS_REGION` over the preset `envVars` and the
+project env. See `decisions/2026/11/05/bedrock-per-launch-aws-profile.md`. A Claude
+launch with a picked profile also gets `awsAuthRefresh: "aws sso login"` in its dev3
+`--settings` file, so an expired SSO session opens the browser login
+(`decisions/2026/11/08/bedrock-sso-refresh-managed-settings.md`).
 
 | Provider | Injected env | Model id source |
 |----------|--------------|-----------------|
 | Anthropic | _(none)_ | `--model <alias>` as usual |
-| Bedrock (Claude) | `CLAUDE_CODE_USE_BEDROCK=1`, `ANTHROPIC_MODEL` | alias→`<geo>.anthropic.*` map (geo = `global`/`us`/`eu`/`jp` toggle), or the per-model override |
+| Bedrock (Claude) | `CLAUDE_CODE_USE_BEDROCK=1`, `ANTHROPIC_MODEL`, `ANTHROPIC_DEFAULT_{FABLE,OPUS,SONNET,HAIKU}_MODEL` | alias→`<geo>.anthropic.*` map (geo = `global`/`us`/`eu`/`jp` toggle), or the per-model override. Each alias slot gets the launching model for its own slot and the newest built-in model the geo serves for the rest, so `/model haiku` and subagent `model:` aliases never fall back to Claude Code's built-in `us.*` ids; a preset `envVars` value still wins |
 | Bedrock (Codex) | _(none — `--model <geo>.openai.<family>` + `-c model_provider="amazon-bedrock-runtime"`)_ | same geo toggle; per-model override |
 
 Known model aliases map to provider-native ids automatically

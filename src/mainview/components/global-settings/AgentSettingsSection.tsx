@@ -27,9 +27,11 @@ import type { TFunction, TranslationKey } from "../../i18n";
 import { buildPickerGroups, getModeLeafLabel, getModelGroupLabel, type PickerGroup } from "../../utils/agentPicker";
 import { useToggleFavorite } from "../../hooks/useToggleFavorite";
 import PresetModelRoles from "./PresetModelRoles";
+import AwsProfilesEditor from "./AwsProfilesEditor";
 import { useModelCatalog } from "../../hooks/useModelCatalog";
 import SettingsEntry from "./SettingsEntry";
 import SettingsSection from "./SettingsSection";
+import SettingsToggle from "./SettingsToggle";
 import {
 	BEDROCK_GEOS,
 	bedrockModelServedInGeo,
@@ -71,6 +73,7 @@ interface AgentSettingsSectionProps {
 	onCoordinatorDefaultChange: (agentId: string, configId: string | null) => void;
 	/** Fresh settings after a favorite toggle, so the stars re-render. */
 	onGlobalSettingsChange: (settings: GlobalSettings) => void;
+	onLeanProtocolToggle: (enabled: boolean) => void;
 	/** A preset a deep-link wants shown: selected, revealed on narrow viewports,
 	 *  and scrolled into view inside the list's own scroll box. */
 	focusPreset?: SettingsPresetTarget | null;
@@ -92,10 +95,18 @@ export default function AgentSettingsSection({
 	onDefaultConfigChange,
 	onCoordinatorDefaultChange,
 	onGlobalSettingsChange,
+	onLeanProtocolToggle,
 	focusPreset,
 	onFocusPresetHandled,
 }: AgentSettingsSectionProps) {
 	const toggleFavorite = useToggleFavorite(onGlobalSettingsChange);
+	const [leanForcedByEnv, setLeanForcedByEnv] = useState(false);
+	useEffect(() => {
+		api.request
+			.getAppVersion()
+			.then((info) => setLeanForcedByEnv(info?.leanProtocolForcedByEnv === true))
+			.catch(() => {});
+	}, []);
 	const [activeAgentId, setActiveAgentId] = useState<string | null>(null);
 	const [selection, setSelection] = useState<LibrarySelection>({ kind: "agent" });
 	const [presetQuery, setPresetQuery] = useState("");
@@ -607,6 +618,23 @@ export default function AgentSettingsSection({
 				</div>
 			</div>
 			</SettingsEntry>
+			<SettingsEntry anchor="lean-agent-protocol">
+				<div>
+					<p className="block text-fg text-sm font-semibold mb-2">{t("settings.leanAgentProtocol")}</p>
+					<p className="text-fg-3 text-sm mb-3">{t("settings.leanAgentProtocolDesc")}</p>
+					<SettingsToggle
+						checked={leanForcedByEnv || globalSettings.leanAgentProtocol === true}
+						disabled={leanForcedByEnv}
+						ariaLabel={t("settings.leanAgentProtocol")}
+						onLabel={t("settings.on")}
+						offLabel={t("settings.off")}
+						onToggle={() => onLeanProtocolToggle(globalSettings.leanAgentProtocol !== true)}
+					/>
+					{leanForcedByEnv ? (
+						<p className="text-fg-muted text-xs mt-2">{t("settings.leanAgentProtocolEnvHint")}</p>
+					) : null}
+				</div>
+			</SettingsEntry>
 		</SettingsSection>
 	);
 }
@@ -1081,6 +1109,10 @@ function CustomPathRow({
 			<p className="text-fg-3 text-xs mb-1.5">{t("settings.agentCustomPath")}</p>
 			{availability.customPathError ? (
 				<p className="text-danger text-xs mb-1.5">{t("settings.agentPathNotFound")}</p>
+			) : availability.customPathStale ? (
+				<p className="text-warning-strong text-xs mb-1.5 text-pretty" data-testid="agent-path-stale">
+					{t("settings.agentPathStale", { command: agent.baseCommand })}
+				</p>
 			) : null}
 			<div className="flex items-center gap-1.5">
 				<input
@@ -1089,7 +1121,7 @@ function CustomPathRow({
 					onChange={(event) => onCustomPathChange(event.target.value)}
 					placeholder={`/path/to/${agent.baseCommand}`}
 					className={`flex-1 bg-base border rounded px-2 py-1 text-xs font-mono text-fg placeholder:text-fg-muted focus:border-accent ${
-						availability.customPathError && !availability.installed ? "border-danger" : "border-edge"
+						availability.customPathError && !availability.installed ? "border-danger" : availability.customPathStale ? "border-warning/60" : "border-edge"
 					}`}
 				/>
 				<button
@@ -1472,6 +1504,14 @@ function ProviderSelector({
 								})}
 							</div>
 						</div>
+					) : null}
+					{activeDef.usesAwsProfiles ? (
+						<AwsProfilesEditor
+							t={t}
+							profiles={settings?.profiles}
+							defaultProfile={settings?.defaultProfile}
+							onChange={patchProvider}
+						/>
 					) : null}
 					<ModelOverrideTable
 						t={t}

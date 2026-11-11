@@ -1,5 +1,4 @@
 import { Children, Fragment, useState, useRef, useEffect, useLayoutEffect, type Dispatch } from "react";
-import { findAgentConfig } from "../../shared/agent-live-models";
 import { toast } from "../toast";
 import { createPortal } from "react-dom";
 import type { CodingAgent, DevServerSummary, Epic, PortInfo, Project, ResourceUsage, Task, TaskPRBadgeInfo, TaskStatus } from "../../shared/types";
@@ -8,17 +7,25 @@ import { earlierPullRequests } from "../../shared/task-pull-requests";
 import { getTaskOpenMode, type AppAction, type Route } from "../state";
 import { api } from "../rpc";
 import { confirm } from "../confirm";
-import { useT } from "../i18n";
+import { useLocale, useT } from "../i18n";
+import { createProjectLabel } from "../utils/createProjectLabel";
 import { formatBytes } from "../utils/formatBytes";
+import { isKnownPreparationFailure, preparationBannerText } from "../utils/preparationFailureMessage";
 import { formatCountdown } from "../../shared/duration";
 import { useStatusColors } from "../hooks/useStatusColors";
 import { useTerminalPreview } from "../hooks/useTerminalPreview";
 import { useIsTruncated } from "../hooks/useIsTruncated";
+import { useShedOnOverflow } from "../hooks/useShedOnOverflow";
+import { useLiveSessionStats } from "../hooks/useLiveSessionStats";
+import { launchConfigDrift } from "../../shared/session-stats";
+import { agentKey } from "../../shared/agent-adapters/families";
 import LabelChip from "./LabelChip";
 import LabelPicker from "./LabelPicker";
 import PriorityBadge from "./PriorityBadge";
 import VariantDots from "./VariantDots";
 import LineageCluster from "./LineageCluster";
+import { StartAfterCompletedIcon, StartAfterMergedIcon } from "./LineageIcons";
+import { TaskRoleBand, taskRole } from "./TaskRoleBand";
 import EpicChip from "./EpicChip";
 import { useEpics } from "../hooks/useEpics";
 import type { CardLineage } from "../utils/taskLineage";
@@ -34,6 +41,7 @@ import { OpenInIcon, PlayIcon, SendLaterIcon, WatchIcon, WatchingIcon } from "./
 import TaskCardRail from "./TaskCardRail";
 import TaskBlockAction from "./TaskBlockAction";
 import { isTaskBlocked } from "../../shared/task-blocking";
+import { LiveTaskAgeStamps, type AgeStampsFit } from "./TaskAgeStamps";
 import StatusMenuPortal from "./StatusMenuPortal";
 import { useStatusMenu } from "../hooks/useStatusMenu";
 import { useContextMenu } from "../hooks/useContextMenu";
@@ -44,7 +52,8 @@ import { useMobile } from "../hooks/useMobile";
 import { CAROUSEL_MAX_WIDTH } from "./MobileBoardCarousel";
 import ScheduleMessageModal from "./ScheduleMessageModal";
 import ScheduledMessagesChip from "./ScheduledMessagesChip";
-import AgentLauncherBadge, { resolveAgentLauncherIcon } from "./AgentLauncherBadge";
+import AgentLauncherBadge from "./AgentLauncherBadge";
+import { taskCardAgent } from "../utils/taskCardAgent";
 import { PREPARING_STAGE_LABELS } from "./TaskPreparingView";
 import Tooltip from "./Tooltip";
 import TaskShutdownOverlay from "./TaskShutdownOverlay";
@@ -199,6 +208,7 @@ function TaskCard({ task, project, dispatch, navigate, agents, onLaunchVariants,
 	// nothing is running either — the card must not pass for live work.
 	const isDisconnected = isTaskDisconnected(task);
 	const isCoordinator = isCoordinatorTask(task);
+	const role = taskRole(task);
 	const isCancelled = task.status === "cancelled";
 	const blocked = isTaskBlocked(task);
 	const needsInput = !blocked && task.status === "user-questions";
@@ -226,6 +236,31 @@ function TaskCard({ task, project, dispatch, navigate, agents, onLaunchVariants,
 			dispatch({ type: "updateTask", task: updated });
 		} catch (err) {
 			toast.error(t("task.scheduleCancelFailed", { error: String(err) }), { taskId: task.id });
+		}
+	}
+
+	// "Start after" — a todo task waiting on another one; same slot, same popover as "Start in".
+	const launchAfter = isTodo ? task.launchAfter : null;
+	const [afterPopoverOpen, setAfterPopoverOpen] = useState(false);
+
+	async function handleStartAfterNow(e: React.MouseEvent) {
+		e.stopPropagation();
+		setAfterPopoverOpen(false);
+		try {
+			await api.request.startTaskLaunchAfterNow({ taskId: task.id, projectId: project.id });
+		} catch (err) {
+			toast.error(t("launch.failedLaunch", { error: String(err) }), { taskId: task.id });
+		}
+	}
+
+	async function handleRemoveStartAfter(e: React.MouseEvent) {
+		e.stopPropagation();
+		setAfterPopoverOpen(false);
+		try {
+			const updated = await api.request.clearTaskLaunchAfter({ taskId: task.id, projectId: project.id });
+			dispatch({ type: "updateTask", task: updated });
+		} catch (err) {
+			toast.error(t("task.startAfterRemoveFailed", { error: String(err) }), { taskId: task.id });
 		}
 	}
 
@@ -538,6 +573,9 @@ function TaskCard({ task, project, dispatch, navigate, agents, onLaunchVariants,
 
 	const displayTitle = getTaskTitle(task);
 	const hasLongDescription = task.description !== displayTitle;
+	const launchFailedText = isTodo && task.preparationError
+		? preparationBannerText(task.preparationError, t)
+		: null;
 	const openUnresolvedInDiff = onOpenUnresolvedComments
 		? () => onOpenUnresolvedComments(task)
 		: undefined;
@@ -555,7 +593,7 @@ function TaskCard({ task, project, dispatch, navigate, agents, onLaunchVariants,
 	// Live three-row cards get the terminal preview; everything else compact keeps the text summary.
 	const usesSummaryPreview = compact && !(threeRow && ACTIVE_STATUSES.includes(task.status));
 
-	function handleCardMouseEnter() {
+	function handleCardMouseEnter(e: React.MouseEvent) {
 		if (usesSummaryPreview) {
 			if (menuOpen || isShuttingDown || !compactSummaryEnabled() || !cardRef.current) return;
 			if (summaryPreviewTimerRef.current) clearTimeout(summaryPreviewTimerRef.current);
@@ -567,7 +605,7 @@ function TaskCard({ task, project, dispatch, navigate, agents, onLaunchVariants,
 		}
 		if (!isActive || menuOpen || isShuttingDown) return;
 		if (!cardRef.current) return;
-		preview.handlers.onMouseEnter(task.id, cardRef.current);
+		preview.handlers.onMouseEnter(task.id, cardRef.current, e.target);
 	}
 
 	function handleCardMouseLeave() {
@@ -591,20 +629,28 @@ function TaskCard({ task, project, dispatch, navigate, agents, onLaunchVariants,
 	const railColor = isCompleting || isShuttingDown ? "#888" : blocked ? color : activeCol ? activeCol.color : color;
 
 	// ---- IDENTITY zone inputs -----------------------------------------------
-	const agent = task.agentId ? agents.find((a) => a.id === task.agentId) : null;
-	const agentConfig = agent && task.configId
-		? findAgentConfig(agent, task.configId)
-		: agent?.configurations.find((c) => c.id === agent.defaultConfigId) ?? agent?.configurations[0];
-	const configLabel = agentConfig
-		? (agentConfig.model ? `${agentConfig.name} · ${agentConfig.model}` : agentConfig.name)
-		: agent?.name ?? "";
+	const { agent, agentConfig, configLabel, hasLauncherIcon } = taskCardAgent(task, agents);
+	// The preset is only what the agent was launched with; `/effort` and `/model`
+	// move a live Claude session off it, and the statusLine dump is where that shows.
+	const liveSession = useLiveSessionStats(task.id);
+	const isClaudeAgent = agent ? agentKey(agent.baseCommand, agent.agentFamily) === "claude" : false;
+	// A sleeping task runs nothing, and its resume relaunches with the preset again.
+	const hasLiveSession = isActive && !isHibernated && !isDisconnected;
+	const drift = hasLiveSession && isClaudeAgent && agentConfig ? launchConfigDrift(agentConfig, liveSession) : null;
+	const driftLabel = drift ? [drift.model, drift.effort].filter(Boolean).join(", ") : "";
 	// A lone variant is not a variant — `1/1` says nothing, and the spelled-out
 	// "Variant 1" ate the header room the config string exists for.
 	const variantFraction = task.variantIndex !== null && groupMembers.length > 1
 		? `${task.variantIndex}/${groupMembers.length}`
 		: null;
-	const hasLauncherIcon = agent ? resolveAgentLauncherIcon(agent) !== null : false;
 	const [configRef, configTruncated] = useIsTruncated<HTMLSpanElement>(configLabel);
+	// The header never wraps: on a crowded one the age stamps step aside, the
+	// creation date first, before anything that names the task or its agent.
+	const [locale] = useLocale();
+	const identityRef = useRef<HTMLDivElement>(null);
+	const identityKey = [configLabel, driftLabel, locale, isCoordinator, isDraft, isHibernated, isDisconnected, task.taskType, task.scratch, task.automationId, task.keepAlive?.enabled].join("|");
+	const ageLevel = useShedOnOverflow(identityRef, 2, identityKey);
+	const ageFit: AgeStampsFit = ageLevel === 2 ? "both" : ageLevel === 1 ? "activity" : "none";
 
 	// ---- SIGNALS zone: read-only facts, grouped git / run / time -------------
 	// Keyed here rather than on each badge: they are built as standalone nodes above
@@ -692,6 +738,50 @@ function TaskCard({ task, project, dispatch, navigate, agents, onLaunchVariants,
 							className="w-full text-left px-3 py-1.5 text-xs text-danger hover:bg-fg/5 transition-colors"
 						>
 							{t("task.cancelSchedule")}
+						</button>
+					</div>
+				)}
+			</div>,
+		);
+	}
+	if (launchAfter) {
+		const merged = launchAfter.until === "merged";
+		const AfterIcon = merged ? StartAfterMergedIcon : StartAfterCompletedIcon;
+		timeSignals.push(
+			<div key="after" className="relative flex-shrink-0">
+				<Tooltip content={t(merged ? "task.startsAfterMergedTooltip" : "task.startsAfterCompletedTooltip", { seq: String(launchAfter.seq) })}>
+					<button
+						type="button"
+						data-testid="task-card-starts-after-chip"
+						data-until={launchAfter.until}
+						aria-haspopup="menu"
+						aria-expanded={afterPopoverOpen}
+						onClick={(e) => { e.stopPropagation(); setAfterPopoverOpen(!afterPopoverOpen); }}
+						className="flex h-5 items-center gap-1 rounded px-1.5 text-micro text-accent transition-colors hover:bg-fg/5"
+					>
+						<AfterIcon className="w-3 h-3" />
+						{t(merged ? "task.startsAfterMerge" : "task.startsAfter", { seq: String(launchAfter.seq) })}
+					</button>
+				</Tooltip>
+				{afterPopoverOpen && (
+					<div
+						role="menu"
+						className="absolute bottom-full left-0 mb-1 z-30 min-w-[10rem] rounded-lg border border-edge bg-elevated shadow-lg py-1"
+						onClick={(e) => e.stopPropagation()}
+					>
+						<button
+							role="menuitem"
+							onClick={handleStartAfterNow}
+							className="w-full text-left px-3 py-1.5 text-xs text-fg hover:bg-fg/5 transition-colors"
+						>
+							{t("task.startNow")}
+						</button>
+						<button
+							role="menuitem"
+							onClick={handleRemoveStartAfter}
+							className="w-full text-left px-3 py-1.5 text-xs text-danger hover:bg-fg/5 transition-colors"
+						>
+							{t("task.removeStartAfter")}
 						</button>
 					</div>
 				)}
@@ -1008,7 +1098,7 @@ function TaskCard({ task, project, dispatch, navigate, agents, onLaunchVariants,
 							</button>
 						)}
 						{pickerOpen && pickerAnchorRef.current && (
-							<LabelPicker project={project} dispatch={dispatch} taskId={task.id} onClose={() => setPickerOpen(false)} anchorEl={pickerAnchorRef.current} selectedIds={taskLabelIds} onToggle={toggleLabel} />
+							<LabelPicker project={project} onCreateLabel={(name) => createProjectLabel({ project, name, dispatch, t, taskId: task.id })} onClose={() => setPickerOpen(false)} anchorEl={pickerAnchorRef.current} selectedIds={taskLabelIds} onToggle={toggleLabel} />
 						)}
 						{(gitSignals.length > 0 || runSignals.length > 0 || timeSignals.length > 0 || (isActive && devPort !== null)) && (
 							<div data-testid="task-card-signals" className="flex h-3.5 min-w-0 flex-nowrap items-center gap-1 overflow-hidden [&>*]:!h-3.5">
@@ -1476,10 +1566,16 @@ function TaskCard({ task, project, dispatch, navigate, agents, onLaunchVariants,
 				style={{ background: railColor }}
 			/>
 
+			{/* ROLE — an opaque band names a coordinator / board-cleanup task by silhouette. */}
+			{role && (
+				<TaskRoleBand role={role} childCount={lineage?.childCount} onFilterByChildren={lineage?.onFilterByChildren ?? undefined} />
+			)}
+
 			{/* IDENTITY — one line, full card width: which task is this and who runs it.
 			    Full width is the point: the rail starts a row lower so the agent and
 			    config string get the whole card instead of 182px next to a rail. */}
 				<div
+					ref={identityRef}
 					data-testid="task-card-identity"
 					className={`flex min-w-0 items-center gap-1.5 border-b border-edge pl-1.5 pr-2.5 ${compact ? "py-1" : "py-1.5"}`}
 			>
@@ -1509,6 +1605,19 @@ function TaskCard({ task, project, dispatch, navigate, agents, onLaunchVariants,
 							className="min-w-[3rem] flex-1 truncate font-mono text-dense font-medium text-accent/80"
 						>
 							{configLabel}
+						</span>
+					</Tooltip>
+				)}
+				{drift && (
+					<Tooltip
+						content={t("task.liveConfig", { live: driftLabel })}
+						detail={t("task.liveConfigDetail", { launched: configLabel })}
+					>
+						<span
+							data-testid="task-card-live-config"
+							className="max-w-[50%] flex-shrink-0 truncate font-mono text-dense font-medium text-fg-2"
+						>
+							<span aria-hidden="true">{"→ "}</span>{driftLabel}
 						</span>
 					</Tooltip>
 				)}
@@ -1554,18 +1663,8 @@ function TaskCard({ task, project, dispatch, navigate, agents, onLaunchVariants,
 				)}
 				<NativeBackendMark task={task} className="w-3.5 h-3.5 flex-shrink-0" testId="task-card-native-backend" />
 				<ForeignCodeMark task={task} className="w-3.5 h-3.5 flex-shrink-0" testId="task-card-foreign-code" />
-				{isCoordinator && (
-					<Tooltip content={t("task.coordinatorBadge")} detail={t("task.coordinatorHint")}>
-						<span
-							data-testid="task-card-coordinator-badge"
-							className="flex-shrink-0 rounded border border-dashed border-success/60 px-1.5 py-0.5 text-dense font-semibold uppercase tracking-[0.06em] text-success-strong"
-						>
-							{t("task.coordinatorBadge")}
-						</span>
-					</Tooltip>
-				)}
 				{/* A PR review is an ordinary task with a job, so it is named and not
-				    boxed — no border, nothing that competes with the coordinator's. */}
+				    boxed — no band, nothing that competes with a role. */}
 				{task.taskType === "pr-review" && (
 					<Tooltip content={t("task.prReviewBadge")} detail={t("task.prReviewHint")}>
 						<span
@@ -1573,13 +1672,6 @@ function TaskCard({ task, project, dispatch, navigate, agents, onLaunchVariants,
 							className="flex-shrink-0 text-dense font-semibold uppercase tracking-[0.06em] text-fg-3"
 						>
 							{t("task.prReviewBadge")}
-						</span>
-					</Tooltip>
-				)}
-				{task.taskType === "board-cleanup" && (
-					<Tooltip content={t("task.boardCleanupBadge")} detail={t("task.boardCleanupHint")}>
-						<span data-testid="task-card-board-cleanup-badge" className="flex-shrink-0 rounded border border-dashed border-danger/60 px-1.5 py-0.5 text-dense font-semibold uppercase tracking-[0.06em] text-danger-strong">
-							{t("task.boardCleanupBadge")}
 						</span>
 					</Tooltip>
 				)}
@@ -1636,6 +1728,7 @@ function TaskCard({ task, project, dispatch, navigate, agents, onLaunchVariants,
 						</button>
 					</Tooltip>
 				)}
+				<LiveTaskAgeStamps task={task} fit={ageFit} testId={`task-card-age-${task.id}`} />
 			</div>
 
 			{/* Rail + body */}
@@ -1693,8 +1786,9 @@ function TaskCard({ task, project, dispatch, navigate, agents, onLaunchVariants,
 						>
 							{displayTitle}
 						</div>
-						{lineage && <LineageCluster lineage={lineage} />}
-						{isTodo && task.preparationError && (
+						{/* A coordinator's created count lives in its role band, so it is stated once. */}
+						{lineage && <LineageCluster lineage={isCoordinator ? { ...lineage, childCount: 0 } : lineage} />}
+						{launchFailedText && (
 							<div
 								role="alert"
 								className="mt-2 flex items-start gap-1.5 rounded-lg border border-danger/30 bg-danger/10 px-2 py-1.5 text-xs text-danger"
@@ -1705,8 +1799,13 @@ function TaskCard({ task, project, dispatch, navigate, agents, onLaunchVariants,
 								>
 									{""}
 								</span>
-								<span className="line-clamp-2 break-words">
-									{t("task.launchFailed", { error: task.preparationError })}
+								{/* A recognized failure is short and ends in the advice to act on, so it is
+								    never clamped; a raw error can be pages of git output. */}
+								<span
+									className={`break-words ${isKnownPreparationFailure(task.preparationError) ? "whitespace-pre-line" : "line-clamp-2"}`}
+									title={launchFailedText}
+								>
+									{launchFailedText}
 								</span>
 							</div>
 						)}
@@ -1771,8 +1870,7 @@ function TaskCard({ task, project, dispatch, navigate, agents, onLaunchVariants,
 									{pickerOpen && (pickerAnchorRef.current ?? labelRowRef.current) && (
 										<LabelPicker
 											project={project}
-											dispatch={dispatch}
-											taskId={task.id}
+											onCreateLabel={(name) => createProjectLabel({ project, name, dispatch, t, taskId: task.id })}
 											onClose={() => setPickerOpen(false)}
 											anchorEl={(pickerAnchorRef.current ?? labelRowRef.current)!}
 											selectedIds={taskLabelIds}
@@ -1802,7 +1900,7 @@ function TaskCard({ task, project, dispatch, navigate, agents, onLaunchVariants,
 
 					{/* SIGNALS + ACTIONS — one segmented bar welded to the bottom edge.
 					    mt-auto is what keeps it there when the rail is the taller column. */}
-					{(!compact || signalGroups.length > 0 || (isTodo && !isDraft)) && <div className={`${compact ? "-mx-2" : "-mx-3"} mt-auto border-t border-edge bg-black/20`}>
+					{(!compact || signalGroups.length > 0 || (isTodo && !isDraft)) && <div className={`${compact ? "-mx-2" : "-mx-3"} mt-auto border-t border-edge bg-base/50`}>
 						{signalGroups.length > 0 && (
 							<div
 								data-testid="task-card-signals"

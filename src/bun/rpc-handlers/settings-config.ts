@@ -2,12 +2,14 @@ import { presetForcesDark } from "../../shared/appearance-preset";
 import { normalizeSimplifiedInterface } from "../../shared/simplified-interface";
 import { noteInterfaceModeChange } from "../interface-onboarding";
 import { chmodSync, existsSync, mkdirSync, symlinkSync, unlinkSync } from "node:fs";
-import { join } from "node:path";
+import { mkdir } from "node:fs/promises";
+import { dirname, join } from "node:path";
 import { PATHS } from "../electrobun-platform";
 import type { AgentCheckResult, AgentModelAvailability, CodingAgent, ConfigSourceEntry, Dev3RepoConfig, GitHubCliStatus, GlobalSettings, HarnessReadinessReport, Project, ProjectSettingsUpdate, RequirementCheckResult, RosettaWarningInfo, ShellAvailability } from "../../shared/types";
 import { SHELL_FALLBACK_ORDER, type ShellFlavor, shellCandidatePaths } from "../../shared/posix-shell";
 import { getUserShell, resolveUserShell, setShellPreference } from "../shell-env";
 import * as data from "../data";
+import * as git from "../git";
 import * as agents from "../agents";
 import { resolveModelAvailability } from "../agent-available-models";
 import { getAgentDirLiveModels } from "../agent-dir-live-models";
@@ -21,6 +23,7 @@ import * as pty from "../pty-server";
 import { tmux } from "../tmux";
 import { setTmuxPaneDimming, setTmuxPaneTitles, writeTmuxConfigs } from "../tmux/config";
 import { loadSettings, saveSettings } from "../settings";
+import { resolveNeedsYouSoundToggles } from "../../shared/task-sound-statuses";
 import { toggleFavorite } from "../../shared/favorites";
 import { DEV3_HOME } from "../paths";
 import { writeDev3SelfShim } from "../cli-self-install";
@@ -28,13 +31,19 @@ import { isFreshStartMode } from "../fresh-start";
 import { spawn } from "../spawn";
 import { getCurrentUiTheme, setCurrentUiTheme } from "../theme-state";
 import { runBoardCopy } from "../board-copy";
+import { ensureInProjectStorageDirs } from "../in-project-storage";
+import { copyHomeDataIntoProject, copyProjectDataToHome } from "../project-storage-switch";
+import { projectTasksFile, storesInProject } from "../../shared/project-storage";
+import { withFileLock } from "../file-lock";
+import { recordStorageSwitch } from "../project-storage-live";
+import { projectClaudeFolderSupported } from "../../shared/agent-env-defaults";
 import { extractConfigFromParams, getPushMessage, getSystemRequirements, log, resolveBinaryPath, setFocusMode } from "./shared";
 import { binaryCandidatesOnPath, tmuxSearchPaths } from "./shared-pure";
-import { agentBinaryPathOverride, brokenCustomPath, isExecutableFile } from "../executable";
+import { agentBinaryPathOverride, brokenCustomPath, enforcedCustomBinaryPaths, isExecutableFile, staleCustomPath } from "../executable";
 import { agentAlternativeInstallCommand, agentInstallCommand } from "../../shared/agent-install";
 import { harnessReadinessFrom } from "../harness-readiness";
 import { validateEnvMap } from "../../shared/env-text";
-import { normalizeProjectName, PROJECT_NAME_MAX_LENGTH, repoConfigEnabled } from "../../shared/types";
+import { GIT_WORKFLOW_NOT_A_REPO_ERROR, gitWorkflowSwitchBlocker, hasGitWorkflow, normalizeProjectName, PROJECT_NAME_MAX_LENGTH, repoConfigEnabled, STORAGE_TRACKED_CONFLICT_ERROR, storageSwitchBlocker } from "../../shared/types";
 
 import { writeShellInit } from "../shell-init";
 import { previewShellPrompt } from "../shell-prompt-preview";
@@ -112,10 +121,74 @@ async function getProjectConfigFiles(params: { projectId: string }): Promise<{ h
 	};
 }
 
+async function assertGitWorkflowSwitchAllowed(project: Project, next: boolean): Promise<void> {
+	const blocker = gitWorkflowSwitchBlocker(project, await data.loadTasks(project));
+	if (blocker?.reason === "virtual") throw new Error("Operations boards have no git workflow to switch on");
+	if (blocker?.reason === "live-tasks") {
+		throw new Error(`Finish ${blocker.count} running task(s) or move them back to To Do before switching the git workflow`);
+	}
+	if (next && !(await git.isGitRepo(project.path))) {
+		throw new Error(GIT_WORKFLOW_NOT_A_REPO_ERROR);
+	}
+}
+
+async function hasTrackedInProjectData(projectPath: string): Promise<boolean> {
+	if (!(await git.isGitRepo(projectPath))) return false;
+	const proc = spawn(["git", "-C", projectPath, "ls-files", ".dev3/data", ".dev3/worktrees"], { stdout: "pipe", stderr: "pipe" });
+	const out = await new Response(proc.stdout).text();
+	await proc.exited;
+	return out.trim().length > 0;
+}
+
+async function assertStorageSwitchAllowed(project: Project, next: "project" | "home"): Promise<void> {
+	const blocker = storageSwitchBlocker(project, await data.loadTasks(project));
+	if (blocker?.reason === "virtual") throw new Error("Operations boards have no project folder to keep data in");
+	if (blocker?.reason === "live-tasks") {
+		throw new Error(`Finish ${blocker.count} running task(s) before switching where dev3 keeps this project's data`);
+	}
+	if (next === "project" && (await hasTrackedInProjectData(project.path))) throw new Error(STORAGE_TRACKED_CONFLICT_ERROR);
+}
+
+/**
+ * Copies the board across and records the new root while holding the tasks-file
+ * locks at both locations, so no board write can land in the copy left behind.
+ * Returns the `storageRoot` now stored.
+ */
+async function switchProjectStorage(project: Project, next: "project" | "home"): Promise<"project" | undefined> {
+	await assertStorageSwitchAllowed(project, next);
+	const storageRoot = next === "project" ? "project" as const : undefined;
+	const [from, to] = [projectTasksFile(DEV3_HOME, project), projectTasksFile(DEV3_HOME, { ...project, storageRoot })];
+	await Promise.all([from, to].map((file) => mkdir(dirname(file), { recursive: true })));
+	// Sorted like moveTaskToProject's locks, so the two can never deadlock.
+	const [first, second] = [from, to].sort();
+	await withFileLock(first, () => withFileLock(second, async () => {
+		if (next === "project") {
+			await ensureInProjectStorageDirs(project.path);
+			await copyHomeDataIntoProject(DEV3_HOME, project.path);
+		}
+		else await copyProjectDataToHome(DEV3_HOME, project.path);
+		await data.updateProject(project.id, { storageRoot });
+		recordStorageSwitch(project.id, storageRoot);
+	}));
+	return storageRoot;
+}
+
+/** Keep a just-added project's board and task dirs inside its folder. Throws when the folder cannot take them. */
+export async function storeNewProjectInProject(project: Project): Promise<Project> {
+	await switchProjectStorage(project, "project");
+	return data.getProject(project.id);
+}
+
 async function updateProjectSettings(params: { projectId: string } & ProjectSettingsUpdate): Promise<Project> {
 	log.info("→ updateProjectSettings", { projectId: params.projectId });
 	assertValidEnvParam(params.env);
 	const project = await data.getProject(params.projectId);
+	if (params.gitWorkflow !== undefined && params.gitWorkflow !== hasGitWorkflow(project)) {
+		await assertGitWorkflowSwitchAllowed(project, params.gitWorkflow);
+	}
+	const storageRoot = params.storageRoot !== undefined && params.storageRoot !== (storesInProject(project) ? "project" : "home")
+		? { storageRoot: await switchProjectStorage(project, params.storageRoot) }
+		: {};
 	// A save may only reach a repo file while the project reads repo files both
 	// before and after this request: a save that is itself switching them off must
 	// not write one on its way out.
@@ -129,6 +202,7 @@ async function updateProjectSettings(params: { projectId: string } & ProjectSett
 		: extractConfigFromParams(params);
 	const updates = {
 		...configUpdates,
+		...storageRoot,
 		...(params.useRepoConfig !== undefined ? { useRepoConfig: params.useRepoConfig } : {}),
 		...(params.name !== undefined ? { name: requireProjectName(params.name) } : {}),
 		...(params.githubAuthHost !== undefined ? { githubAuthHost: params.githubAuthHost } : {}),
@@ -139,6 +213,8 @@ async function updateProjectSettings(params: { projectId: string } & ProjectSett
 		...(params.autoAccountExclusions !== undefined
 			? { autoAccountExclusions: normalizeAccountExclusions(params.autoAccountExclusions) }
 			: {}),
+		// Absent means on, so switching back on drops the key instead of storing true.
+		...(params.gitWorkflow !== undefined ? { gitWorkflow: params.gitWorkflow ? undefined : false } : {}),
 		// A blank prompt is how the UI clears the override: dropped from the
 		// record so the global setting takes over again.
 		...(params.reviewModePrompt !== undefined
@@ -220,9 +296,9 @@ async function getRepoConfigSources(params: { projectId: string; worktreePath?: 
 }
 
 async function getGlobalSettings(): Promise<GlobalSettings> {
-	log.info("→ getGlobalSettings");
+	log.debug("→ getGlobalSettings");
 	const settings = await loadSettings();
-	log.info("← getGlobalSettings", { settings });
+	log.debug("← getGlobalSettings", { settings });
 	return settings;
 }
 
@@ -319,8 +395,16 @@ async function saveGlobalSettings(params: GlobalSettings): Promise<void> {
 		theme: stored.theme,
 		resolvedTheme: stored.resolvedTheme,
 		analyticsDistinctId: stored.analyticsDistinctId ?? params.analyticsDistinctId,
-		// Written only by the account surfaces' Auto row, after the snapshot was taken.
+		// The payload's own toggles win; a snapshot from before the split carries only the
+		// legacy key, so the stored toggles stand in for it rather than being reseeded.
+		...resolveNeedsYouSoundToggles({
+			playSoundOnTaskQuestions: stored.playSoundOnTaskQuestions,
+			playSoundOnTaskReview: stored.playSoundOnTaskReview,
+			...params,
+		}),
+		// Written only by the account surfaces' Auto controls, after the snapshot was taken.
 		autoAccountDefault: stored.autoAccountDefault,
+		autoAccountExclusions: stored.autoAccountExclusions,
 	};
 	if (presetForcesDark(next.appearancePreset)) next.resolvedTheme = "dark";
 	await saveSettings(next);
@@ -485,12 +569,14 @@ async function getLastRoute(): Promise<{ route: string | null }> {
 	return { route };
 }
 
-async function getAppVersion(): Promise<{ version: string; buildChannel: string }> {
+async function getAppVersion(): Promise<{ version: string; buildChannel: string; leanProtocolForcedByEnv: boolean; projectClaudeFolderSupported: boolean }> {
 	log.info("-> getAppVersion");
 	const local = await getLocalVersion();
 	const result = {
 		version: local.version,
 		buildChannel: local.channel,
+		leanProtocolForcedByEnv: process.env.DEV3_LEAN_PROTOCOL === "1",
+		projectClaudeFolderSupported: projectClaudeFolderSupported(process.platform),
 	};
 	log.info("<- getAppVersion", result);
 	return result;
@@ -618,11 +704,16 @@ async function checkAgentAvailability(): Promise<AgentCheckResult[]> {
 	const results: AgentCheckResult[] = allAgents.map((agent) => {
 		// The user's own path always applies; a path cached for a previous base
 		// command is stale, not an error — drop it.
-		const overridePath = agentBinaryPathOverride(agent.id, agent.baseCommand, settings.agentBinaryPaths, settings.agentCustomBinaryPaths);
+		const overridePath = agentBinaryPathOverride(agent.id, agent.baseCommand, settings.agentBinaryPaths, enforcedCustomBinaryPaths(settings));
 		// A broken custom path is an error, never a reason to report the system binary as this agent.
-		const { resolvedPath, customPathError } = brokenCustomPath(agent.id, settings.agentCustomBinaryPaths)
+		const customPathStale = !!staleCustomPath(agent.id, settings);
+		const resolved = brokenCustomPath(agent.id, enforcedCustomBinaryPaths(settings))
 			? { resolvedPath: undefined, customPathError: true }
 			: resolveBinaryPath(agent.baseCommand, overridePath);
+		const resolvedPath = resolved.resolvedPath;
+		// A stale pre-strict path is a warning, not an error: the launch uses PATH. Its cache copy
+		// can still be the override here, which is the only reason resolveBinaryPath flags it.
+		const customPathError = resolved.customPathError && !customPathStale;
 		log.info(`  agent ${agent.id} (${agent.baseCommand}): ${resolvedPath ? "found" : "NOT found"}`, { path: resolvedPath ?? "none" });
 		return {
 			agentId: agent.id,
@@ -634,6 +725,7 @@ async function checkAgentAvailability(): Promise<AgentCheckResult[]> {
 			alternativeInstallCommand: agentAlternativeInstallCommand(agent, process.platform),
 			installUrl: agent.installUrl,
 			customPathError,
+			customPathStale: customPathStale || undefined,
 			customPath: settings.agentCustomBinaryPaths?.[agent.id],
 		};
 	});
@@ -678,6 +770,8 @@ async function setAgentBinaryPath(params: { agentId: string; path: string }): Pr
 	await saveSettings({
 		...settings,
 		agentCustomBinaryPaths: { ...(settings.agentCustomBinaryPaths ?? {}), [params.agentId]: params.path },
+		// Chosen (and checked) now, so it is strict: once broken it fails instead of falling back.
+		strictAgentCustomBinaryPaths: { ...(settings.strictAgentCustomBinaryPaths ?? {}), [params.agentId]: params.path },
 		agentBinaryPaths: { ...(settings.agentBinaryPaths ?? {}), [params.agentId]: params.path },
 	});
 	log.info("<- setAgentBinaryPath saved");
@@ -691,7 +785,9 @@ async function clearAgentBinaryPath(params: { agentId: string }): Promise<void> 
 	// The cache copy setAgentBinaryPath wrote goes too; a different (auto-found) path stays.
 	if (cached[params.agentId] === custom[params.agentId]) delete cached[params.agentId];
 	delete custom[params.agentId];
-	await saveSettings({ ...settings, agentCustomBinaryPaths: custom, agentBinaryPaths: cached });
+	const strict = { ...(settings.strictAgentCustomBinaryPaths ?? {}) };
+	delete strict[params.agentId];
+	await saveSettings({ ...settings, agentCustomBinaryPaths: custom, strictAgentCustomBinaryPaths: strict, agentBinaryPaths: cached });
 	log.info("<- clearAgentBinaryPath saved");
 }
 

@@ -1,3 +1,4 @@
+import { createTaskRefLinkProvider, type TaskRefLinkProvider } from "./terminal-task-refs";
 import { getAppearancePreset, useAppearancePreset } from "./appearance-preset";
 import { CMUX_TERMINAL_THEME } from "./cmux-terminal-theme";
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -28,6 +29,7 @@ import {
 	type NativeStreamRole,
 	type NativeViewerStatus,
 } from "../shared/native-terminal-stream";
+import { redactPtyUrl } from "../shared/pty-url";
 // TEMP DIAGNOSTIC: remove these imports after the terminal copy bug is fixed.
 import type { TerminalCopyDiagnostics } from "./terminal-copy-diagnostics";
 import { installTerminalCopyDiagnostics } from "./terminal-copy-diagnostics";
@@ -77,8 +79,11 @@ import TerminalLinkSheet from "./components/TerminalLinkSheet";
 import { isRemote } from "./utils/platform";
 import { paneHighlightRect, type PaneRectPct } from "./utils/paneHighlight";
 import TerminalSearchBar, { type TerminalSearchBarHandle } from "./components/TerminalSearchBar";
-import { isFinalPtyCloseCode } from "../shared/pty-ws-close-codes";
+import { isFinalPtyCloseCode, PTY_WS_CLOSE } from "../shared/pty-ws-close-codes";
 import { DARK_TERMINAL_THEME, LIGHT_TERMINAL_THEME } from "./terminal-themes";
+import { installTerminalRefHover, type TerminalRefHover } from "./terminal-ref-hover";
+import { TaskRefFloatingPreview } from "./components/TaskRefPreviewCard";
+import { parseRefUri } from "../shared/task-refs";
 
 export function syncTerminalImeAnchor(
 	textarea: HTMLTextAreaElement,
@@ -318,6 +323,12 @@ interface TerminalViewProps {
 	 */
 	onSessionLost?: (reason: string) => void;
 	/**
+	 * The app forgot a session this view was streaming (a server restart). Re-register
+	 * it with the app and resolve true to reconnect once; false falls through to the
+	 * refusal handling above.
+	 */
+	onSessionUnknown?: () => Promise<boolean>;
+	/**
 	 * Touch compose mode (mobile/tablet in browser mode): the terminal must NOT
 	 * summon the on-screen keyboard — taps neither focus the hidden textarea nor
 	 * forward touch→mouse to the canvas. Text entry goes through TerminalComposer;
@@ -353,12 +364,18 @@ const PANE_FOCUS_SHORTCUTS: [string, SplitDirection][] = [
 const COPY_MODE_POLL_MS = 1500;
 
 /**
+ * How long after its press a plain click waits before it leaves tmux history. tmux turns a second
+ * press inside 300 ms (KEYC_CLICK_TIMEOUT) into a double-click; the rest is slack for the wire.
+ */
+const TMUX_MULTI_CLICK_MS = 350;
+
+/**
  * ghostty-web's `scrollback` is a byte cap (default 10 KB ≈ 600 rows); tmux keeps its own
  * history, a native pane has only this one. 50 MB ≈ 33k rows at 120 cols, allocated as output arrives.
  */
 const NATIVE_SCROLLBACK_BYTES = 50_000_000;
 
-function TerminalView({ ptyUrl, taskId, projectId, onReady, onNativeStatus, native, onSessionLost, touchComposeMode, onScrolledIntoHistory, onFocusDirection }: TerminalViewProps) {
+function TerminalView({ ptyUrl, taskId, projectId, onReady, onNativeStatus, native, onSessionLost, onSessionUnknown, touchComposeMode, onScrolledIntoHistory, onFocusDirection }: TerminalViewProps) {
 	const t = useT();
 	// Rebuild budget for a dead ghostty renderer (see recoverFromRendererCrash).
 	const [terminalGeneration, setTerminalGeneration] = useState(0);
@@ -379,6 +396,7 @@ function TerminalView({ ptyUrl, taskId, projectId, onReady, onNativeStatus, nati
 	const searchOwnsSelectionRef = useRef(false);
 	// The link a touch user tapped — rendered as the Open / Copy sheet.
 	const [touchLink, setTouchLink] = useState<TouchLink | null>(null);
+	const [refHover, setRefHover] = useState<TerminalRefHover | null>(null);
 	// The pane the search resolved to, and its %-rect over the terminal canvas —
 	// drawn as a frame so a multi-pane layout shows WHICH pane is being searched.
 	const [searchPaneId, setSearchPaneId] = useState<string | null>(null);
@@ -430,6 +448,8 @@ function TerminalView({ ptyUrl, taskId, projectId, onReady, onNativeStatus, nati
 	onNativeStatusRef.current = onNativeStatus;
 	const onSessionLostRef = useRef(onSessionLost);
 	onSessionLostRef.current = onSessionLost;
+	const onSessionUnknownRef = useRef(onSessionUnknown);
+	onSessionUnknownRef.current = onSessionUnknown;
 	// Mouse-copy keeps tmux copy mode alive so the scrollback viewport does not
 	// jump to live output. Remember when that mode may be active so the next
 	// plain click can return to live input without requiring Escape.
@@ -537,6 +557,15 @@ function TerminalView({ ptyUrl, taskId, projectId, onReady, onNativeStatus, nati
 	}, [copyModePending, exitCopyModeIfNeeded, followLiveOutput]);
 	const mouseGestureDraggedRef = useRef(false);
 	const appearancePreset = useAppearancePreset();
+	// A double- or triple-click selects in tmux history, so none of its clicks may leave it.
+	const lastPressAtRef = useRef(Number.NEGATIVE_INFINITY);
+	const pressContinuesMultiClickRef = useRef(false);
+	const clickExitTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+	const cancelClickExit = useCallback(() => {
+		if (clickExitTimerRef.current) clearTimeout(clickExitTimerRef.current);
+		clickExitTimerRef.current = null;
+	}, []);
+	useEffect(() => cancelClickExit, [cancelClickExit]);
 	const [resolvedTheme, setResolvedTheme] = useState<"dark" | "light">(
 		() => (document.documentElement.dataset.theme as "dark" | "light") || "dark",
 	);
@@ -798,6 +827,9 @@ function TerminalView({ ptyUrl, taskId, projectId, onReady, onNativeStatus, nati
 		let ws: WebSocket | null = null;
 		let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 		let reconnectAttempt = 0;
+		// Output arrived since the last re-registration, so an UNKNOWN_SESSION now
+		// means the app forgot a live session, not that it never existed.
+		let streamedSinceReregister = false;
 		let terminalInputBound = false;
 		let wasHidden = document.visibilityState === "hidden";
 		let layoutObserver: ResizeObserver | null = null;
@@ -809,6 +841,7 @@ function TerminalView({ ptyUrl, taskId, projectId, onReady, onNativeStatus, nati
 		let linkUnderlines: FilePathUnderlinesHandle | null = null;
 		let osc8Hover: Osc8HoverHandle | null = null;
 		let filePathLinks: FilePathLinkProvider | null = null;
+		let taskRefLinks: TaskRefLinkProvider | null = null;
 		// URI capture for OSC 8 hyperlinks — the wasm terminal never exposes a
 		// link's URI back to JS, so it is remembered from the raw PTY stream.
 		const osc8Tracker = createOsc8Tracker();
@@ -853,7 +886,8 @@ function TerminalView({ ptyUrl, taskId, projectId, onReady, onNativeStatus, nati
 			log: logCopyEvent,
 		});
 
-		debugLog("terminal", "[TerminalView] useEffect fired", { ptyUrl, taskId: taskId.slice(0, 8) });
+		const diagnosticPtyUrl = redactPtyUrl(ptyUrl);
+		debugLog("terminal", "[TerminalView] useEffect fired", { ptyUrl: diagnosticPtyUrl, taskId: taskId.slice(0, 8) });
 
 		// Preload bundled font before creating the terminal.
 		// Canvas rendering doesn't trigger CSS @font-face loading, so the
@@ -1055,6 +1089,11 @@ function TerminalView({ ptyUrl, taskId, projectId, onReady, onNativeStatus, nati
 				onResolutionsChanged: () => linkUnderlines?.requestRedraw(),
 			});
 			term.registerLinkProvider(filePathLinks);
+			taskRefLinks = createTaskRefLinkProvider({
+				term,
+				onActivate: (uri) => void activateOsc8Uri(uri, { t: tRef.current, taskId, projectId }),
+			});
+			term.registerLinkProvider(taskRefLinks);
 			// OSC 8 hyperlinks (agents wrap markdown links in them). ghostty-web
 			// underlines them on hover by itself but cannot recover the URI from
 			// wasm, so this provider resolves it via the stream tracker.
@@ -1081,16 +1120,32 @@ function TerminalView({ ptyUrl, taskId, projectId, onReady, onNativeStatus, nati
 				container: containerRef.current,
 				linkAt: osc8Provider.linkAt,
 			});
+			// `<seq:N>` / `<pr:N>` under the mouse feed the floating preview card.
+			termSubs.push(installTerminalRefHover({
+				term,
+				container: containerRef.current,
+				refAt: (y, x) => {
+					const plain = taskRefLinks?.linkAt(y, x);
+					if (plain && parseRefUri(plain)) return plain;
+					const osc8 = osc8Provider.linkAt(y, x)?.uri;
+					return osc8 && parseRefUri(osc8) ? osc8 : undefined;
+				},
+				onChange: setRefHover,
+			}));
 			linkUnderlines = installFilePathUnderlines({
 				term,
 				container: containerRef.current,
-				linksForRows: sharedScanLinks(term, [filePathLinks]),
+				linksForRows: sharedScanLinks(term, [filePathLinks, taskRefLinks]),
 			});
 			// Touch has no Cmd/Ctrl, so every provider above is a dead link on a
 			// phone: a tap on any of them opens the Open / Copy sheet instead. Same
 			// activations as the modifier click, in the same precedence.
 			const linkCtx = () => ({ t: tRef.current, taskId, projectId });
 			const touchLinkSources: TouchLinkSource[] = [
+				(y, x) => {
+					const ref = taskRefLinks?.linkAt(y, x);
+					return ref ? { kind: "web", target: ref, open: () => void activateOsc8Uri(ref, linkCtx()) } : undefined;
+				},
 				(y, x) => {
 					const hit = osc8Provider.linkAt(y, x);
 					return hit && osc8TouchLink(hit.uri, () => void activateOsc8Uri(hit.uri, linkCtx()));
@@ -2117,7 +2172,6 @@ function TerminalView({ ptyUrl, taskId, projectId, onReady, onNativeStatus, nati
 				screenResetForThisTerminal = true;
 				writeToTerminal("\x1bc", false);
 			}
-			const diagnosticPtyUrl = ptyUrl.replace(/([?&]token=)[^&]+/, "$1***");
 			debugLog("terminal", "[TerminalView] Creating WebSocket connection to", diagnosticPtyUrl);
 			let socket: WebSocket;
 			try {
@@ -2151,6 +2205,7 @@ function TerminalView({ ptyUrl, taskId, projectId, onReady, onNativeStatus, nati
 			socket.onmessage = (event) => {
 				if (socket !== ws) return;
 				if (disposed) return;
+				streamedSinceReregister = true;
 				try {
 					latency.noteOutput();
 					if (typeof event.data === "string") {
@@ -2215,14 +2270,18 @@ function TerminalView({ ptyUrl, taskId, projectId, onReady, onNativeStatus, nati
 					try { term.writeln("\r\n\x1b[2m[session ended]\x1b[0m"); } catch { /* disposed */ }
 					return;
 				}
+				const reregister = onSessionUnknownRef.current;
+				if (event.code === PTY_WS_CLOSE.UNKNOWN_SESSION && streamedSinceReregister && reregister) {
+					streamedSinceReregister = false;
+					const refused = () => { if (!disposed) refuseSession(term, event.reason); };
+					void reregister().then((ok) => {
+						if (!ok) refused();
+						else if (!disposed) connectPty(term, fit);
+					}, refused);
+					return;
+				}
 				if (isFinalPtyCloseCode(event.code)) {
-					const reason = event.reason || "rejected by the app";
-					const owner = onSessionLostRef.current;
-					if (owner) {
-						owner(reason);
-						return;
-					}
-					try { term.writeln(`\r\n\x1b[2m[no terminal session — ${reason}]\x1b[0m`); } catch { /* disposed */ }
+					refuseSession(term, event.reason);
 					return;
 				}
 				schedulePtyReconnect(term, fit);
@@ -2256,6 +2315,16 @@ function TerminalView({ ptyUrl, taskId, projectId, onReady, onNativeStatus, nati
 				}),
 			);
 			terminalInputBound = true;
+		}
+
+		function refuseSession(term: Terminal, closeReason: string): void {
+			const reason = closeReason || "rejected by the app";
+			const owner = onSessionLostRef.current;
+			if (owner) {
+				owner(reason);
+				return;
+			}
+			try { term.writeln(`\r\n\x1b[2m[no terminal session — ${reason}]\x1b[0m`); } catch { /* disposed */ }
 		}
 
 		function schedulePtyReconnect(term: Terminal, fit: FitAddon): void {
@@ -2360,6 +2429,8 @@ function TerminalView({ ptyUrl, taskId, projectId, onReady, onNativeStatus, nati
 			linkUnderlines = null;
 			osc8Hover?.dispose();
 			osc8Hover = null;
+			taskRefLinks?.dispose?.();
+			taskRefLinks = null;
 			filePathLinks?.dispose();
 			filePathLinks = null;
 			osc8Tracker.dispose();
@@ -2905,6 +2976,15 @@ function TerminalView({ ptyUrl, taskId, projectId, onReady, onNativeStatus, nati
 		// eslint-disable-next-line react-hooks/exhaustive-deps
 	}, []);
 
+	/** Capture phase: the canvas mouse reporter stops this press before it would bubble here. */
+	function handleTerminalPress(event: React.MouseEvent<HTMLDivElement>) {
+		if (event.button !== 0) return;
+		const now = Date.now();
+		pressContinuesMultiClickRef.current = now - lastPressAtRef.current <= TMUX_MULTI_CLICK_MS;
+		lastPressAtRef.current = now;
+		cancelClickExit();
+	}
+
 	function handleTerminalClick(event: React.MouseEvent<HTMLDivElement>) {
 		try { termRef.current?.focus(); } catch { /* disposed */ }
 		if (touchComposeModeRef.current) return;
@@ -2916,7 +2996,18 @@ function TerminalView({ ptyUrl, taskId, projectId, onReady, onNativeStatus, nati
 			mouseGestureDraggedRef.current = false;
 			return;
 		}
-		void exitCopyModeIfNeeded();
+		// tmux may still turn this press into a double- or triple-click selection, which has
+		// to find the pane in history: only a click that stays single resumes live input.
+		if (pressContinuesMultiClickRef.current || !copyModePending()) return;
+		const wait = lastPressAtRef.current + TMUX_MULTI_CLICK_MS - Date.now();
+		if (wait <= 0) {
+			void exitCopyModeIfNeeded();
+			return;
+		}
+		clickExitTimerRef.current = setTimeout(() => {
+			clickExitTimerRef.current = null;
+			void exitCopyModeIfNeeded();
+		}, wait);
 	}
 
 	return (
@@ -2932,6 +3023,7 @@ function TerminalView({ ptyUrl, taskId, projectId, onReady, onNativeStatus, nati
 				// ghostty-web makes this element contenteditable; WebKit then paints its native
 				// caret beside the canvas — a full-height blinking accent line (#2124).
 				style={{ backgroundColor: termBg, caretColor: "transparent" }}
+				onMouseDownCapture={handleTerminalPress}
 				onClick={handleTerminalClick}
 				onContextMenu={(e) => e.preventDefault()}
 				onDragOver={handleDragOver}
@@ -2965,6 +3057,7 @@ function TerminalView({ ptyUrl, taskId, projectId, onReady, onNativeStatus, nati
 				/>
 			)}
 			<TerminalLinkSheet link={touchLink} onClose={() => setTouchLink(null)} taskId={taskId} />
+			<TaskRefFloatingPreview hover={refHover} contextProjectId={projectId} />
 			{searchOpen && (
 				<TerminalSearchBar
 					ref={searchBarRef}

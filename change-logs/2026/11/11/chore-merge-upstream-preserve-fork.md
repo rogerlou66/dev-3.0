@@ -1,0 +1,1 @@
+Integrate upstream v1.64.0 and subsequent fixes through ab63f116f into an isolated branch based on rl-main. Preserve the fork's telemetry and updater removal, opt-in task cleanup, custom polling and review behavior, Clarity appearance, task-card layouts, and Workspace Inbox visibility while adopting the new board views and local task references.

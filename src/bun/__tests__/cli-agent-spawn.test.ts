@@ -72,6 +72,14 @@ describe("managed CLI agent spawning", () => {
 		expect(push.mock.calls[0][1].spawn.choice).not.toHaveProperty("accountId");
 		expect(vi.mocked(tmuxPtyHandlers.spawnAgentInTask).mock.calls[0][0]).not.toHaveProperty("accountId");
 	});
+	it("seeds the approval dialog with the task's AWS profile and launches with the approved one", async () => {
+		const pending = spawnCliAgent({ ...options(), task: { ...task, bedrockProfile: "og" } });
+		await vi.waitFor(() => expect(push).toHaveBeenCalledWith("agentLaunchRequested", expect.anything()));
+		expect(push.mock.calls[0][1].spawn.choice).toMatchObject({ bedrockProfile: "og" });
+		resolveAgentRequest(push.mock.calls[0][1].requestId, { approved: true, launch: { variants: [{ agentId: "agent-1", configId: "config-1", bedrockProfile: "sandbox" }] } });
+		await pending;
+		expect(vi.mocked(tmuxPtyHandlers.spawnAgentInTask).mock.calls[0][0]).toMatchObject({ bedrockProfile: "sandbox" });
+	});
 	it("asks even when adding an agent to the requesting task itself", async () => {
 		const pending = spawnCliAgent(options());
 		await answer(false); await pending;
@@ -187,7 +195,7 @@ describe("managed CLI agent spawning", () => {
 });
 describe("validateLaunchSuggestion", () => {
 	it("shows the custom-executable error, not an install hint, when the chosen path is broken", async () => {
-		vi.mocked(loadSettings).mockResolvedValueOnce({ defaultAgentId: "agent-1", agentCustomBinaryPaths: { "agent-1": "/gone/codex" } } as never);
+		vi.mocked(loadSettings).mockResolvedValueOnce({ defaultAgentId: "agent-1", agentCustomBinaryPaths: { "agent-1": "/gone/codex" }, strictAgentCustomBinaryPaths: { "agent-1": "/gone/codex" } } as never);
 		vi.mocked(settingsConfigHandlers.checkAgentAvailability).mockResolvedValueOnce([{ agentId: "agent-1", installed: false, customPathError: true, installCommand: "npm i -g codex" }] as any);
 		const error = await validateLaunchSuggestion({ agentId: "agent-1", configId: "config-1" }).catch((e) => e);
 		expect(String(error)).toContain("not found or not executable: /gone/codex");

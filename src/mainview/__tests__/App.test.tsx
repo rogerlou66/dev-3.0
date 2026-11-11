@@ -1,6 +1,7 @@
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import App from "../App";
+import { registerBoardViewCommandHandler, resetBoardViewCommandsForTests } from "../board-views/view-commands";
 import { I18nProvider } from "../i18n";
 import type { SecretRequest } from "../../shared/secret-request";
 
@@ -20,6 +21,7 @@ vi.mock("../rpc", () => ({
 			getSystemLoad: vi.fn().mockResolvedValue(null),
 			checkSystemRequirements: vi.fn().mockResolvedValue([]),
 			getRosettaWarning: vi.fn().mockResolvedValue(null),
+			getLaunchLocationIssue: vi.fn().mockResolvedValue(null),
 			getTmuxServerNotice: vi.fn().mockResolvedValue({ predatesLaunchd: false }),
 			checkGhAvailable: vi.fn().mockResolvedValue({ available: true, notInstalled: false }),
 			getProjects: vi.fn().mockResolvedValue([]),
@@ -245,7 +247,7 @@ import { confirm } from "../confirm";
 
 vi.mock("../confirm", () => ({
 	confirm: vi.fn().mockResolvedValue(false),
-	ConfirmHost: () => null,
+	ConfirmHost: () => <div data-testid="confirm-host" />,
 	// The stubbed host is always "mounted" here — the real readiness wait is
 	// covered in confirm.test.tsx against the real ConfirmHost.
 	whenConfirmHostMounted: vi.fn().mockResolvedValue(true),
@@ -333,6 +335,35 @@ describe("App keyboard shortcuts", () => {
 
 	afterEach(() => {
 		Object.defineProperty(globalThis, "navigator", { value: realNavigator, writable: true, configurable: true });
+	});
+
+	describe("launch-location gate", () => {
+		const issue = {
+			kind: "disk-image" as const,
+			bundlePath: "/Volumes/dev-3.0/dev-3.0.app",
+			volumePath: "/Volumes/dev-3.0",
+			destination: "/Applications/dev-3.0.app",
+			reason: "read-only",
+		};
+
+		afterEach(() => {
+			vi.mocked(api.request.getLaunchLocationIssue).mockResolvedValue(null);
+			(window as Window & { __electrobunWebviewId?: number }).__electrobunWebviewId = 1;
+		});
+
+		it("blocks the desktop app when it runs from a read-only installer", async () => {
+			vi.mocked(api.request.getLaunchLocationIssue).mockResolvedValue(issue);
+			await renderApp();
+			expect(await screen.findByTestId("launch-location-gate")).toBeInTheDocument();
+		});
+
+		it("never asks, or shows it, in a remote browser", async () => {
+			delete (window as unknown as Record<string, unknown>).__electrobunWebviewId;
+			vi.mocked(api.request.getLaunchLocationIssue).mockResolvedValue(issue);
+			await renderApp();
+			expect(api.request.getLaunchLocationIssue).not.toHaveBeenCalled();
+			expect(screen.queryByTestId("launch-location-gate")).toBeNull();
+		});
 	});
 
 	it("opens the native pane layout lab from the debug menu action", async () => {
@@ -609,6 +640,34 @@ describe("App keyboard shortcuts", () => {
 		});
 	});
 
+	describe("board view chord (v 1..9 / v v)", () => {
+		afterEach(() => resetBoardViewCommandsForTests());
+
+		it("v then a digit picks the Nth view, v then v the previous one", async () => {
+			await renderApp();
+			const handler = vi.fn(() => true);
+			registerBoardViewCommandHandler(handler);
+			await userEvent.keyboard("v2");
+			expect(handler).toHaveBeenLastCalledWith({ kind: "nth", n: 2 }, false);
+			await userEvent.keyboard("vv");
+			expect(handler).toHaveBeenLastCalledWith({ kind: "previous" }, false);
+			expect(handler).toHaveBeenCalledTimes(2);
+		});
+
+		it("is inert off a board, and while typing in a field", async () => {
+			await renderApp();
+			await userEvent.keyboard("v2");
+			const handler = vi.fn(() => true);
+			registerBoardViewCommandHandler(handler);
+			const input = document.createElement("input");
+			document.body.appendChild(input);
+			input.focus();
+			await userEvent.keyboard("v2");
+			input.remove();
+			expect(handler).not.toHaveBeenCalled();
+		});
+	});
+
 	describe("history navigation aliases", () => {
 		it("uses Ctrl+- for back and Ctrl+Shift+- for forward", async () => {
 			await renderApp();
@@ -874,6 +933,38 @@ describe("App keyboard shortcuts", () => {
 			await userEvent.click(screen.getByRole("button", { name: "Exit full screen" }));
 			expect(screen.queryByTestId("terminal-immersive-chrome")).not.toBeInTheDocument();
 			expect(screen.getByTestId("project-screen")).toHaveAttribute("data-active-task-id", "t1");
+		});
+
+		// Agents block on these answers, so immersive must not hide the hosts that ask:
+		// with no ConfirmHost mounted, confirm() declines on the user's behalf.
+		it("keeps confirmations and agent requests answerable in immersive mode", async () => {
+			vi.mocked(api.request.getProjects).mockResolvedValue(projects);
+			vi.mocked(api.request.getLastRoute).mockResolvedValue({
+				route: JSON.stringify({ screen: "task", projectId: "p1", taskId: "t1" }),
+			});
+
+			await renderApp();
+			await userEvent.keyboard("{F11}");
+			expect(screen.getByTestId("terminal-immersive-chrome")).toBeInTheDocument();
+			expect(screen.getByTestId("confirm-host")).toBeInTheDocument();
+
+			await act(async () => {
+				window.dispatchEvent(new CustomEvent("rpc:agentLaunchRequested", {
+					detail: {
+						requestId: "launch-immersive",
+						taskId: "t1",
+						projectId: "p1",
+						taskTitle: "Peer task",
+						targetStatus: "in-progress",
+						scratch: false,
+						requesterSeq: 42,
+						requesterTitle: "Asking task",
+						subject: { seqLabel: "7", projectName: "Alpha", overview: "Waiting to start." },
+					},
+				}));
+			});
+			expect(screen.getByRole("dialog", { name: /Peer task|Start/i })).toBeInTheDocument();
+			expect(screen.getByTestId("terminal-immersive-chrome")).toBeInTheDocument();
 		});
 
 		it("Cmd/Ctrl+Shift+F toggles immersive mode on a task terminal", async () => {
@@ -4226,6 +4317,23 @@ describe("App keyboard shortcuts", () => {
 			expect(api.request.moveTask).not.toHaveBeenCalled();
 		});
 
+		it("says the folder is kept, not destroyed, when the project's git workflow is off", async () => {
+			vi.mocked(api.request.getProjects).mockResolvedValue([
+				{ id: "p1", name: "Alpha", path: "/a", setupScript: "", devScript: "", cleanupScript: "", defaultBaseBranch: "main", createdAt: "", gitWorkflow: false },
+			]);
+			vi.mocked(confirm).mockResolvedValue(false);
+
+			await renderApp();
+			await fireAgentCompletionRequested("req-f1", "t1", "p1");
+
+			await waitFor(() => {
+				expect(api.request.respondToAgentCompletionRequest).toHaveBeenCalledWith({ requestId: "req-f1", approved: false });
+			});
+			const opts = vi.mocked(confirm).mock.calls[0][0];
+			expect(opts.message).toContain("The working folder and its files are kept.");
+			expect(opts.message).not.toContain("destroy the worktree");
+		});
+
 		it("passes the task subject (project, seq, priority, labels, overview) into the confirm dialog", async () => {
 			vi.mocked(confirm).mockResolvedValue(false);
 			await renderApp();
@@ -4314,6 +4422,23 @@ describe("App keyboard shortcuts", () => {
 			// mis-click must not get past a warning that has not arrived yet.
 			expect(opts.deferred?.gateConfirm).toBe(true);
 			expect(api.request.getUnsavedWork).toHaveBeenCalledWith({ taskId: "t1", projectId: "p1" });
+		});
+
+		it("says the folder is kept, not deleted, when the project's git workflow is off", async () => {
+			vi.mocked(api.request.getProjects).mockResolvedValue([
+				{ id: "p1", name: "Alpha", path: "/a", setupScript: "", devScript: "", cleanupScript: "", defaultBaseBranch: "main", createdAt: "", gitWorkflow: false },
+			]);
+			vi.mocked(confirm).mockResolvedValue(false);
+
+			await renderApp();
+			await fireAgentCancellationRequested("req-c9", "t1", "p1");
+
+			await waitFor(() => {
+				expect(api.request.respondToAgentCancellationRequest).toHaveBeenCalledWith({ requestId: "req-c9", approved: false });
+			});
+			const opts = vi.mocked(confirm).mock.calls[0][0];
+			expect(opts.message).toContain("The working folder and its files are kept.");
+			expect(opts.confirmLabel).toBe("Cancel task");
 		});
 
 		it("responds with approved:false and stays in place when declined", async () => {
@@ -4468,6 +4593,20 @@ describe("App keyboard shortcuts", () => {
 			expect(opts.deferred?.gateConfirm).toBe(true);
 		});
 
+		it("says the branch is kept when the task's branch survives the reset", async () => {
+			vi.mocked(confirm).mockResolvedValue(false);
+			await renderApp();
+			await act(async () => {
+				window.dispatchEvent(new CustomEvent("rpc:agentResetRequested", {
+					detail: { requestId: "req-r2", taskId: "t1", projectId: "p1", taskTitle: "Ops task", branchKept: true },
+				}));
+			});
+			await waitFor(() => expect(confirm).toHaveBeenCalled());
+			const message = vi.mocked(confirm).mock.calls[0][0].message as string;
+			expect(message).toContain("branch is kept");
+			expect(message).not.toContain("plus its branch");
+		});
+
 		it("replays a pending reset request on connect", async () => {
 			vi.mocked(api.request.listPendingResetRequests).mockResolvedValue([
 				{ requestId: "req-r-orphan", taskId: "t1", projectId: "p1", taskTitle: "Stranded", subject: undefined },
@@ -4549,6 +4688,29 @@ describe("App keyboard shortcuts", () => {
 			});
 
 			expect(vi.mocked(confirm)).toHaveBeenCalledTimes(1);
+		});
+
+		// The replay lists a request, then waits for the confirm host. If the task
+		// completed by another path in that gap, the backend voided the request and
+		// pushed `agentRequestResolved` — the dialog must never open for it.
+		it("never opens a replayed dialog whose request resolved while it was being listed", async () => {
+			let releaseList!: (value: unknown) => void;
+			vi.mocked(api.request.listPendingCompletionRequests).mockReturnValue(
+				new Promise((resolve) => { releaseList = resolve; }) as never,
+			);
+			vi.mocked(confirm).mockResolvedValue(false);
+
+			await renderApp();
+			await act(async () => {
+				window.dispatchEvent(new CustomEvent("rpc:agentRequestResolved", {
+					detail: { requestId: "req-done-meanwhile", kind: "complete", taskId: "t1", projectId: "p1" },
+				}));
+				releaseList([{ requestId: "req-done-meanwhile", taskId: "t1", projectId: "p1", taskTitle: "Done task", subject: undefined }]);
+			});
+			await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
+
+			expect(vi.mocked(confirm)).not.toHaveBeenCalled();
+			expect(api.request.respondToAgentCompletionRequest).not.toHaveBeenCalled();
 		});
 	});
 

@@ -104,6 +104,8 @@ export interface GlobalSettings {
 	cloneBaseDirectory?: string;
 	/** Last position of the Add Project dialog's auto-configure switch. Absent = off. */
 	autoConfigureNewProjects?: boolean;
+	/** Last position of the Add Project dialog's "keep dev3 data in the project folder" switch. Absent = off. */
+	newProjectsStoreInProject?: boolean;
 	customBinaryPaths?: Record<string, string>; // requirementId → custom binary path
 	agentBinaryPaths?: Record<string, string>; // agentId → resolved binary path
 	/**
@@ -113,6 +115,13 @@ export interface GlobalSettings {
 	 * points wherever the user wants and is never second-guessed.
 	 */
 	agentCustomBinaryPaths?: Record<string, string>;
+	/**
+	 * agentId → the custom path the user chose in a build that enforces it. Only a
+	 * custom path equal to its entry here is strict (a broken one fails the launch);
+	 * one saved earlier, or rewritten by an older build, keeps the PATH fallback it
+	 * was saved under, with a warning. See decisions/2026/11/04/grandfather-stale-custom-agent-paths.md.
+	 */
+	strictAgentCustomBinaryPaths?: Record<string, string>;
 	/**
 	 * Beta: reorder right-to-left text (Hebrew, Arabic) for display in terminal
 	 * panes. Display-only — copied text keeps its logical order, while mouse
@@ -160,10 +169,11 @@ export interface GlobalSettings {
 	lowBatteryAnnounced?: boolean;
 	playSoundOnTaskComplete?: boolean;
 	/**
-	 * Chime when a task enters Your Review or User questions. Off unless an
-	 * explicit `true`: those moves happen at the end of every agent turn.
+	 * Chime when a task enters Has Questions / Your Review. Each is off unless an
+	 * explicit `true`; one never stored is seeded by the legacy `playSoundOnTaskNeedsYou`.
 	 */
-	playSoundOnTaskNeedsYou?: boolean;
+	playSoundOnTaskQuestions?: boolean;
+	playSoundOnTaskReview?: boolean;
 	externalApps?: ExternalApp[]; // user-configured apps for "Open in..." menus
 	tipsDisabled?: boolean;
 	/**
@@ -171,6 +181,8 @@ export interface GlobalSettings {
 	 * Disabled unless explicitly enabled.
 	 */
 	autoCleanupTaskHistory?: boolean;
+	/** Inject the short agent protocol at launch instead of the full one. Off unless true; `DEV3_LEAN_PROTOCOL=1` also turns it on. */
+	leanAgentProtocol?: boolean;
 	/**
 	 * Set the first time the user opens help mode. Until then the header's `?`
 	 * rests highlighted on the main screens — help mode is the product's only
@@ -271,6 +283,11 @@ export interface GlobalSettings {
 	 * `activeId` stays untouched so older builds keep a valid default.
 	 */
 	autoAccountDefault?: { claude?: true; codex?: true };
+	/**
+	 * Logins Auto never picks, in any project — e.g. a personal account kept out
+	 * of a work pool. Same keys as `Project.autoAccountExclusions`.
+	 */
+	autoAccountExclusions?: string[];
 	/**
 	 * Remembered state of the Watch toggle in the launch/create-variant modal.
 	 * When a task is launched, the toggle's on/off choice is persisted here and

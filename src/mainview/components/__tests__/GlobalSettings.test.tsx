@@ -41,6 +41,7 @@ vi.mock("../../rpc", () => ({
 				.fn()
 				.mockResolvedValue({ available: true, tmuxSupported: true, diagnostics: [] }),
 			getNewTaskTerminalBackend: vi.fn().mockResolvedValue({ backend: null }),
+			getAppVersion: vi.fn().mockResolvedValue({ version: "0.0.0", channel: "stable", leanProtocolForcedByEnv: false }),
 			getShellAvailability: vi.fn().mockResolvedValue({
 				resolved: { path: "/bin/zsh", flavor: "zsh", requested: "auto", fellBack: false },
 				installed: { zsh: "/bin/zsh", bash: "/bin/bash", sh: "/bin/sh" },
@@ -53,6 +54,13 @@ vi.mock("../../rpc", () => ({
 			// Model catalog surfaces: an empty catalog keeps them quiet, which is
 			// what every assertion in this suite assumes.
 			modelCatalogGet: vi.fn().mockResolvedValue({ providers: [], models: [] }),
+			claudeModStatus: vi.fn().mockResolvedValue({
+				modId: "prismantis",
+				claudeAvailable: true,
+				installed: false,
+				enabled: false,
+				version: null,
+			}),
 			modelSidecarStatus: vi.fn().mockResolvedValue({
 				running: false,
 				starting: false,
@@ -462,6 +470,43 @@ describe("GlobalSettings", () => {
 			const saved = mockedApi.request.saveGlobalSettings.mock.calls.map((c) => c[0]);
 			expect(saved.some((s) => s.defaultConfigId !== "cfg-1")).toBe(false);
 			expect(saved[saved.length - 1]).toEqual({ ...stored, watchByDefault: true });
+		});
+	});
+
+	describe("feature tips switch", () => {
+		function getTipsSwitch() {
+			return screen.getByRole("switch", { name: "Show feature tips" });
+		}
+
+		it("reads as on, with the accent track, while tips are shown", async () => {
+			setupMocks();
+			renderGlobalSettings("tasks");
+			await waitForLoad();
+
+			await waitFor(() => expect(getTipsSwitch()).toHaveAttribute("aria-checked", "true"));
+			expect(getTipsSwitch()).toHaveClass("bg-accent");
+		});
+
+		it("reads as off, with a neutral track, once tips are disabled", async () => {
+			setupMocks(mockAgents, { ...mockGlobalSettings, tipsDisabled: true });
+			renderGlobalSettings("tasks");
+			await waitForLoad();
+
+			await waitFor(() => expect(getTipsSwitch()).toHaveAttribute("aria-checked", "false"));
+			expect(getTipsSwitch()).not.toHaveClass("bg-accent");
+		});
+
+		it("turns tips off when clicked while they are shown", async () => {
+			setupMocks();
+			const user = userEvent.setup();
+			renderGlobalSettings("tasks");
+			await waitForLoad();
+
+			await user.click(getTipsSwitch());
+
+			expect(mockedApi.request.saveGlobalSettings).toHaveBeenCalledWith(
+				expect.objectContaining({ tipsDisabled: true }),
+			);
 		});
 	});
 

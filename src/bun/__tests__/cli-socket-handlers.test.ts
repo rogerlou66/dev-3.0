@@ -29,6 +29,8 @@ vi.mock("../data", () => ({
 	updateProjectWith: vi.fn(),
 }));
 
+vi.mock("../task-sessions", () => ({ rememberTaskSession: vi.fn() }));
+
 vi.mock("../git", () => ({
 	createWorktree: vi.fn(),
 	removeWorktree: vi.fn(),
@@ -108,6 +110,7 @@ vi.mock("../rpc-handlers", () => {
 		isActive: vi.fn((status: string) => ACTIVE.includes(status)),
 		activateTask: vi.fn(),
 		createTask: vi.fn(),
+		deleteTask: vi.fn(),
 		moveTask: vi.fn(),
 		runCleanupScript: vi.fn(),
 		emitTaskSound: vi.fn(),
@@ -264,6 +267,10 @@ vi.mock("../cloudflare-tunnel", () => ({
 	},
 }));
 
+vi.mock("../codex-turn-watch", () => ({
+	codexTurnWatches: { observe: vi.fn(), endTurn: vi.fn(), forgetTask: vi.fn(), close: vi.fn(), check: vi.fn() },
+}));
+
 vi.mock("node:fs", () => ({
 	existsSync: vi.fn(() => false),
 	readdirSync: vi.fn(() => []),
@@ -274,8 +281,9 @@ vi.mock("node:fs", () => ({
 
 import * as data from "../data";
 import * as git from "../git";
+import { rememberTaskSession } from "../task-sessions";
 import * as pty from "../pty-server";
-import { activateTask, createTask, moveTask, runCleanupScript, emitTaskSound, getPushMessage, notifyFromCliDesktop, isAppForeground, getActiveContext, isNotificationSuppressed, activeNotificationSuppression, isProjectSilenced, pushCliAttention, dropQueuedAttention, pushCliToast, pushCliShowImage, pushCliShowArtifact, setFocusMode, clearMergeNotification } from "../rpc-handlers";
+import { activateTask, createTask, deleteTask, moveTask, runCleanupScript, emitTaskSound, getPushMessage, notifyFromCliDesktop, isAppForeground, getActiveContext, isNotificationSuppressed, activeNotificationSuppression, isProjectSilenced, pushCliAttention, dropQueuedAttention, pushCliToast, pushCliShowImage, pushCliShowArtifact, setFocusMode, clearMergeNotification } from "../rpc-handlers";
 import { appendNotificationLog } from "../notification-log";
 import { loadSettings } from "../settings";
 import { deliverAgentPrompt } from "../agent-prompt-delivery";
@@ -293,6 +301,9 @@ import { cancelScheduledMessageByRef, scheduleMessage, sendMessageImmediately } 
 import { captureScheduledMessageAuthor, resolveScheduledMessageAuthorPane } from "../scheduled-message-author";
 import { withAgentPanes } from "../agent-message-target";
 import { encodeAgentHandle } from "../../shared/agent-handle";
+import { codexTurnWatches } from "../codex-turn-watch";
+import { isInteractiveCodexConversation } from "../codex-resume-home";
+
 
 // `task.open` imports the window layer lazily; mocking it keeps electrobun out.
 vi.mock("../window-manager", () => ({
@@ -545,6 +556,11 @@ describe("message.send / message.sendAsSender — the sender guards", () => {
 	it("refuses asSender on plain agent.resume before resolving anything", async () => {
 		const resp = await handleRequest(makeRequest("agent.resume", { taskId: makeTask().id, asSender: "cli" }));
 		expect(resp).toMatchObject({ ok: false, error: expect.stringContaining("agent.resumeAsSender") });
+	});
+
+	it("refuses a resume account that names nothing before resolving anything", async () => {
+		const resp = await handleRequest(makeRequest("agent.resume", { taskId: makeTask().id, accountId: 42 }));
+		expect(resp).toMatchObject({ ok: false, error: expect.stringContaining("accountId must be") });
 	});
 
 	it("never queues a sender's message into tasks.json", async () => {
@@ -926,6 +942,107 @@ describe("task.agentHook", () => {
 		expect(isPrReviewTurnPinned(task)).toBe(false);
 	});
 
+	it("parks a Codex Stop that waits on an approval reply in user-questions and names the reply", async () => {
+		const project = makeProject();
+		const task = makeTask({ status: "in-progress" });
+		mockAtomicHookUpdate(project, task);
+
+		const response = await handleRequest(makeRequest("task.agentHook", {
+			taskId: task.id, projectId: project.id, sessionId: "approval-hold", event: "Stop", approvalHold: "Approved 0123456789ab",
+		}));
+
+		expect((response.data as Task).status).toBe("user-questions");
+		expect(notifyFromCliDesktop).toHaveBeenCalledWith(expect.objectContaining({ body: expect.stringContaining("Approved 0123456789ab") }));
+	});
+
+	it("never reopens a finished task for a late approval-hold Stop", async () => {
+		const project = makeProject();
+		const task = makeTask({ status: "completed" });
+		mockAtomicHookUpdate(project, task);
+
+		const response = await handleRequest(makeRequest("task.agentHook", {
+			taskId: task.id, projectId: project.id, sessionId: "late-hold", event: "Stop", approvalHold: "Approved 0123456789ab",
+		}));
+
+		expect((response.data as Task).status).toBe("completed");
+		expect(notifyFromCliDesktop).not.toHaveBeenCalled();
+	});
+
+	it("still badges an approval hold when the task already waits in user-questions", async () => {
+		const project = makeProject();
+		const task = makeTask({ status: "user-questions" });
+		mockAtomicHookUpdate(project, task);
+
+		await handleRequest(makeRequest("task.agentHook", {
+			taskId: task.id, projectId: project.id, sessionId: "parked-hold", event: "Stop", approvalHold: "Approved 0123456789ab",
+		}));
+
+		expect(notifyFromCliDesktop).toHaveBeenCalledWith(expect.objectContaining({ body: expect.stringContaining("Approved 0123456789ab") }));
+	});
+
+	it("returns a reviewer parked on an approval hold to review-by-ai on its next prompt", async () => {
+		const project = makeProject({ autoReviewEnabled: true });
+		let task = makeTask({ status: "review-by-ai" });
+		mockAtomicHookUpdate(project, task);
+		const params = { taskId: task.id, projectId: project.id, sessionId: "review-hold" };
+
+		task = (await handleRequest(makeRequest("task.agentHook", { ...params, event: "Stop", approvalHold: "Approved 0123456789ab" }))).data as Task;
+		expect(task.status).toBe("user-questions");
+		mockAtomicHookUpdate(project, task);
+		task = (await handleRequest(makeRequest("task.agentHook", { ...params, event: "UserPromptSubmit" }))).data as Task;
+		expect(task.status).toBe("review-by-ai");
+	});
+
+	describe("a Codex turn that ends on an API error", () => {
+		const ERROR = "unexpected status 403 Forbidden: This reasoning level isn't available for the selected model.";
+
+		async function armAndFail(sessionId: string, interactive = true): Promise<Task> {
+			const project = makeProject();
+			const task = makeTask({ status: "in-progress" });
+			mockAtomicHookUpdate(project, task);
+			await handleRequest(makeRequest("task.agentHook", {
+				taskId: task.id, projectId: project.id, sessionId, event: "UserPromptSubmit", transcriptPath: `/tmp/rollout-${sessionId}.jsonl`,
+			}));
+			const calls = vi.mocked(codexTurnWatches.observe).mock.calls;
+			const [input, onFailure] = calls[calls.length - 1]!;
+			expect(input).toMatchObject({ taskId: task.id, sessionId, transcriptPath: `/tmp/rollout-${sessionId}.jsonl` });
+			vi.mocked(isInteractiveCodexConversation).mockResolvedValueOnce(interactive);
+			await onFailure({ ...input, message: ERROR });
+			return task;
+		}
+
+		it("does not watch a transcript that is not the session's own rollout", async () => {
+			const project = makeProject();
+			const task = makeTask({ status: "in-progress" });
+			mockAtomicHookUpdate(project, task);
+			vi.mocked(codexTurnWatches.observe).mockClear();
+			await handleRequest(makeRequest("task.agentHook", {
+				taskId: task.id, projectId: project.id, sessionId: "own-session", event: "UserPromptSubmit", transcriptPath: "/etc/hosts",
+			}));
+			expect(codexTurnWatches.observe).not.toHaveBeenCalled();
+		});
+
+		it("parks the task in user-questions and names the error", async () => {
+			const task = await armAndFail("errored-turn");
+			expect(moveTask).toHaveBeenCalledWith(expect.objectContaining({ taskId: task.id, newStatus: "user-questions" }));
+			expect(notifyFromCliDesktop).toHaveBeenCalledWith(expect.objectContaining({ body: expect.stringContaining("403 Forbidden") }));
+		});
+
+		it("ignores a failed turn from a subagent or codex exec session", async () => {
+			await armAndFail("subagent-turn", false);
+			expect(moveTask).not.toHaveBeenCalledWith(expect.objectContaining({ newStatus: "user-questions" }));
+			expect(notifyFromCliDesktop).not.toHaveBeenCalled();
+		});
+
+		it("ends the watch when the turn stops normally", async () => {
+			const project = makeProject();
+			const task = makeTask({ status: "in-progress" });
+			mockAtomicHookUpdate(project, task);
+			await handleRequest(makeRequest("task.agentHook", { taskId: task.id, projectId: project.id, sessionId: "clean-turn", event: "Stop" }));
+			expect(codexTurnWatches.endTurn).toHaveBeenCalledWith(task.id, "clean-turn");
+		});
+	});
+
 	it.each(["Interrupt", "SessionEnd"])("releases a blocking question on %s", async event => {
 		const project = makeProject();
 		let task = makeTask({ status: "in-progress" });
@@ -1050,6 +1167,25 @@ describe("task.agentHook", () => {
 		}));
 
 		expect((response.data as Task).status).toBe("review-by-ai");
+	});
+
+	it("remembers the reported session id, so a shared folder can tell this task's transcripts apart", async () => {
+		const project = makeProject({ autoReviewEnabled: false });
+		const task = makeTask({ status: "in-progress" });
+		mockAtomicHookUpdate(project, task);
+
+		await handleRequest(makeRequest("task.agentHook", {
+			taskId: task.id,
+			projectId: project.id,
+			event: "PostToolUse",
+			sessionId: "11111111-1111-4111-8111-111111111111",
+		}));
+
+		expect(rememberTaskSession).toHaveBeenCalledWith(
+			expect.objectContaining({ id: project.id }),
+			expect.objectContaining({ id: task.id }),
+			"11111111-1111-4111-8111-111111111111",
+		);
 	});
 
 	it("moves a normal Stop directly to review-by-user", async () => {
@@ -1535,6 +1671,88 @@ describe("task.update — priority", () => {
 		);
 		expect(resp.ok).toBe(false);
 		expect(resp.error).toContain("Nothing to update");
+	});
+});
+
+describe("task.update / task.create: start after", () => {
+	const project = makeProject();
+	const prereq = makeTask({ id: "prereq-11111111", seq: 12, status: "in-progress" });
+	const waiting = makeTask({ id: "waiting-22222222", seq: 13, status: "todo", worktreePath: null, branchName: null });
+
+	beforeEach(() => {
+		vi.mocked(data.getProject).mockResolvedValue(project);
+		vi.mocked(data.updateTask).mockImplementation(async (_p, _id, updates) => ({ ...waiting, ...updates }) as Task);
+		vi.mocked(getPushMessage).mockReturnValue(vi.fn());
+	});
+
+	it("arms the condition from a person at a terminal, with no agent recorded", async () => {
+		vi.mocked(data.loadTasks).mockResolvedValue([prereq, waiting]);
+		const resp = await handleRequest(makeRequest("task.update", { taskId: "seq:13", projectId: "proj-1", startAfter: "seq:12", until: "merged" }));
+		expect(resp.ok).toBe(true);
+		const patch = vi.mocked(data.updateTask).mock.calls[0]![2] as Partial<Task>;
+		expect(patch.launchAfter).toMatchObject({ taskId: prereq.id, seq: 12, until: "merged" });
+		expect(patch.launchAfter?.armedBy).toBeUndefined();
+	});
+
+	it("records the arming agent when run from inside another task", async () => {
+		const coordinator = makeTask({ id: "coord-33333333", seq: 5, status: "in-progress" });
+		vi.mocked(data.loadTasks).mockResolvedValue([prereq, waiting, coordinator]);
+		vi.mocked(data.loadProjects).mockResolvedValue([project]);
+		const resp = await handleRequest(makeRequest("task.update", { taskId: "seq:13", projectId: "proj-1", startAfter: "seq:12", sourceTaskId: coordinator.id }));
+		expect(resp.ok).toBe(true);
+		const patch = vi.mocked(data.updateTask).mock.calls[0]![2] as Partial<Task>;
+		expect(patch.launchAfter).toMatchObject({ until: "completed", armedBy: { taskId: coordinator.id, seq: 5 } });
+	});
+
+	it("refuses a cycle and writes nothing", async () => {
+		const prereqWaits = { ...prereq, status: "todo" as const, launchAfter: { taskId: waiting.id, seq: 13, until: "completed" as const, armedAt: "x" } };
+		vi.mocked(data.loadTasks).mockResolvedValue([prereqWaits, waiting]);
+		const resp = await handleRequest(makeRequest("task.update", { taskId: "seq:13", projectId: "proj-1", startAfter: "seq:12" }));
+		expect(resp.ok).toBe(false);
+		expect(resp.error).toContain("never start");
+		expect(data.updateTask).not.toHaveBeenCalled();
+	});
+
+	it("rejects an unknown --until", async () => {
+		vi.mocked(data.loadTasks).mockResolvedValue([prereq, waiting]);
+		const resp = await handleRequest(makeRequest("task.update", { taskId: "seq:13", projectId: "proj-1", startAfter: "seq:12", until: "soon" }));
+		expect(resp.ok).toBe(false);
+		expect(resp.error).toContain("--until must be one of completed, merged");
+	});
+
+	it("clears it with noStartAfter", async () => {
+		const armed = { ...waiting, launchAfter: { taskId: prereq.id, seq: 12, until: "completed" as const, armedAt: "x" } };
+		vi.mocked(data.loadTasks).mockResolvedValue([prereq, armed]);
+		const resp = await handleRequest(makeRequest("task.update", { taskId: "seq:13", projectId: "proj-1", noStartAfter: true }));
+		expect(resp.ok).toBe(true);
+		expect(data.updateTask).toHaveBeenCalledWith(project, armed.id, { launchAfter: null });
+	});
+
+	it("task.create with a missing prerequisite creates nothing", async () => {
+		vi.mocked(data.loadTasks).mockResolvedValue([waiting]);
+		const resp = await handleRequest(makeRequest("task.create", { projectId: "proj-1", title: "Next", startAfter: "seq:99" }));
+		expect(resp.ok).toBe(false);
+		expect(createTask).not.toHaveBeenCalled();
+	});
+
+	it("task.create refuses a condition before the task exists", async () => {
+		const cancelled = { ...prereq, status: "cancelled" as const };
+		vi.mocked(data.loadTasks).mockResolvedValue([cancelled, waiting]);
+		vi.mocked(createTask).mockResolvedValue(waiting);
+		const resp = await handleRequest(makeRequest("task.create", { projectId: "proj-1", title: "Next", startAfter: "seq:12" }));
+		expect(resp.ok).toBe(false);
+		expect(resp.error).toContain("cancelled");
+		expect(createTask).not.toHaveBeenCalled();
+		expect(deleteTask).not.toHaveBeenCalled();
+	});
+
+	it("task.create arms the condition on the new task", async () => {
+		vi.mocked(data.loadTasks).mockResolvedValue([prereq]);
+		vi.mocked(createTask).mockResolvedValue(waiting);
+		const resp = await handleRequest(makeRequest("task.create", { projectId: "proj-1", title: "Next", startAfter: "seq:12", until: "merged" }));
+		expect(resp.ok).toBe(true);
+		const patch = vi.mocked(data.updateTask).mock.lastCall![2] as Partial<Task>;
+		expect(patch.launchAfter).toMatchObject({ taskId: prereq.id, seq: 12, until: "merged" });
 	});
 });
 
@@ -2311,7 +2529,7 @@ describe("task.create", () => {
 			}));
 
 			expect(resp.ok).toBe(true);
-			expect(resolveTaskStartRef).toHaveBeenCalledWith({ project, pr: "1512", branch: undefined });
+			expect(resolveTaskStartRef).toHaveBeenCalledWith({ project, pr: "1512", branch: undefined, ownWorktree: false });
 			expect(vi.mocked(createTask).mock.calls[0]![0]).toMatchObject({
 				existingBranch: "arditti/fix/ctrl-o",
 				taskType: "pr-review",
@@ -2424,7 +2642,7 @@ describe("ui.show-image", () => {
 
 		expect(resp.ok).toBe(true);
 		expect(resp.data).toMatchObject({ delivered: true, stored: 1 });
-		expect(videoSpy).toHaveBeenCalledWith(project.path, [{ path: "/tmp/demo.mp4", caption: "play me" }]);
+		expect(videoSpy).toHaveBeenCalledWith(project, [{ path: "/tmp/demo.mp4", caption: "play me" }]);
 		expect(imageSpy).not.toHaveBeenCalled();
 		const cliPush = pushFn.mock.calls.find((c) => c[0] === "cliShowImage");
 		expect(cliPush?.[1]).toMatchObject({ newKind: "video", newCount: 1 });
@@ -2514,8 +2732,8 @@ describe("ui.show-image", () => {
 
 		expect(resp.ok).toBe(true);
 		expect(resp.data).toMatchObject({ delivered: true, stored: 2 });
-		expect(saveSpy).toHaveBeenCalledWith(project.path, "/tmp/a.png", "before");
-		expect(saveSpy).toHaveBeenCalledWith(project.path, "/tmp/b.png", "after");
+		expect(saveSpy).toHaveBeenCalledWith(project, "/tmp/a.png", "before");
+		expect(saveSpy).toHaveBeenCalledWith(project, "/tmp/b.png", "after");
 		const cliPush = pushFn.mock.calls.find((c) => c[0] === "cliShowImage");
 		expect(cliPush?.[1].images).toEqual(
 			expect.arrayContaining([
@@ -2624,7 +2842,7 @@ describe("ui.show-artifact", () => {
 
 		expect(response.ok).toBe(true);
 		expect(saveSharedArtifact).toHaveBeenCalledWith(
-			project.path,
+			project,
 			"/tmp/report.html",
 			["/tmp/app.css", "/tmp/app.js", "/tmp/chart.png"],
 			"Metrics",
@@ -2756,7 +2974,7 @@ describe("ui.show-artifact", () => {
 		}));
 
 		expect(saveSharedArtifact).toHaveBeenCalledWith(
-			project.path,
+			project,
 			"/tmp/report.html",
 			[],
 			"Metrics",
@@ -4756,7 +4974,7 @@ describe("label.delete", () => {
 		// The mutator must recompute labelIds from the CURRENT task, not a stale snapshot
 		const mutator = vi.mocked(data.updateTaskWith).mock.calls[0][2];
 		expect(await mutator({ ...taskWithLabel, labelIds: ["lbl-full-uuid-1234", "lbl-2", "lbl-3"] } as any)).toEqual({
-			updates: { labelIds: ["lbl-2", "lbl-3"] },
+			updates: { labelIds: ["lbl-2", "lbl-3"], userLabelIds: ["lbl-2", "lbl-3"] },
 			result: true,
 		});
 	});
@@ -4850,7 +5068,7 @@ describe("task.setLabels", () => {
 		);
 
 		expect(resp.ok).toBe(true);
-		expect(data.updateTask).toHaveBeenCalledWith(project, task.id, { labelIds: ["lbl-1"] });
+		expect(data.updateTask).toHaveBeenCalledWith(project, task.id, { labelIds: ["lbl-1"], userLabelIds: [] });
 	});
 
 	it("resolves a valid task ID prefix before updating labels", async () => {
@@ -4876,7 +5094,7 @@ describe("task.setLabels", () => {
 		);
 
 		expect(resp.ok).toBe(true);
-		expect(data.updateTask).toHaveBeenCalledWith(project, task.id, { labelIds: ["lbl-1"] });
+		expect(data.updateTask).toHaveBeenCalledWith(project, task.id, { labelIds: ["lbl-1"], userLabelIds: [] });
 	});
 
 	it("rejects an unknown task selector without mutating a task", async () => {
@@ -4925,7 +5143,7 @@ describe("task.setLabels", () => {
 		);
 		expect(resp.ok).toBe(true);
 		expect(data.updateTask).toHaveBeenCalledWith(project, task.id, {
-			labelIds: ["lbl-1", "lbl-2"],
+			labelIds: ["lbl-1", "lbl-2"], userLabelIds: [],
 		});
 	});
 
@@ -4980,6 +5198,7 @@ describe("task.setLabels", () => {
 				"aaaa1111-2222-3333-4444-555555555555",
 				"bbbb1111-2222-3333-4444-555555555555",
 			],
+			userLabelIds: [],
 		});
 	});
 
@@ -5004,7 +5223,8 @@ describe("task.setLabels", () => {
 
 	it("clears labels when empty array provided", async () => {
 		const project = makeProject();
-		const task = makeTask({ labelIds: ["lbl-1"] });
+		// An agent-owned label: the user's own would survive an agent's clear.
+		const task = makeTask({ labelIds: ["lbl-1"], userLabelIds: [] });
 		const updated = { ...task, labelIds: [] };
 
 		vi.mocked(data.getProject).mockResolvedValue(project);
@@ -5020,7 +5240,7 @@ describe("task.setLabels", () => {
 			}),
 		);
 		expect(resp.ok).toBe(true);
-		expect(data.updateTask).toHaveBeenCalledWith(project, task.id, { labelIds: [] });
+		expect(data.updateTask).toHaveBeenCalledWith(project, task.id, { labelIds: [], userLabelIds: [] });
 	});
 });
 

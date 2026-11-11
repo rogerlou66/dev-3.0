@@ -5,6 +5,7 @@ import { highlightFileLines, SYNTAX_MAX_CHARS, SYNTAX_MAX_LINE_CHARS, SYNTAX_MAX
 import { I18nProvider } from "../../i18n";
 import { installImmediateIntersectionObserver } from "../../test-utils/immediate-intersection";
 import type { FilePreviewResult } from "../../../shared/types";
+import { FIRST_FRAME_TIME } from "../../utils/video-first-frame";
 
 const readFilePreview = vi.fn<(params: { path: string }) => Promise<FilePreviewResult>>();
 const openTerminalPath = vi.hoisted(() => vi.fn());
@@ -702,11 +703,31 @@ describe("FilePreviewModal audio and video", () => {
 		expect(screen.getByText(/No playable video track/)).toBeInTheDocument();
 	});
 
+	it("seeks a paused video off zero on metadata so WebKit paints its first frame", async () => {
+		readFilePreview.mockResolvedValue({ kind: "media", media: "video", mime: "video/mp4", size: 3 * MB });
+		renderModal("/cache/clip.mp4");
+		const video = (await screen.findByTestId("file-preview-video")) as HTMLVideoElement;
+		let time = 0;
+		Object.defineProperty(video, "videoWidth", { value: 1280, configurable: true });
+		Object.defineProperty(video, "currentTime", { configurable: true, get: () => time, set: (v: number) => { time = v; } });
+		fireEvent.loadedMetadata(video);
+		expect(video.currentTime).toBe(FIRST_FRAME_TIME);
+	});
+
 	it("does not promise a codec the engine refuses — no stream, the external-open fallbacks stay", async () => {
 		canPlay.mockReturnValue("");
 		readFilePreview.mockResolvedValue({ kind: "media", media: "video", mime: "video/quicktime", size: 40 * MB });
+		// Every DOM state the message is part of, so a browser could never paint it in a screen-wide dialog.
+		const sizesWithMessage = new Set<string | null>();
+		const observer = new MutationObserver(() => {
+			if (screen.queryByTestId("file-preview-media-error")) sizesWithMessage.add(screen.getByRole("dialog").getAttribute("data-size"));
+		});
+		observer.observe(document.body, { subtree: true, childList: true, attributes: true });
 		renderModal("/cache/take.mov");
 		expect(await screen.findByText("This app can't play MOV files. Open it in another app instead.")).toBeInTheDocument();
+		await waitFor(() => expect(sizesWithMessage.size).toBeGreaterThan(0));
+		observer.disconnect();
+		expect([...sizesWithMessage]).toEqual(["notice"]);
 		expect(getFileMediaUrl).not.toHaveBeenCalled();
 		expect(screen.queryByTestId("file-preview-video")).not.toBeInTheDocument();
 		// One line of text is a notice, not a stage: no screen-wide dialog, no Expand.

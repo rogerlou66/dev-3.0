@@ -4,6 +4,7 @@ import TaskCard from "../TaskCard";
 import { I18nProvider } from "../../i18n";
 import type { CodingAgent, DevServerSummary, Label, PortInfo, Project, Task, TaskPRBadgeInfo, TaskStatus } from "../../../shared/types";
 import { getPreparingStageProgress } from "../../../shared/types";
+import { startBranchMissingMessage } from "../../../shared/preparation-failure";
 import type { AppAction, Route } from "../../state";
 
 /**
@@ -35,7 +36,10 @@ vi.mock("../../rpc", () => ({
 			stopDevServer: vi.fn().mockResolvedValue({}),
 			cancelScheduledLaunch: vi.fn(),
 			startScheduledLaunchNow: vi.fn(),
+			startTaskLaunchAfterNow: vi.fn(),
+			clearTaskLaunchAfter: vi.fn(),
 			refreshTaskPrStatus: vi.fn().mockResolvedValue(undefined),
+			getAgentRateLimits: vi.fn().mockResolvedValue({ snapshots: [], sessions: [], generatedAt: 0 }),
 		},
 	},
 }));
@@ -72,12 +76,15 @@ vi.mock("../LabelPicker", () => ({
 			<button onClick={onClose}>Close picker</button>
 		</div>
 	),
+	LabelPickerPanel: () => <div data-testid="label-picker-panel" />,
 }));
 
 import { api } from "../../rpc";
 import { confirm } from "../../confirm";
 import { toast } from "../../toast";
 import { confirmTaskCompletion } from "../../utils/confirmTaskCompletion";
+import type { CardLineage } from "../../utils/taskLineage";
+import { resetLiveSessionStatsForTests } from "../../hooks/useLiveSessionStats";
 
 vi.mock("../../confirm", () => ({
 	confirm: vi.fn(),
@@ -102,6 +109,7 @@ const claudeAgent: CodingAgent = {
 	configurations: [
 		{ id: "claude-default", name: "Default", model: "sonnet" },
 		{ id: "claude-plan", name: "Plan (Opus 4.7)" },
+		{ id: "claude-opus-medium", name: "Auto (Opus 5.5, Medium)", model: "claude-opus-5-5[1m]", effort: "medium" },
 	],
 	defaultConfigId: "claude-default",
 };
@@ -111,7 +119,7 @@ const codexAgent: CodingAgent = {
 	name: "Codex",
 	baseCommand: "codex",
 	isDefault: true,
-	configurations: [{ id: "codex-default", name: "Default" }],
+	configurations: [{ id: "codex-default", name: "Default" }, { id: "codex-medium", name: "Medium", effort: "medium" }],
 	defaultConfigId: "codex-default",
 };
 
@@ -178,6 +186,7 @@ function renderCard(
 			threeRow?: boolean;
 			devServer?: DevServerSummary;
 			ports?: PortInfo[];
+			lineage?: CardLineage;
 	},
 ) {
 	return render(
@@ -203,6 +212,7 @@ function renderCard(
 					threeRow={opts?.threeRow}
 					devServer={opts?.devServer}
 					ports={opts?.ports}
+					lineage={opts?.lineage}
 			/>
 		</I18nProvider>,
 	);
@@ -369,6 +379,19 @@ describe("TaskCard", () => {
 		expect(screen.getByRole("alert")).toHaveTextContent("Launch failed: tmux failed to spawn");
 	});
 
+	it("shows a deleted start branch in full, with the advice, and clamps a raw error", () => {
+		const { unmount } = renderCard(makeTask({ preparationError: startBranchMissingMessage("feat/merged-away") }));
+		const advice = within(screen.getByRole("alert")).getByText(/Start a new task from another branch instead\./);
+		expect(advice).not.toHaveClass("line-clamp-2");
+		expect(advice).toHaveAttribute("title", advice.textContent);
+		unmount();
+
+		renderCard(makeTask({ preparationError: "fatal: something long from git" }));
+		const raw = within(screen.getByRole("alert")).getByText(/fatal: something long/);
+		expect(raw).toHaveClass("line-clamp-2");
+		expect(raw).toHaveAttribute("title", "Launch failed: fatal: something long from git");
+	});
+
 	beforeEach(() => {
 		vi.clearAllMocks();
 		mockedConfirmTaskCompletion.mockResolvedValue(true);
@@ -391,6 +414,56 @@ describe("TaskCard", () => {
 		expect(screen.getByTestId("variant-indicator-t5-dot-t5")).toHaveClass("ring-1");
 		await userEvent.click(screen.getByTestId("variant-indicator-t5"));
 		expect(screen.getByRole("dialog", { name: "Siblings" })).toBeInTheDocument();
+	});
+
+	describe("start-after chip", () => {
+		const launchAfter = { taskId: "t9", seq: 9, until: "completed" as const, armedAt: "2026-11-04T10:00:00Z" };
+
+		it("is a focusable button naming the task it waits for", () => {
+			renderCard(makeTask({ status: "todo", launchAfter }));
+			const chip = screen.getByTestId("task-card-starts-after-chip");
+			expect(chip).toHaveTextContent("Starts after #9");
+			expect(chip.tagName).toBe("BUTTON");
+			chip.focus();
+			expect(chip).toHaveFocus();
+		});
+
+		it("says when it waits for a merge rather than a completion", () => {
+			renderCard(makeTask({ status: "todo", launchAfter: { ...launchAfter, until: "merged" } }));
+			const chip = screen.getByTestId("task-card-starts-after-chip");
+			expect(chip).toHaveTextContent("Starts after #9 merges");
+			expect(chip).toHaveAttribute("data-until", "merged");
+		});
+
+		it("removes the condition from its popover", async () => {
+			const dispatch = vi.fn();
+			const cleared = makeTask({ status: "todo", launchAfter: null });
+			mockedApi.request.clearTaskLaunchAfter.mockResolvedValueOnce(cleared);
+			renderCard(makeTask({ status: "todo", launchAfter }), { dispatch });
+			await userEvent.click(screen.getByTestId("task-card-starts-after-chip"));
+			await userEvent.click(screen.getByRole("menuitem", { name: "Remove start condition" }));
+			expect(mockedApi.request.clearTaskLaunchAfter).toHaveBeenCalledWith({ taskId: "t1", projectId: "p1" });
+			expect(dispatch).toHaveBeenCalledWith({ type: "updateTask", task: cleared });
+		});
+
+		it("starts the task now from its popover", async () => {
+			renderCard(makeTask({ status: "todo", launchAfter }));
+			await userEvent.click(screen.getByTestId("task-card-starts-after-chip"));
+			await userEvent.click(screen.getByRole("menuitem", { name: "Start now" }));
+			expect(mockedApi.request.startTaskLaunchAfterNow).toHaveBeenCalledWith({ taskId: "t1", projectId: "p1" });
+		});
+
+		it("reads 'Did not start', not 'Launch failed', when the wait was abandoned", () => {
+			renderCard(makeTask({ status: "todo", preparationError: "Did not start: task #9, which this task waited for, was cancelled." }));
+			const banner = screen.getByRole("alert");
+			expect(banner).toHaveTextContent("Did not start: task #9, which this task waited for, was cancelled.");
+			expect(banner).not.toHaveTextContent("Launch failed");
+		});
+
+		it("is not shown once the task left To Do", () => {
+			renderCard(makeTask({ status: "in-progress", worktreePath: "/tmp/wt", launchAfter }));
+			expect(screen.queryByTestId("task-card-starts-after-chip")).toBeNull();
+		});
 	});
 
 	describe("scheduled-message chip", () => {
@@ -448,6 +521,90 @@ describe("TaskCard", () => {
 		it("shows no scratch indicator for a normal task", () => {
 			renderCard(makeTask({ scratch: false }));
 			expect(screen.queryByText("\u{F018D}")).not.toBeInTheDocument();
+		});
+	});
+
+	describe("live session config", () => {
+		beforeEach(() => resetLiveSessionStatsForTests());
+		afterEach(() => resetLiveSessionStatsForTests());
+
+		const runningTask = (overrides: Partial<Task> = {}) => makeTask({
+			status: "in-progress",
+			worktreePath: "/tmp/wt",
+			branchName: "dev3/test",
+			agentId: "builtin-claude",
+			configId: "claude-opus-medium",
+			...overrides,
+		});
+		const report = (session: Record<string, unknown>, generatedAt = 1) => ({
+			snapshots: [],
+			generatedAt,
+			sessions: [{ taskId: "t1", capturedAt: 1, model: "Opus 5.5", modelId: "claude-opus-5-5[1m]", effort: "medium", ...session }],
+		});
+		const pushReport = (detail: ReturnType<typeof report>) => act(() => {
+			window.dispatchEvent(new CustomEvent("rpc:agentRateLimitsUpdated", { detail }));
+		});
+
+		it("shows the effort set with /effort next to the unchanged launch preset", () => {
+			renderCard(runningTask());
+			pushReport(report({ effort: "high" }));
+			expect(screen.getByTestId("task-card-config")).toHaveTextContent("Auto (Opus 5.5, Medium)");
+			expect(screen.getByTestId("task-card-live-config")).toHaveTextContent("→ high");
+		});
+
+		it("shows a model switched with /model, followed by the effort when that moved too", () => {
+			renderCard(runningTask());
+			pushReport(report({ model: "Sonnet 5.5", modelId: "claude-sonnet-5-5" }));
+			expect(screen.getByTestId("task-card-live-config")).toHaveTextContent(/^→ Sonnet 5\.5$/);
+			pushReport(report({ model: "Sonnet 5.5", modelId: "claude-sonnet-5-5", effort: "high" }, 2));
+			expect(screen.getByTestId("task-card-live-config")).toHaveTextContent("→ Sonnet 5.5, high");
+		});
+
+		it("drops the marker once the session is back on the preset", () => {
+			renderCard(runningTask());
+			pushReport(report({ effort: "high" }));
+			expect(screen.getByTestId("task-card-live-config")).toBeInTheDocument();
+			pushReport(report({}, 2));
+			expect(screen.queryByTestId("task-card-live-config")).toBeNull();
+		});
+
+		it("adds nothing for another task's session, a finished task, or a non-Claude agent", () => {
+			const { unmount } = renderCard(runningTask());
+			pushReport(report({ taskId: "other", effort: "high" }));
+			expect(screen.queryByTestId("task-card-live-config")).toBeNull();
+			unmount();
+
+			const done = renderCard(runningTask({ status: "completed" }));
+			pushReport(report({ effort: "high" }, 2));
+			expect(screen.queryByTestId("task-card-live-config")).toBeNull();
+			done.unmount();
+
+			renderCard(runningTask({ agentId: "builtin-codex", configId: "codex-medium" }));
+			pushReport(report({ effort: "high" }, 3));
+			expect(screen.queryByTestId("task-card-live-config")).toBeNull();
+		});
+
+		it("adds nothing on a hibernated task, whose resume relaunches with the preset", () => {
+			renderCard(runningTask({ hibernated: true }));
+			pushReport(report({ effort: "high" }));
+			expect(screen.queryByTestId("task-card-live-config")).toBeNull();
+		});
+
+		it("reads the drift from the first fetch, before any push", async () => {
+			mockedApi.request.getAgentRateLimits.mockResolvedValueOnce(report({ effort: "high" }) as never);
+			renderCard(runningTask());
+			expect(await screen.findByTestId("task-card-live-config")).toHaveTextContent("→ high");
+		});
+
+		it("does not let a first fetch that resolves late roll back a newer push", async () => {
+			let resolveFetch!: (r: unknown) => void;
+			mockedApi.request.getAgentRateLimits.mockReturnValueOnce(new Promise((r) => { resolveFetch = r; }) as never);
+			renderCard(runningTask());
+			pushReport(report({ effort: "high" }, 5));
+			await act(async () => {
+				resolveFetch(report({}, 4));
+			});
+			expect(screen.getByTestId("task-card-live-config")).toHaveTextContent("→ high");
 		});
 	});
 
@@ -2400,26 +2557,53 @@ describe("TaskCard — drafts", () => {
 describe("coordinator card", () => {
 	const coordinator = (overrides?: Partial<Task>) =>
 		makeTask({ taskType: "coordinator", ...overrides });
+	const lineage = (childCount: number, onFilterByChildren: (() => void) | null = null): CardLineage =>
+		({ parentLabel: null, parentTitle: null, childCount, onFilterByParent: null, onFilterByChildren });
 
-	it("names the role on the card, so colour alone need not carry it", () => {
+	it("names the role in an accent band, so colour alone need not carry it", () => {
 		renderCard(coordinator());
+		const band = screen.getByTestId("task-role-band");
 
-		expect(screen.getByTestId("task-card-coordinator-badge")).toHaveTextContent(/coordinator/i);
+		expect(band).toHaveTextContent(/coordinator/i);
+		expect(band.className).toContain("bg-accent-fill");
+		expect(band.className).toContain("text-white");
 	});
 
-	it("outlines the card with a dashed positive border", () => {
+	it("keeps the fork coordinator border alongside its role band", () => {
 		const { container } = renderCard(coordinator());
 		const card = container.querySelector("[data-task-id='t1']");
 
 		expect(card?.className).toContain("border-dashed");
 		expect(card?.className).toContain("task-card-coordinator");
+		expect(screen.queryByTestId("task-card-coordinator-badge")).toBeNull();
+	});
+
+	it("states the created count once, in the band, and filters by it", async () => {
+		const onFilter = vi.fn();
+		renderCard(coordinator(), { lineage: lineage(4, onFilter) });
+
+		expect(screen.getByTestId("task-role-band-count")).toHaveTextContent("4");
+		expect(screen.queryByTestId("task-card-lineage-children")).toBeNull();
+		await userEvent.click(screen.getByTestId("task-role-band-count"));
+		expect(onFilter).toHaveBeenCalledOnce();
 	});
 
 	it("leaves an ordinary card unmarked", () => {
-		const { container } = renderCard(makeTask());
+		const { container } = renderCard(makeTask(), { lineage: lineage(2) });
 
-		expect(screen.queryByTestId("task-card-coordinator-badge")).toBeNull();
-		expect(container.querySelector("[data-task-id='t1']")?.className).not.toContain("task-card-coordinator");
+		expect(screen.queryByTestId("task-role-band")).toBeNull();
+		expect(screen.getByTestId("task-card-lineage-children")).toHaveTextContent("2");
+		expect(container.querySelector("[data-task-id='t1']")?.className).not.toContain("--accent");
+	});
+});
+
+describe("card footer bar", () => {
+	it("tints from a theme surface token, not a hard-coded black", () => {
+		renderCard(makeTask());
+		const footer = screen.getByTestId("task-card-action-row").parentElement;
+
+		expect(footer?.className).toContain("bg-base/50");
+		expect(footer?.className).not.toMatch(/bg-black/);
 	});
 });
 
@@ -2429,12 +2613,16 @@ describe("board-cleanup card", () => {
 		expect(screen.getByTestId("workspace-compact-task-card")).toHaveClass("border-dashed", "task-card-board-cleanup");
 	});
 
-	it("outlines the card with a dashed danger border", () => {
+	it("keeps the cleanup border alongside the upstream role band", () => {
 		const { container } = renderCard(makeTask({ taskType: "board-cleanup" }));
+		const band = screen.getByTestId("task-role-band");
 		const card = container.querySelector("[data-task-id='t1']");
 
+		expect(band).toHaveAttribute("data-role", "board-cleanup");
+		expect(band.className).toContain("bg-fg/30");
+		expect(band.className).not.toMatch(/danger|accent/);
 		expect(card?.className).toContain("border-dashed");
-		expect(card?.className).toContain("task-card-board-cleanup");
+		expect(screen.queryByTestId("task-card-board-cleanup-badge")).toBeNull();
 	});
 });
 
@@ -2681,5 +2869,27 @@ describe("TaskCard ports popover", () => {
 		expect(open).toHaveBeenCalledWith("http://localhost:51459", "_blank");
 		expect(navigate).not.toHaveBeenCalled();
 		open.mockRestore();
+	});
+});
+
+describe("task age stamps", () => {
+	it("puts the creation and last-activity stamps in the identity row", () => {
+		const createdAt = new Date(Date.now() - 6 * 86_400_000).toISOString();
+		const movedAt = new Date(Date.now() - 3 * 60_000).toISOString();
+		renderCard(makeTask({ status: "in-progress", createdAt, movedAt }));
+		const identity = screen.getByTestId("task-card-identity");
+
+		expect(within(identity).getByTestId("task-card-age-t1-created")).toHaveTextContent("6d");
+		const activity = within(identity).getByTestId("task-card-age-t1-activity");
+		expect(activity).toHaveTextContent("3m");
+		expect(activity).toHaveAttribute("data-freshness", "live");
+	});
+
+	it("shows a never-moved To Do task's age on both stamps", () => {
+		const createdAt = new Date(Date.now() - 2 * 86_400_000).toISOString();
+		renderCard(makeTask({ createdAt, movedAt: undefined }));
+
+		expect(screen.getByTestId("task-card-age-t1-created")).toHaveTextContent("2d");
+		expect(screen.getByTestId("task-card-age-t1-activity")).toHaveTextContent("2d");
 	});
 });

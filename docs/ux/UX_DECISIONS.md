@@ -15,6 +15,19 @@ history, PRs and `decisions/`. Newest first.
 
 2026-10-23 — Polling is its own Settings category (yaml `settings_screen.grouping`): background git/gh cadence and off switches; manual refresh always runs. Rejected folding into System (updates, proxy, dev tools). Why: decisions/2026/10/23/configurable-polling-intervals.md.
 
+## 2026-11-09 — The user's own Complete/Cancel confirms beside the clicked button
+- **Rule:** bible §10 "the user's own one-click Complete/Cancel", yaml `popover.own_click_confirm`.
+- **Why:** decisions/2026/11/07/user-completion-confirm-anchored-not-modal.md.
+
+2026-11-07 — Cards and sidebar rows show created + freshness-tinted last-activity stamps (yaml `task_card.age_stamps`). Why: decisions/2026/11/07/task-age-stamps-freshness.md.
+
+## 2026-11-04 — A gone pre-strict agent path warns, not fails
+- **Rule:** PATH fallback + toast with Reset path; record `grandfather-stale-custom-agent-paths`.
+
+## 2026-11-01 — Board views: one board, many views
+- **Rule:** a view is never a destination, switched from the filter-row Select, `V 1–9`/`V V`, ⇧⌘P and View → Board View (bible §5.11, yaml `board-view-is-not-a-destination`).
+- **Why:** decisions/2026/10/31/board-host-cordis-provision.md.
+
 ## 2026-10-27 — CPU and disk pills, earned by user-set levels
 - **Rule:** yaml `global_header.ambient_resource_readout`.
 - **Why:** user asked for pills; no OS verdict exists, so levels are a setting with defaults, and pills show only at warn/critical so a calm machine keeps a calm header.
@@ -37,9 +50,7 @@ Bible §5.7: card → sender (inert without one), traffic only via its action; a
 
 2026-10-02 — Agent toast names every destination (card → traffic, superseded 2026-10-08). Why: decisions/2026/10/02/agent-message-toast-names-every-destination.md.
 
-## 2026-09-25 — Clips play inside the image viewer
-
-Bible §3 / yaml `task_image_viewer`: `show-media` audio/video share image history and stage. Why: decisions/2026/09/25/show-video-additive-shared-videos-field.md, decisions/2026/10/27/show-media-replaces-show-video.md.
+2026-09-25 — Clips play inside the image viewer (yaml `task_image_viewer`). Why: decisions/2026/09/25/show-video-additive-shared-videos-field.md, decisions/2026/10/27/show-media-replaces-show-video.md.
 
 2026-09-22 — One task context menu for card and sidebar row; yaml `context_menu.task_menu`. Why: decisions/2026/09/22/one-task-context-menu-for-card-and-sidebar-row.md.
 
@@ -163,31 +174,19 @@ One round floating button over the canvas, only while that pane is scrolled up, 
 - **Rule:** One `…` per space on both surfaces (rail row + group header) holding `Edit projects…` (two-way membership), move, rename, delete, hide-on-camera; no add-only `+` — bible §10.
 - **Why:** `decisions/2026/08/21/one-menu-per-space-on-every-surface.md`, `decisions/2026/08/21/rail-gated-on-container-width.md`, `decisions/2026/08/21/space-filter-survives-the-rail.md`.
 
-## 2026-08-17 — A stored secret is read-only until the user reveals it
+2026-08-17 — A stored secret is read-only until revealed — rule lives in yaml `stored-secret-revealed-before-edit`.
 
-- **Rule:** A settings field holding a saved credential renders a mask and is READ-ONLY; a resting-visible eye icon (`icon`/ghost, labelled + `aria-pressed`) fetches that one secret on click via its own RPC, and only then is the field editable — where emptying it means "remove the key". The revealed value carries `streamer-private`.
-- **Why:** editing a secret you cannot see half-overwrites working keys and makes "clear to remove" impossible to offer, so the reveal is the edit gate; rejected alternative — send every key with the catalog and mask it client-side (a credential would cross to the renderer, including over a remote tunnel, because a screen loaded).
-- **Status:** Implemented. Evidence: `docs/ux/ux-architecture.yaml` `stored-secret-revealed-before-edit`, `src/mainview/components/global-settings/ModelCatalogSection.tsx` (`ProviderKeyField`), `src/bun/rpc-handlers/model-catalog.ts` (`modelCatalogRevealKey`).
 
 2026-08-14 — Agent toast: two-task line, own violet. Why: `decisions/2026/08/14/agent-message-toast-two-identities.md`.
 
-## 2026-08-14 — An agent-written log gets a capped preview, not a whole screen
+2026-08-14 — Agent-written logs get a capped preview — rule lives in bible §5.8 + §10.
 
-- **Rule:** Object-scoped content an agent appends to without a ceiling (task notes) shows the newest 3 entries on the object's surface, each body clamped to 6 lines with an overflow-gated Show more, plus a count and one `Show all N` row into its own overlay (BottomSheet narrow / dialog wide).
-- **Why:** 2 999 of 3 030 notes are agent-written and the tail is 143 notes / 313 321 chars — 45 900 px of scroll in the mobile actions sheet — but the median task holds exactly one 790-char note, so the rejected alternative (move the whole section behind a row + count badge) taxed >75% of tasks with a tap to fix 5%.
-- **Status:** Implemented. Evidence: `docs/ux/PRODUCT_UX_BIBLE.md` §5.8 + §10, `src/mainview/components/TaskNotesOverlay.tsx`, `src/mainview/components/task-info-panel/TaskNotes.tsx`.
 
-## 2026-08-10 — Settings → Agents is a preset library, not nested accordions
+2026-08-10 — Settings → Agents is a preset library — rule lives in bible §8.
 
-- **Rule:** A Settings entry owning dozens of same-shaped records renders a filterable list plus exactly one detail editor inside the category pane, grouped by the labels the consuming surface already shows (Agents: the launch picker's Model → Mode); narrow shows the list first, then the editor with a back affordance.
-- **Why:** 98 shipped presets behind three accordion levels with no search made finding or editing one a scroll hunt, and opening an editor pushed the other 39 rows off-screen; the rejected alternative — a dense sortable table with a drawer — buys bulk actions nobody asked for at the price of a data-grid pattern Settings has no precedent for.
-- **Status:** Implemented. Evidence: `docs/ux/PRODUCT_UX_BIBLE.md` §8, `src/mainview/components/global-settings/AgentSettingsSection.tsx`.
 
-## 2026-08-10 — One dropdown, optionally searchable and creatable
+2026-08-10 — One dropdown (`Select.tsx`), optionally searchable/creatable — rule lives in bible §7.
 
-- **Rule:** `Select.tsx` stays the app's only dropdown; `searchable` adds an in-panel filter input and `allowCustom` commits typed text as the value, so a shipped enum can never block a value the agent CLI already accepts.
-- **Why:** Model ids, permission modes and effort levels change faster than dev3 ships, and a fixed list silently caps the user at yesterday's options; a separate Combobox component was rejected because the app would then own two dropdowns with two keyboard contracts.
-- **Status:** Implemented. Evidence: `docs/ux/PRODUCT_UX_BIBLE.md` §7, `src/mainview/components/Select.tsx`, `src/mainview/components/__tests__/Select.test.tsx`.
 
 ## 2026-08-10 — Whose-code identity is accent on the board, warning only on the diff
 - **Rule:** `Task.foreignCode` renders as an accent eye glyph (§5.6, second identity marker) on the card and inspector, while the `warning`-toned RUNS badge sits on changed executable-config files in the diff viewer.
@@ -438,9 +437,7 @@ Folded: one toast anatomy, origin resolved once at emit by `ToastHost` — owned
 - **Status:** Implemented. Evidence: `GlobalHeader.tsx`, `ux-architecture.yaml` global_header.allowed.
 ## 2026-07-03 — Inline help: one registry, three layers (Tooltip / HelpSpot / help mode)
 
-- **Rule:** Help content lives in a `src/mainview/help.ts` registry (declare-as-data, like `keymap.ts`/`tips.ts`); a fast `Tooltip` primitive progressively replaces native `title=` on icon controls; a ghost (i) `HelpSpot` → rich read-only `HelpCard` is allowed only in header-bearing sections (≤1 each); dense headerless zones (inspector quickbars, task card) are covered by a screen-wide help-mode overlay (`⇧⌘/`, Help menu, palette, kebab on narrow) via `data-help-id` — never by permanent icons. Bible §5.4.
-- **Why:** Native `title=` (~227 usages) is slow and control-scoped, and per-section (i) icons everywhere would be toolbar-button-creep wearing a help hat. Rejected: (i) in every zone (creep); help-mode-only (no ambient discoverability); tooltip-migration-only (explains buttons, not sections).
-- **Status:** Observed. Evidence: bible §5.4, yaml `surfaces.inline_help`, `help.ts`, `Tooltip.tsx`, `HelpSpot.tsx`, `HelpCard.tsx`, `HelpOverlay.tsx`.
+Folded: one `help.ts` registry, Tooltip, header-only HelpSpot, help-mode overlay for headerless zones - owned by `PRODUCT_UX_BIBLE.md` §5.4 and yaml `surfaces.inline_help`.
 
 ## 2026-07-03 — Close Pane: two-step visual pane picker (no new button; destructive gets spatial friction)
 
@@ -739,6 +736,18 @@ Folded: screens, not URL routes (the `Route` union in `state.ts`) — owned by `
 ## 2026-10-16 — A hibernated rail trades ✓ for ✕ Cancel
 - **Rule/why:** a parked task is one the user walked away from; complete stays in Move to. Rejected ✓+✕ (weak) and the hover-only header ✕. yaml `lifecycle`.
 
+## 2026-10-02 - Git workflow is a project property, switched on the Board tab
+- **Rule:** `Project.gitWorkflow=false` hides the git domain but keeps the real folder and config. Board-tab ToggleSwitch beside Privacy, refused while a task is live; AddProject's folder pane has the same switch (a non-git folder with it on gets an inline offer); no dashboard badge. 2026-10-22: CreateTask's Working folder radiogroup (Project folder / Own worktree, To Do only) gives one task `ownWorktree`: its own Git bar, no local merge, columns unchanged.
+- **Why:** project-record state like `sensitive`. Rejected: a per-task coding toggle (columns are board-level), an inspector worktree toggle, a third AddProject kind, a "No git" badge. Records: `per-project-git-workflow-switch`, `own-worktree-in-a-gitless-project`.
+
 ## 2026-10-31 — Epics: a global object with no destination of its own
 - **Rule:** chip above the card title (click filters `epic:`), an Epic row in the detail metadata grid, optional New Task field, management in Settings → Tasks & Board → Epics; a cross-board footnote reuses the lineage notice. Bible §3.
 - **Why:** a nav item or board header button would spend a budget for an occasional job. `decisions/2026/10/31/global-epics.md`.
+
+## 2026-11-05 — Task/PR references render inline where agent text appears
+- **Rule:** `<seq:N>` / `<pr:N>` become inline links in description, notes, overview, traffic detail, transcripts and the terminal; toasts and clickable list rows stay plain. Bible §10.
+- **Why:** one token beats four prose forms and `#N` collides with GitHub. Rejected chips under the text (loses the sentence). `decisions/2026/11/05/canonical-task-pr-reference-tokens.md`.
+
+## 2026-11-07 — Start after lives in Launch later, shown in the timer slot
+- **Rule:** "After task" is a third mode of the launch modal's Launch later panel (task picker + completed/merged, agent from the variant row); the card chip shares the deferred-timer slot with a Start now / Remove popover, and the To Do context menu opens that panel ("Start after…") or removes it. Yaml `deferred_timer_chip`.
+- **Why:** it is a deferred launch like Start in. The context menu only opens the same panel, never a second picker; rejected an × on the chip (the card strip is full). `decisions/2026/11/05/start-after-conditional-launch.md`.

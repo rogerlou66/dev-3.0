@@ -58,7 +58,7 @@ async function performHibernate({ project, task, requester }: SessionActionOptio
 async function performWakeShell({ project, task, requester }: SessionActionOptions): Promise<CliWakeOutcome> {
 	if (!task.hibernated) return { outcome: "not-hibernated", taskId: task.id, seq: task.seq };
 	// Refused before the dialog: an approval that ends in "worktree is missing" asked for nothing.
-	assertTaskWorkspacePresent(project, task.worktreePath);
+	assertTaskWorkspacePresent(project, task.worktreePath, task);
 	let current = task;
 	if (requester) {
 		const answer = await askUser(project, task, requester, { kind: "wake-shell" });
@@ -79,8 +79,8 @@ export function hibernateCliTask(opts: SessionActionOptions): Promise<CliHiberna
 }
 
 /** `dev3 task wake --shell|--resume`: the wake screen's two buttons. */
-export async function wakeCliTask(opts: SessionActionOptions & { mode: "shell" | "resume"; allowAgentLatest: boolean }): Promise<CliWakeOutcome> {
+export async function wakeCliTask(opts: SessionActionOptions & { mode: "shell" | "resume"; allowAgentLatest: boolean; accountId?: string | null }): Promise<CliWakeOutcome> {
 	if (opts.mode === "shell") return joinOrRun(opts.task.id, `wake-shell:${opts.requester?.id ?? ""}`, () => performWakeShell(opts));
 	if (!opts.task.hibernated) return { outcome: "not-hibernated", taskId: opts.task.id, seq: opts.task.seq };
-	return { outcome: "resume", resume: await resumeCliAgent({ project: opts.project, task: opts.task, requester: opts.requester, allowAgentLatest: opts.allowAgentLatest }) };
+	return { outcome: "resume", resume: await resumeCliAgent({ project: opts.project, task: opts.task, requester: opts.requester, allowAgentLatest: opts.allowAgentLatest, accountId: opts.accountId }) };
 }

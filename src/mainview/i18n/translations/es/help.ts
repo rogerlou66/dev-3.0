@@ -71,7 +71,7 @@ const help = {
 		"Apunta dev-3.0 a un repositorio git de esta máquina: elige una carpeta que ya tengas, clona una URL o crea un repositorio vacío. Agregarlo no modifica nada dentro. Cada tarea del tablero resultante recibe su propia rama, carpeta y terminal. La opción Operations crea un tablero sin git, para trabajo que no es código.",
 	"help.dashboard.opsBoard.title": "El tablero Operations",
 	"help.dashboard.opsBoard.body":
-		"Un tablero para el trabajo que no trata de un repositorio: investigación, scripts de una sola vez, notas para un agente, cualquier cosa que de otro modo no sabrías dónde archivar. Sus tareas reciben una carpeta gestionada en lugar de un worktree de git, así que no hay rama, ni diff, ni pull request — todo lo demás, incluido el agente y la terminal, funciona igual que en un tablero git. Toda instalación empieza con este, y puedes añadir más.",
+		"Un tablero para el trabajo que no trata de un repositorio: investigación, scripts de una sola vez, notas para un agente, cualquier cosa que de otro modo no sabrías dónde archivar. Sus tareas reciben una carpeta gestionada en lugar de un worktree de git, así que por defecto no hay rama ni diff; elige un repositorio como carpeta de trabajo, o vincúlalo desde la barra Git, para ver su diff y revisarlo — todo lo demás, incluido el agente y la terminal, funciona igual que en un tablero git. Toda instalación empieza con este, y puedes añadir más.",
 	"help.dashboard.firstRun.title": "Cómo empezar",
 	"help.dashboard.firstRun.body":
 		"Se muestra hasta que agregas tu primer repositorio; después ocupa su lugar la tarjeta de estadísticas. El camino más corto: agrega un proyecto, abre su tablero, describe una tarea con palabras normales y pulsa Save & Start — eso lanza un agente de inmediato.",
@@ -190,7 +190,7 @@ const help = {
 		"N variantes significa N agentes independientes resolviendo la misma tarea en paralelo, cada uno en su propio worktree y rama. Compara los resultados y quédate con el mejor — el resto se cancela.",
 	"help.modal.addProject.title": "Añadir un proyecto",
 	"help.modal.addProject.body":
-		"Apunta dev3 a un repo git local, clona uno remoto primero, o crea un tablero de Operaciones — un proyecto virtual cuyas tareas ejecutan agentes en carpetas gestionadas, sin git. Activa la configuración automática para guardar en .dev3/config.local.json los comandos de instalación y de desarrollo que encuentre dev3.",
+		"Apunta dev3 a un repo git local, clona uno remoto primero, o crea un tablero de Operaciones — un proyecto virtual cuyas tareas ejecutan agentes en carpetas gestionadas, sin git. Desactiva el flujo de git para añadir cualquier carpeta cuyas tareas se ejecuten directamente en ella. Activa la configuración automática para guardar en .dev3/config.local.json los comandos de instalación y de desarrollo que encuentre dev3.",
 	"help.modal.importConversations.title": "Importar conversaciones",
 	"help.modal.importConversations.body":
 		"Las conversaciones de Claude Code y Codex que se ejecutaron en la carpeta de este proyecto fuera de dev3 se convierten en tareas normales: un título, un resumen de la conversación como descripción y la etiqueta «imported». Claude titula sus propias conversaciones; una de Codex se titula con la primera petición. Lo reciente conserva un worktree; lo antiguo llega a Completado.",

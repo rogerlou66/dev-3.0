@@ -1,7 +1,8 @@
 import { readFileSync } from "node:fs";
+import { formatPrRef, formatTaskRef, formatTaskRefFor } from "../../shared/task-refs";
 import { resolve } from "node:path";
 import type { CliResponse, Task, TaskStatus, TaskType, TaskHistoryEntry, TaskNote } from "../../shared/types";
-import { STATUS_LABELS, ACTIVE_STATUSES, ALL_STATUSES, DEFAULT_PRIORITY, DRAFT_TASK_ACTIVATION_ERROR, TASK_REF_UNRESOLVED_PREFIX, TASK_TYPES, getTaskTitle, getTaskOverview, normalizePriority, normalizeTaskType, taskAgentSessionLooksLive, taskCompletesManually } from "../../shared/types";
+import { STATUS_LABELS, ACTIVE_STATUSES, ALL_STATUSES, DEFAULT_PRIORITY, DRAFT_TASK_ACTIVATION_ERROR, TASK_REF_UNRESOLVED_PREFIX, TASK_TYPES, getTaskTitle, getTaskOverview, normalizePriority, normalizeTaskType, taskAgentSessionLooksLive, taskCompletesManually, taskProtocolMode } from "../../shared/types";
 import { CLI_EXIT_CODE_APPROVAL_OUTCOME_UNKNOWN, CLI_EXIT_CODE_APPROVAL_STILL_PENDING, CLI_EXIT_CODE_CANCELLATION_DECLINED, CLI_EXIT_CODE_COMPLETION_DECLINED, CLI_EXIT_CODE_HIBERNATE_DECLINED, CLI_EXIT_CODE_HIBERNATE_NOTHING_TO_FREE, CLI_EXIT_CODE_LAUNCH_DECLINED, CLI_EXIT_CODE_LAUNCH_PREPARATION_FAILED, CLI_EXIT_CODE_RESET_DECLINED, CLI_EXIT_CODE_TASK_IS_DRAFT, CLI_EXIT_CODE_TASK_NOT_HIBERNATED, CLI_EXIT_CODE_TASK_REF_UNRESOLVED } from "../../shared/cli-exit-codes";
 import { CODEX_STOP_HOOK_FLAG, CODEX_STOP_HOOK_SUCCESS_JSON, TOLERATE_APP_OFFLINE_FLAG } from "../../shared/agent-hooks";
 import { allPullRequests } from "../../shared/task-pull-requests";
@@ -10,7 +11,7 @@ import { senderAgentParams } from "../sender-agent";
 import { DESTRUCTIVE_APPROVAL_TARGET, isAgentApprovalNotAttached, type AgentApprovalStatus, type DestructiveApprovalKind } from "../../shared/agent-approval";
 import { printDetail, exitError, exitUsage } from "../output";
 import type { ParsedArgs } from "../args";
-import { expandShortId, resolveProjectId, type CliContext } from "../context";
+import { expandShortId, readProjectDirect, readTaskDirect, resolveProjectId, type CliContext } from "../context";
 import { rejectUnknownFlags } from "../flag-validation";
 import { exitOnSenderError, readSenderFlag } from "./sender";
 import { readStdin } from "../stdin";
@@ -18,7 +19,7 @@ import { singleTextInput } from "../text-input";
 import { launchAndPrepareTimeoutMs, launchApprovalTimeoutMs } from "../launch-approval";
 import type { LaunchPreparationOutcome } from "../../shared/launch-preparation";
 import { handleTasks } from "./tasks";
-import { reportResumeOutcome } from "./agent";
+import { parseResumeAccountFlag, reportResumeOutcome } from "./agent";
 import type { CliHibernateOutcome, CliWakeOutcome } from "../../shared/task-hibernate";
 import { buildTaskShowJson, describeTaskEpic, describeTaskOrigin, type ShownTask } from "../task-json";
 import { exitEpicRequestFailed } from "./epic";
@@ -84,6 +85,34 @@ function readLaunchSuggestion(args: ParsedArgs): { agentId: string; configId?: s
 	if (configId && !agentId) exitUsage("--config requires --agent (see dev3 agent list).");
 	if (!agentId) return undefined;
 	return { agentId, ...(configId ? { configId } : {}) };
+}
+
+/** `--start-after <ref> [--until completed|merged]` as request params; validated by the app. */
+function startAfterParams(args: ParsedArgs): Record<string, unknown> {
+	const ref = args.flags["start-after"];
+	const until = args.flags.until;
+	if (ref === undefined) {
+		if (until !== undefined) exitUsage("--until only applies together with --start-after.");
+		return {};
+	}
+	if (ref === "true" || !ref.trim()) exitUsage("--start-after needs the task to wait for: --start-after seq:<N>");
+	if (until !== undefined && until !== "completed" && until !== "merged") {
+		exitUsage(`--until must be completed or merged (got "${until}")`);
+	}
+	const suggestion = readLaunchSuggestion(args);
+	return {
+		startAfter: ref.trim(),
+		...(until !== undefined ? { until } : {}),
+		...(suggestion ? { agentId: suggestion.agentId, configId: suggestion.configId ?? null } : {}),
+	};
+}
+
+function describeLaunchAfter(task: Task): string | null {
+	const cond = task.launchAfter;
+	if (!cond || task.status !== "todo") return null;
+	const what = cond.until === "merged" ? "its PR merges" : "it completes";
+	const via = cond.armedBy ? `, through a launch request from #${cond.armedBy.seq}` : "";
+	return `#${cond.seq}, when ${what}${via}`;
 }
 
 function formatDate(iso: string): string {
@@ -158,6 +187,8 @@ function printTask(task: ShownTask, opts: ShowTaskOptions = {}): void {
 	// Drafts are deliberately unfinished — say so before an agent reads the
 	// half-written description and starts guessing.
 	if (task.draft === true) fields.push(["Draft:", "yes — cannot be started until the user finishes it"]);
+	const startsAfter = describeLaunchAfter(task);
+	if (startsAfter) fields.push(["Starts after:", startsAfter]);
 
 	if (task.branchName) fields.push(["Branch:", task.branchName]);
 	if (task.worktreePath) fields.push(["Worktree:", task.worktreePath]);
@@ -166,7 +197,7 @@ function printTask(task: ShownTask, opts: ShowTaskOptions = {}): void {
 		fields.push(["Pull requests:", pullRequests.map((pr) => {
 			const state = pr.state ? ` ${pr.state.toLowerCase()}` : "";
 			const current = pr.number === task.prNumber ? " (current)" : "";
-			return `#${pr.number}${state}${current}`;
+			return `${formatPrRef(pr.number)}${state}${current}`;
 		}).join(", ")]);
 	}
 
@@ -256,7 +287,7 @@ function epicParams(args: ParsedArgs): Record<string, unknown> {
 
 async function createTask(args: ParsedArgs, socketPath: string, context: CliContext | null): Promise<void> {
 	args = withBooleanFlags(args, ["no-epic"]);
-	rejectUnknownFlags(args, ["project", "title", "description", "type", "scratch", "run", "pr", "branch", "handoff-file", "agent", "config", "epic", "no-epic"]);
+	rejectUnknownFlags(args, ["project", "title", "description", "type", "scratch", "run", "pr", "branch", "worktree", "handoff-file", "agent", "config", "epic", "no-epic", "start-after", "until"]);
 	const epic = epicParams(args);
 	const projectId = resolveProjectId(args.flags.project, context);
 	if (!projectId) {
@@ -272,7 +303,10 @@ async function createTask(args: ParsedArgs, socketPath: string, context: CliCont
 		);
 	}
 	if (scratch) {
-		if (args.positional[0] || args.flags.title || args.flags.description || args.flags.type || args.flags.pr || args.flags.branch) {
+		if (args.flags["start-after"] !== undefined || args.flags.until !== undefined) {
+			exitUsage("--start-after does not apply to --scratch --run, which starts right away.");
+		}
+		if (args.positional[0] || args.flags.title || args.flags.description || args.flags.type || args.flags.pr || args.flags.branch || args.flags.worktree) {
 			exitUsage(
 				"A scratch task takes no title, description or type — it has no prompt by design.\n" +
 				"Create a normal task instead, or send instructions with `dev3 message --task seq:<N>` after it starts.",
@@ -283,8 +317,9 @@ async function createTask(args: ParsedArgs, socketPath: string, context: CliCont
 	if (args.flags["handoff-file"] !== undefined) {
 		exitUsage("--handoff-file only applies to a launch: `task create --scratch --run` or `task move --status in-progress`.");
 	}
-	if (args.flags.agent !== undefined || args.flags.config !== undefined) {
-		exitUsage("--agent/--config only apply to a launch: `task create --scratch --run` or `task move --status in-progress`.");
+	const startAfter = startAfterParams(args);
+	if (startAfter.startAfter === undefined && (args.flags.agent !== undefined || args.flags.config !== undefined)) {
+		exitUsage("--agent/--config only apply to a launch: `task create --scratch --run`, `task create --start-after`, or `task move --status in-progress`.");
 	}
 
 	const prFlag = args.flags.pr?.trim();
@@ -292,6 +327,10 @@ async function createTask(args: ParsedArgs, socketPath: string, context: CliCont
 	if (prFlag && branchFlag) {
 		exitUsage("--pr and --branch name the same thing two ways — pass one of them.");
 	}
+	if (args.flags.worktree !== undefined && args.flags.worktree !== "true") {
+		exitUsage("--worktree takes no value. Put the title in --title or after the other flags.");
+	}
+	const ownWorktree = args.flags.worktree === "true";
 
 	// Read before the title check so a bad --type fails on its own message.
 	// `--pr` means the task is about someone's pull request, which is what
@@ -326,8 +365,10 @@ async function createTask(args: ParsedArgs, socketPath: string, context: CliCont
 	if (taskType) params.taskType = taskType;
 	if (prFlag) params.pr = prFlag;
 	if (branchFlag) params.branch = branchFlag;
+	if (ownWorktree) params.ownWorktree = true;
 	// Without either flag the new task inherits the creating task's epic in the app.
 	Object.assign(params, epic);
+	Object.assign(params, startAfter);
 
 	const resp = await sendRequest(socketPath, "task.create", params);
 	if (!resp.ok) {
@@ -345,7 +386,7 @@ async function createTask(args: ParsedArgs, socketPath: string, context: CliCont
 	}
 
 	const task = resp.data as Task;
-	process.stdout.write(`Created task ${task.id.slice(0, 8)} (seq ${task.seq}): ${getTaskTitle(task)}\n`);
+	process.stdout.write(`Created task ${task.id.slice(0, 8)} (${formatTaskRefFor(task.seq, task.projectId, context?.projectId)}): ${getTaskTitle(task)}\n`);
 	if (task.epicId) process.stderr.write(`Epic: ${task.epicId.slice(0, 8)}${epic.epic ? "" : " (inherited from the creating task)"}\n`);
 	// The type is only real once the role brief is in the description the agent
 	// will read, so name it rather than leaving the caller to check the card.
@@ -359,17 +400,35 @@ async function createTask(args: ParsedArgs, socketPath: string, context: CliCont
 			`Starts on: ${task.existingBranch}${task.foreignCode ? " (someone else's code — the branch's own scripts and MCP config are ignored)" : ""}\n`,
 		);
 	}
+	if (task.ownWorktree) {
+		process.stderr.write("Runs in its own worktree, not the shared project folder.\n");
+	} else if (ownWorktree) {
+		process.stderr.write(readProjectDirect(projectId)?.kind === "virtual"
+			? "--worktree ignored: an Operations board has no repository to make a worktree from.\n"
+			: "--worktree ignored: this project's tasks already get their own worktree.\n");
+	}
+	const startsAfter = describeLaunchAfter(task);
+	if (startsAfter) process.stderr.write(`Starts after: ${startsAfter}. Nothing starts until then.\n`);
 }
 
 async function updateTask(args: ParsedArgs, socketPath: string, context: CliContext | null): Promise<void> {
-	args = withBooleanFlags(args, ["no-epic"]);
-	rejectUnknownFlags(args, ["id", "task", "task-id", "project", "title", "description", "priority", "manual-completion", "type", "force", "print-role", "epic", "no-epic"]);
+	args = withBooleanFlags(args, ["no-epic", "no-start-after"]);
+	rejectUnknownFlags(args, ["id", "task", "task-id", "project", "title", "description", "priority", "manual-completion", "type", "force", "print-role", "epic", "no-epic", "start-after", "until", "no-start-after", "agent", "config"]);
 	const taskId = resolveTaskId(args, context);
 	if (!taskId) {
-		exitUsage("Usage: dev3 task update <id|--task id|--task-id id|--id id> [--title '...'] [--description '...'] [--priority P0..P4] [--manual-completion on|off] [--type coordinator|pr-review|board-cleanup|standard] [--epic <name|id> | --no-epic]");
+		exitUsage("Usage: dev3 task update <id|--task id|--task-id id|--id id> [--title '...'] [--description '...'] [--priority P0..P4] [--manual-completion on|off] [--type coordinator|pr-review|board-cleanup|standard] [--epic <name|id> | --no-epic] [--start-after <id> [--until completed|merged] | --no-start-after]");
 	}
 
-	const params: Record<string, unknown> = { taskId, ...epicParams(args) };
+	const startAfter = startAfterParams(args);
+	const noStartAfter = args.flags["no-start-after"] === "true";
+	if (noStartAfter && startAfter.startAfter !== undefined) exitUsage("--start-after and --no-start-after cannot be combined.");
+	if (startAfter.startAfter === undefined && (args.flags.agent !== undefined || args.flags.config !== undefined)) {
+		exitUsage("--agent/--config on task update only apply together with --start-after.");
+	}
+	const params: Record<string, unknown> = { taskId, ...epicParams(args), ...startAfter };
+	if (noStartAfter) params.noStartAfter = true;
+	// Armed from inside a task, the launch later asks the user the way that agent's own move would.
+	if (startAfter.startAfter !== undefined && context?.taskId) params.sourceTaskId = context.taskId;
 	const projectId = resolveProjectId(args.flags.project, context);
 	if (projectId) params.projectId = projectId;
 	// Tri-state semantics:
@@ -430,8 +489,10 @@ async function updateTask(args: ParsedArgs, socketPath: string, context: CliCont
 		&& rawType === undefined
 		&& params.epic === undefined
 		&& params.noEpic === undefined
+		&& params.startAfter === undefined
+		&& !noStartAfter
 	) {
-		exitUsage("Provide --title, --description, --priority, --manual-completion, --type, --epic or --no-epic to update");
+		exitUsage("Provide --title, --description, --priority, --manual-completion, --type, --epic, --no-epic, --start-after or --no-start-after to update");
 	}
 
 	const resp = await sendRequest(socketPath, "task.update", params);
@@ -462,6 +523,11 @@ async function updateTask(args: ParsedArgs, socketPath: string, context: CliCont
 		);
 	}
 	process.stdout.write(`Updated task ${task.id.slice(0, 8)}: ${getTaskTitle(task)}\n`);
+	if (params.startAfter !== undefined) {
+		process.stderr.write(`Starts after: ${describeLaunchAfter(task) ?? "(not set)"}.\n`);
+	} else if (noStartAfter) {
+		process.stderr.write("Start-after cleared: this task starts only when someone starts it.\n");
+	}
 	// The role brief goes to stdout as the command's payload: the agent that ran it
 	// reads it right here, and re-running prints the same text whether or not the
 	// type had to change.
@@ -518,6 +584,8 @@ interface DestructiveApprovalSpec {
 	declinedHint: string;
 	declinedCode: number;
 	failed: string;
+	/** The task runs in its project folder, which approval keeps. */
+	keepsFolder?: boolean;
 }
 
 const COMPLETION_APPROVAL: DestructiveApprovalSpec = {
@@ -558,6 +626,35 @@ const RESET_APPROVAL: DestructiveApprovalSpec = {
 	declinedCode: CLI_EXIT_CODE_RESET_DECLINED,
 	failed: "Failed to request the task reset",
 };
+
+/**
+ * A task in a project with its git workflow off runs in the user's own folder,
+ * and completing, cancelling or resetting it keeps every file there. Its agent
+ * must not be told a worktree is about to be destroyed.
+ */
+const FOLDER_APPROVAL_TEXT: Record<DestructiveApprovalKind, Partial<DestructiveApprovalSpec>> = {
+	complete: {
+		intro: "Completing a task closes its terminal session, so it requires user approval. Its project folder keeps every file.",
+		lateOther: "if the user approves later, that task completes and its terminal session closes; the folder keeps every file. This session is not the target.",
+	},
+	cancel: {
+		intro: "Cancelling a task stops its agent and closes its terminal session, so it requires user approval. Its project folder keeps every file.",
+		lateOther: "if the user approves later, that task is cancelled and its terminal session closes; the folder keeps every file. This session is not the target.",
+	},
+	reset: {
+		intro: "Moving an active task to To Do resets it - the agent is stopped and its terminal session closes; the card stays in To Do for a fresh start, and the project folder keeps every file. That requires user approval.",
+		lateOther: "if the user approves later, that task is reset and its terminal session closes; the folder keeps every file. This session is not the target.",
+		declinedHint: "The user declined - nothing was stopped: the task keeps its status and session.\nAsk the user what they want before requesting it again.",
+	},
+};
+
+/** The approval wording for this task: worktree or kept folder. A task it cannot read gets the worktree wording. */
+function approvalSpecFor(spec: DestructiveApprovalSpec, projectId: string | undefined, taskId: string): DestructiveApprovalSpec {
+	const project = projectId ? readProjectDirect(projectId) : null;
+	const task = projectId ? readTaskDirect(projectId, taskId) as Pick<Task, "ownWorktree"> | null : null;
+	const keepsFolder = !!project && !!task && taskProtocolMode(project, task) === "shared-folder";
+	return keepsFolder ? { ...spec, ...FOLDER_APPROVAL_TEXT[spec.kind], keepsFolder } : spec;
+}
 
 // After the socket drops mid-wait, how long the CLI keeps trying to reach the
 // same app again (a dev-server restart takes a few seconds), and how often.
@@ -669,9 +766,13 @@ async function waitForDestructiveApproval(
 function reportApproved(spec: DestructiveApprovalSpec, taskRef: string, task: Task | undefined, ownSession: boolean, context: CliContext | null): void {
 	process.stdout.write(
 		`User approved — task ${(task?.id ?? taskRef).slice(0, 8)} moved to ${spec.label}.\n` +
-		(task?.id === context?.taskId || (!task && ownSession)
-			? "This worktree and terminal session are being destroyed now.\n"
-			: "Its worktree and terminal session are being destroyed now; this session is unaffected.\n"),
+		(spec.keepsFolder
+			? (task?.id === context?.taskId || (!task && ownSession)
+				? "This terminal session is closing now. The project folder keeps every file.\n"
+				: "Its terminal session is closing now; the project folder keeps every file. This session is unaffected.\n")
+			: task?.id === context?.taskId || (!task && ownSession)
+				? "This worktree and terminal session are being destroyed now.\n"
+				: "Its worktree and terminal session are being destroyed now; this session is unaffected.\n"),
 	);
 }
 
@@ -689,7 +790,7 @@ function reportApprovalStatus(
 ): void {
 	const target = DESTRUCTIVE_APPROVAL_TARGET[spec.kind];
 	if (status.state === "answered" && !status.approved) {
-		if (status.stale) exitError(STALE_APPROVAL, staleApprovalHint(spec), spec.declinedCode);
+		if (status.stale) return reportVoidedApproval(spec, status.taskStatus, codexStopHook);
 		exitError(spec.declined, spec.declinedHint, spec.declinedCode);
 	}
 	// A legacy To Do card that owns a worktree is already `todo`, so for a reset the
@@ -739,7 +840,7 @@ function reportApprovalStatus(
  * agent must be able to tell apart.
  */
 async function requestDestructiveApproval(
-	spec: DestructiveApprovalSpec,
+	baseSpec: DestructiveApprovalSpec,
 	taskId: string,
 	args: ParsedArgs,
 	socketPath: string,
@@ -749,6 +850,7 @@ async function requestDestructiveApproval(
 	const params: Record<string, unknown> = { taskId };
 	const projectId = resolveProjectId(args.flags.project, context);
 	if (projectId) params.projectId = projectId;
+	const spec = approvalSpecFor(baseSpec, projectId, taskId);
 	const ownSession = targetsOwnSession(taskId, args, context);
 
 	process.stderr.write(`${spec.intro}\nWaiting for the user to respond in the dev-3.0 app (up to 10 minutes)...\n`);
@@ -769,9 +871,9 @@ async function requestDestructiveApproval(
 
 	const resp = wait.resp;
 	if (!resp.ok) exitError(resp.error || spec.failed);
-	const result = resp.data as { approved: boolean; task?: Task; plainMove?: boolean; stale?: boolean; keptBranches?: Array<{ name: string; reason: string }> };
+	const result = resp.data as { approved: boolean; task?: Task; plainMove?: boolean; stale?: boolean; taskStatus?: TaskStatus | null; keptBranches?: Array<{ name: string; reason: string }> };
 	if (!result.approved) {
-		if (result.stale) exitError(STALE_APPROVAL, staleApprovalHint(spec), spec.declinedCode);
+		if (result.stale) return reportVoidedApproval(spec, result.taskStatus, codexStopHook);
 		exitError(spec.declined, spec.declinedHint, spec.declinedCode);
 	}
 	if (result.plainMove) {
@@ -796,6 +898,34 @@ const KEPT_BRANCH_REASON: Record<string, string> = {
 };
 
 const STALE_APPROVAL = "The request was voided before anyone answered it";
+
+/**
+ * The app voided the request because the task finished or vanished by another
+ * path. Already in the status the agent asked for (the board, a merged PR) is
+ * success, exit 0 — the outcome it wanted, reached without a second click.
+ * Anything else is the kind's decline code with the voided wording.
+ */
+function reportVoidedApproval(
+	spec: DestructiveApprovalSpec,
+	taskStatus: TaskStatus | null | undefined,
+	codexStopHook: boolean,
+): void {
+	// A voided reset never counts: its target `todo` is where every reset lands.
+	if (spec.kind !== "reset" && taskStatus === DESTRUCTIVE_APPROVAL_TARGET[spec.kind]) {
+		if (codexStopHook) {
+			process.stdout.write(CODEX_STOP_HOOK_SUCCESS_JSON);
+			return;
+		}
+		process.stdout.write(
+			`The task is already ${spec.label} — it got there another way (the board, a merged PR) before anyone answered, so the dialog closed itself.\n`,
+		);
+		return;
+	}
+	if (taskStatus === null) {
+		exitError(STALE_APPROVAL, `The task was deleted before the ${spec.label} request was answered, so this request did nothing.`, spec.declinedCode);
+	}
+	exitError(STALE_APPROVAL, staleApprovalHint(spec), spec.declinedCode);
+}
 
 /**
  * Voided = the run the request was about ended first (completed, cancelled or
@@ -851,6 +981,8 @@ async function createScratchAndRun(
 /** What the app returns once an agent-initiated launch went through the dialog. */
 interface LaunchApprovalOutcome {
 	approved: boolean;
+	/** Voided: the target task was deleted or finished before anyone answered. */
+	stale?: boolean;
 	seq?: number;
 	title?: string;
 	/** One entry per task that started, in variant order; length 1 for a plain launch. */
@@ -881,6 +1013,13 @@ function movesForeignTaskIntoActiveColumn(
 /** Print the result of an approved/declined launch, or exit with the decline code. */
 function reportLaunchOutcome(outcome: LaunchApprovalOutcome, codexStopHook: boolean, bySender = false): void {
 	if (!outcome.approved) {
+		if (outcome.stale) {
+			exitError(
+				"The launch request was voided before anyone answered it",
+				"The target task was deleted, completed or cancelled by another path, so its dialog closed and no agent was started.\nCheck `dev3 task show` before asking again.",
+				CLI_EXIT_CODE_LAUNCH_DECLINED,
+			);
+		}
 		exitError(
 			"User declined the launch request",
 			"The task stays where it was and no agent was started.\nAsk the user what they want to change before requesting it again.",
@@ -902,8 +1041,8 @@ function reportLaunchOutcome(outcome: LaunchApprovalOutcome, codexStopHook: bool
 			.map((entry, i) => `  variant #${entry.variantIndex ?? i + 1}  ${entry.replyCommand}`)
 			.join("\n");
 		process.stdout.write(
-			`User approved — seq:${outcome.seq} is starting as ${launched.length} variants: ${outcome.title ?? ""}\n` +
-			`They all share seq:${outcome.seq}, so address each one by its own id:\n` +
+			`User approved — ${formatTaskRef(outcome.seq!)} is starting as ${launched.length} variants: ${outcome.title ?? ""}\n` +
+			`They all share ${formatTaskRef(outcome.seq!)}, so address each one by its own id:\n` +
 			`${rows}\n` +
 			"They are independent agents on the same prompt. Each knows you started it and reports back to this task.\n" +
 			stillPreparingNote(outcome, launched),
@@ -911,7 +1050,7 @@ function reportLaunchOutcome(outcome: LaunchApprovalOutcome, codexStopHook: bool
 		return;
 	}
 	process.stdout.write(
-		`User approved — task seq:${outcome.seq} is starting: ${outcome.title ?? ""}\n` +
+		`User approved — task ${formatTaskRef(outcome.seq!)} is starting: ${outcome.title ?? ""}\n` +
 		`Talk to it with: ${launched[0]?.replyCommand ?? fallback}\n` +
 		(bySender
 			? "It does not know who started it yet — your first --as-sender message tells it how to reply.\n"
@@ -938,7 +1077,7 @@ function exitOnFailedPreparation(outcome: LaunchApprovalOutcome, launched: NonNu
 		return launched.length > 1 ? `variant #${entry.variantIndex ?? "?"}: ${error}` : error;
 	});
 	exitError(
-		`User approved, but task seq:${outcome.seq} failed to prepare — no agent is running for it`,
+		`User approved, but task ${formatTaskRef(outcome.seq!)} failed to prepare — no agent is running for it`,
 		`${lines.join("\n")}\nThe task is back in To Do. Read the error before asking to start it again.`,
 		CLI_EXIT_CODE_LAUNCH_PREPARATION_FAILED,
 	);
@@ -1207,10 +1346,10 @@ async function hibernateTaskCommand(args: ParsedArgs, socketPath: string, contex
 	if (json) process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
 	switch (result.outcome) {
 		case "hibernated":
-			if (!json) process.stdout.write(`Hibernated task #${result.seq}${formatFreed(result.freedRssBytes)} — agent, terminal and dev server stopped; worktree kept. Wake it with dev3 task wake.\n`);
+			if (!json) process.stdout.write(`Hibernated task ${formatTaskRef(result.seq)}${formatFreed(result.freedRssBytes)} — agent, terminal and dev server stopped; worktree kept. Wake it with dev3 task wake.\n`);
 			return;
 		case "nothing-to-free":
-			return exitError(`Nothing to hibernate in task #${result.seq}: ${result.message}`, undefined, CLI_EXIT_CODE_HIBERNATE_NOTHING_TO_FREE);
+			return exitError(`Nothing to hibernate in task ${formatTaskRef(result.seq)}: ${result.message}`, undefined, CLI_EXIT_CODE_HIBERNATE_NOTHING_TO_FREE);
 		case "declined":
 			return exitError(result.stale ? "The target task's run ended before approval" : "User declined the hibernation", "Nothing was stopped.", CLI_EXIT_CODE_HIBERNATE_DECLINED);
 	}
@@ -1218,17 +1357,20 @@ async function hibernateTaskCommand(args: ParsedArgs, socketPath: string, contex
 
 /** `dev3 task wake --resume|--shell` — the wake screen's two buttons. */
 async function wakeTaskCommand(args: ParsedArgs, socketPath: string, context: CliContext | null): Promise<void> {
-	rejectUnknownFlags(args, ["id", "task", "task-id", "project", "resume", "shell", "allow-agent-latest", "json"]);
-	const usage = "Usage: dev3 task wake [<id>|--task <id>] --resume [--allow-agent-latest] | --shell [--json]";
+	rejectUnknownFlags(args, ["id", "task", "task-id", "project", "resume", "shell", "allow-agent-latest", "account", "json"]);
+	const usage = "Usage: dev3 task wake [<id>|--task <id>] --resume [--allow-agent-latest] [--account <id|system>] | --shell [--json]";
 	rejectFlagValues(args, ["resume", "shell", "allow-agent-latest", "json"], usage);
 	const resume = "resume" in args.flags;
 	const shell = "shell" in args.flags;
 	if (resume === shell) exitUsage(`Pass exactly one of --resume or --shell.\n${usage}`);
 	if (shell && "allow-agent-latest" in args.flags) exitUsage("--allow-agent-latest only applies to --resume.");
+	if (shell && "account" in args.flags) exitUsage("--account only applies to --resume.");
 	const json = "json" in args.flags;
 	const params = sessionActionParams(args, context, usage);
 	params.mode = resume ? "resume" : "shell";
 	if (resume) params.allowAgentLatest = "allow-agent-latest" in args.flags;
+	const accountId = resume ? parseResumeAccountFlag(args) : undefined;
+	if (accountId !== undefined) params.accountId = accountId;
 	const resp = await sendSessionAction(socketPath, "task.wake", params, "wake");
 	if (!resp.ok) exitError(resp.error || "Failed to wake the task");
 	const result = resp.data as CliWakeOutcome;
@@ -1236,10 +1378,10 @@ async function wakeTaskCommand(args: ParsedArgs, socketPath: string, context: Cl
 	if (json) process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
 	switch (result.outcome) {
 		case "woke-shell":
-			if (!json) process.stdout.write(`Woke task #${result.seq} with a plain shell (${result.backend}); the agent was not started and its saved conversation is kept.\n`);
+			if (!json) process.stdout.write(`Woke task ${formatTaskRef(result.seq)} with a plain shell (${result.backend}); the agent was not started and its saved conversation is kept.\n`);
 			return;
 		case "not-hibernated":
-			return exitError(`Task #${result.seq} is not hibernated — nothing to wake`, "A task whose terminal died without hibernating is brought back with dev3 agent resume.", CLI_EXIT_CODE_TASK_NOT_HIBERNATED);
+			return exitError(`Task ${formatTaskRef(result.seq)} is not hibernated — nothing to wake`, "A task whose terminal died without hibernating is brought back with dev3 agent resume.", CLI_EXIT_CODE_TASK_NOT_HIBERNATED);
 		case "declined":
 			return exitError(result.stale ? "The target task's run ended before approval" : "User declined the wake request", "Nothing was woken.", CLI_EXIT_CODE_LAUNCH_DECLINED);
 	}

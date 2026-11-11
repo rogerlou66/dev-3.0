@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { BOARD_CLEANUP_PROMPT, presetPromptForTaskType, presetPromptSourceForTaskType, COORDINATOR_PROMPT, DEFAULT_PR_REVIEW_PROMPT, resolvePresetPrompt, reviewTaskTitle, reviewTitleTopic } from "../../shared/types";
+import { BOARD_CLEANUP_PROMPT, presetPromptForTaskType, presetPromptSourceForTaskType, COORDINATOR_PROMPT, DEFAULT_PR_REVIEW_PROMPT, GITLESS_COORDINATOR_PROMPT, resolvePresetPrompt, reviewTaskTitle, reviewTitleTopic } from "../../shared/types";
 import { CLI_EXIT_CODE_LAUNCH_DECLINED } from "../../shared/cli-exit-codes";
 import { COORDINATOR_PROMPT_LIMIT } from "../../shared/agent-command-line-budget";
 
@@ -102,7 +102,7 @@ describe("COORDINATOR_PROMPT", () => {
 		expect(COORDINATOR_PROMPT).toMatch(/read status from the board, `dev3 events`, `dev3 peek`/);
 		expect(COORDINATOR_PROMPT).toMatch(/never to a sibling/);
 		expect(COORDINATOR_PROMPT).toMatch(/only when the receiver needs it for its own work — never status/);
-		expect(COORDINATOR_PROMPT).toMatch(/Same-file overlap needs no traffic: the second to land rebases/);
+		expect(COORDINATOR_PROMPT).toMatch(/Same-file overlap needs no traffic: the second to land syncs/);
 		// The old rules that produced exactly that traffic.
 		expect(COORDINATOR_PROMPT).not.toMatch(/which tasks work nearby/);
 		expect(COORDINATOR_PROMPT).not.toMatch(/file contention/);
@@ -110,7 +110,19 @@ describe("COORDINATOR_PROMPT", () => {
 
 	// A description is the first prompt only; terminology spreads through the source.
 	it("never treats a description edit or a message as the way to align wording", () => {
-		expect(COORDINATOR_PROMPT).toMatch(/A description edit never reaches a running child; shared wording lands in source, picked up by rebase/);
+		expect(COORDINATOR_PROMPT).toMatch(/A description edit never reaches a running child; shared wording lands in source, picked up on sync/);
+	});
+
+	// The brief ships to every install: gitflow, MRs, merge commits, no CI. The repo's own flow decides.
+	it("defers to the repo's own git flow instead of assuming GitHub, main, rebase or CI", () => {
+		expect(COORDINATOR_PROMPT).toContain("FOLLOW THE REPO'S FLOW (its docs or the user)");
+		expect(COORDINATOR_PROMPT).toContain("Never assume main, GitHub or CI");
+		expect(COORDINATOR_PROMPT).toContain("Other target: `dev3 pr create --base <ref>`");
+		// `task create --branch` checks out that ref itself; it is not a base-branch flag.
+		expect(COORDINATOR_PROMPT).not.toContain("--branch");
+		expect(COORDINATOR_PROMPT).toMatch(/done as an artefact; target branch;/);
+		expect(COORDINATOR_PROMPT).toMatch(/merged to its target, required checks green on its SHA/);
+		expect(COORDINATOR_PROMPT).not.toMatch(/rebase|merged PR|CI green/);
 	});
 
 	it("requires every reply to be a self-contained status, without a whole-board recap", () => {
@@ -123,10 +135,9 @@ describe("COORDINATOR_PROMPT", () => {
 	// The seq alone is the name, because the board block now supplies it on every
 	// turn. Only a task whose seq a live variant sibling still shares needs the id
 	// — that is the one case where `--task seq:N` does not resolve.
-	it("requires a task to be named by its number, and a shared seq by its id too", () => {
-		expect(COORDINATOR_PROMPT).toContain("NAME EVERY TASK BY ITS NUMBER");
-		expect(COORDINATOR_PROMPT).toContain("Seq NNNN");
-		expect(COORDINATOR_PROMPT).toContain("seq:NNNN:index (id)");
+	it("requires the canonical task and PR tokens, and a shared seq by its id too", () => {
+		expect(COORDINATOR_PROMPT).toContain("NAME TASKS AS <seq:N> (<seq:proj/N> off-board), PRs as <pr:N>");
+		expect(COORDINATOR_PROMPT).toContain("Shared seq: <seq:N> v<i> (id): use that id.");
 	});
 
 	// Anthropic's safeguards refuse this prompt outright (`[reasoning_extraction]`)
@@ -288,9 +299,10 @@ describe("COORDINATOR_PROMPT", () => {
 	//
 	// COORDINATOR_PROMPT_LIMIT is a ratchet, not an OS ceiling: raising it shrinks every coordinator
 	// task's description room by the same amount, and the Windows launch-room test is re-baselined with
-	// it (decisions/2026/10/16/coordinator-prompt-cap-6500.md). Headroom, not an invitation to pad.
+	// it (decisions/2026/11/08/coordinator-prompt-cap-6700-for-any-git-flow.md). Headroom, not an invitation to pad.
 	it("stays within the coordinator prompt cap", () => {
 		expect(COORDINATOR_PROMPT.length).toBeLessThanOrEqual(COORDINATOR_PROMPT_LIMIT);
+		expect(GITLESS_COORDINATOR_PROMPT.length).toBeLessThanOrEqual(COORDINATOR_PROMPT_LIMIT);
 	});
 
 	it("never assumes the user's gender — it ships to every install as the default", () => {
@@ -299,6 +311,30 @@ describe("COORDINATOR_PROMPT", () => {
 
 	it("is English-only, so a locale file can never half-translate a behavioural rule", () => {
 		expect(COORDINATOR_PROMPT).not.toMatch(/[Ѐ-ӿ]/);
+	});
+});
+
+// A gitless project's tasks may share one folder: there is no rebase, the second
+// writer overwrites the first, and done is a commit, not a merged PR.
+describe("GITLESS_COORDINATOR_PROMPT", () => {
+	it("tells the coordinator to sequence same-file work instead of relying on a rebase", () => {
+		expect(GITLESS_COORDINATOR_PROMPT).toMatch(/Shared folder: never run two tasks on one file at once/);
+		expect(GITLESS_COORDINATOR_PROMPT).not.toMatch(/rebase/);
+	});
+
+	it("accepts a commit as done, not a merged PR", () => {
+		expect(GITLESS_COORDINATOR_PROMPT).toMatch(/seeing it: its commit or saved files/);
+		expect(GITLESS_COORDINATOR_PROMPT).not.toMatch(/merged PR/);
+	});
+
+	it("is the built-in brief only for a project without the git workflow", () => {
+		expect(presetPromptForTaskType("coordinator", { gitWorkflow: false }, null)).toBe(GITLESS_COORDINATOR_PROMPT);
+		expect(presetPromptForTaskType("coordinator", { kind: "virtual" }, null)).toBe(GITLESS_COORDINATOR_PROMPT);
+		expect(presetPromptForTaskType("coordinator", {}, null)).toBe(COORDINATOR_PROMPT);
+	});
+
+	it("never replaces a configured prompt", () => {
+		expect(presetPromptForTaskType("coordinator", { gitWorkflow: false }, { coordinatorPrompt: "Mine." })).toBe("Mine.");
 	});
 });
 

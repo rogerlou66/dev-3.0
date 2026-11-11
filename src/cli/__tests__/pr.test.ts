@@ -130,6 +130,18 @@ describe("dev3 pr create — happy path", () => {
 		expect(stdoutOutput).not.toContain("dev3 pr watch");
 	});
 
+	it("on an Operations task succeeds and prints a short info line instead of the watch hint", async () => {
+		mockReadProject.mockReturnValue({ id: "proj-1", name: "Operations", path: "", kind: "virtual" } as never);
+		const { deps: d } = deps();
+
+		await handlePr("create", args({ title: "T" }), ctx(), d);
+
+		expect(stdoutOutput).toContain(PR_URL);
+		expect(stdoutOutput).toContain("PR watch is not available for Operations tasks");
+		expect(stdoutOutput).not.toContain("dev3 pr watch");
+		expect(exitSpy).not.toHaveBeenCalled();
+	});
+
 	it("finds the URL even when gh prints chatter around it", async () => {
 		const { deps: d } = deps({
 			"gh pr create": ok(`Creating pull request for feat/thing into main\n\n${PR_URL}\n`),
@@ -315,6 +327,19 @@ describe("dev3 pr create — the base branch", () => {
 
 		expect(ran(calls, "git", ["push"])).toBeUndefined();
 		expect(stderrOutput).toContain("base branch");
+		expect(stderrOutput).toContain("Create a branch");
+	});
+
+	it("in a shared folder, does not tell the agent to create a branch there", async () => {
+		mockReadTask.mockReturnValue({ baseBranch: "main" });
+		mockReadProject.mockReturnValue({ id: "p", name: "P", path: "/p", gitWorkflow: false });
+		const { deps: d, calls } = deps({ "git rev-parse": ok("main\n") });
+
+		await expect(handlePr("create", args({ title: "T" }), ctx(), d)).rejects.toThrow("EXIT_1");
+
+		expect(ran(calls, "git", ["push"])).toBeUndefined();
+		expect(stderrOutput).toContain("do not create or switch a branch here");
+		expect(stderrOutput).not.toContain("Create a branch");
 	});
 });
 

@@ -1,6 +1,7 @@
 import { assertTaskWorkspacePresent } from "../../task-workspace-guard";
 import type { AgentFamily, ColumnAgentConfig, PermissionMode, Project, Task } from "../../../shared/types";
-import { getPrimaryStopTarget, isCoordinatorTask } from "../../../shared/types";
+import { getPrimaryStopTarget, isCoordinatorTask, taskProtocolMode } from "../../../shared/types";
+import { rootProjectFor } from "../../ops-worktree";
 import { coordinatorLaunchDefault } from "../../../shared/coordinator-launch";
 import * as data from "../../data";
 import * as git from "../../git";
@@ -18,6 +19,8 @@ import { getUserShell } from "../../shell-env";
 import { agentInstallCommand } from "../../../shared/agent-install";
 import { resolveAgentLaunchBinary } from "../../agent-launch-availability";
 import { setupAgentHooks } from "../../agent-hooks";
+import { CLAUDE_STATUSLINE_SETTINGS_PATH } from "../../rate-limit-monitor";
+import { quoteIfUnsafe } from "../../../shared/agent-adapters/shell";
 import { ensureArtifactTemplateEnv } from "../../artifact-template";
 import { tmux, DEFAULT_TMUX_SOCKET, TmuxError, taskSessionName } from "../../tmux";
 import { markAgentPane } from "../../agent-prompt";
@@ -97,8 +100,36 @@ async function persistInitialAgentPaneId(
 	log.warn("Could not capture initial agent pane ID", { taskId: task.id.slice(0, 8) });
 }
 
-/** Tell the user a stored Claude account was removed and the launch used the default one. */
-export async function notifyStaleAccountDropped(task: Pick<Task, "id" | "projectId">): Promise<void> {
+const STALE_ACCOUNT_NOTICE_WINDOW_MS = 60_000;
+const staleAccountNoticeAt = new Map<string, number>();
+const awsProfileNoticeAt = new Map<string, number>();
+
+export function resetStaleAccountNoticesForTests(): void {
+	staleAccountNoticeAt.clear();
+	awsProfileNoticeAt.clear();
+}
+
+/** Tell the user a launch ran without its picked AWS profile (once per window per task). */
+export async function notifyBedrockProfileMissing(task: Pick<Task, "id" | "projectId">, now = Date.now()): Promise<void> {
+	const last = awsProfileNoticeAt.get(task.id);
+	if (last !== undefined && now - last < STALE_ACCOUNT_NOTICE_WINDOW_MS) return;
+	awsProfileNoticeAt.set(task.id, now);
+	const { pushCliToast } = await import("../shared");
+	pushCliToast({
+		taskId: task.id,
+		projectId: task.projectId,
+		level: "info",
+		message: "This task's AWS profile is no longer listed on its agent, so it launched on the project env. Restore the profile name in Settings to switch back.",
+		messageKey: "kanban.launchAwsProfileMissing",
+	});
+}
+
+/** Tell the user a stored Claude account was removed and the launch used the default one.
+ *  Once per task per window: a resume relaunches every pane, and each may carry the same id. */
+export async function notifyStaleAccountDropped(task: Pick<Task, "id" | "projectId">, now = Date.now()): Promise<void> {
+	const last = staleAccountNoticeAt.get(task.id);
+	if (last !== undefined && now - last < STALE_ACCOUNT_NOTICE_WINDOW_MS) return;
+	staleAccountNoticeAt.set(task.id, now);
 	// Loaded on demand: ../shared pulls in the whole desktop shell, which this module must not.
 	const { pushCliToast } = await import("../shared");
 	pushCliToast({
@@ -182,15 +213,26 @@ export async function applyAgentHooksToCommand(
 	},
 ): Promise<string> {
 	try {
-		const hookFlag = await setupAgentHooks(worktreePath, baseCommand, options);
-		if (!hookFlag) return command;
+		const managedArg = `--settings ${quoteIfUnsafe(CLAUDE_STATUSLINE_SETTINGS_PATH)}`;
+		const passesManaged = command.includes(managedArg);
+		const launch = await setupAgentHooks(worktreePath, baseCommand, {
+			...options,
+			...(passesManaged ? { claudeSettingsFile: CLAUDE_STATUSLINE_SETTINGS_PATH } : {}),
+		});
+		let next = command;
+		if (launch?.claudeSettingsFile) {
+			const swapped = `--settings ${quoteIfUnsafe(launch.claudeSettingsFile)}`;
+			next = next.replace(managedArg, () => swapped);
+		}
+		const hookFlag = launch?.flag;
+		if (!hookFlag) return next;
 		// Codex gets a bare flag by design: its hook definitions live in the user's
 		// config.toml, because the payload that used to travel here as
 		// `-c hooks={...}` never survived the Windows command line. omp gets
 		// `--hook <path>` — one short path to the generated extension.
-		const firstSeparator = command.search(/\s/);
-		if (firstSeparator < 0) return `${command} ${hookFlag}`;
-		return `${command.slice(0, firstSeparator)} ${hookFlag}${command.slice(firstSeparator)}`;
+		const firstSeparator = next.search(/\s/);
+		if (firstSeparator < 0) return `${next} ${hookFlag}`;
+		return `${next.slice(0, firstSeparator)} ${hookFlag}${next.slice(firstSeparator)}`;
 	} catch (err) {
 		log.warn("setupAgentHooks failed (non-fatal)", {
 			worktreePath,
@@ -290,6 +332,8 @@ export async function launchTaskPty(
 		skipSessionPersist?: boolean;
 		branchName?: string;
 		accountId?: string | null;
+		/** AWS profile pick (see LaunchVariant); absent → the task's stored one. */
+		bedrockProfile?: string | null;
 		codexHome?: string;
 		/** Open a plain shell headed by this line instead of the agent, parking the stored panes
 		 *  for a later resume: a Codex reopen that cannot pick a conversation, or a wake with a plain shell. */
@@ -300,7 +344,9 @@ export async function launchTaskPty(
 	},
 ): Promise<string | null | undefined> {
 	// First, before any trust/hook/config write: tmux would start a missing cwd in $HOME.
-	assertTaskWorkspacePresent(project, worktreePath);
+	assertTaskWorkspacePresent(project, worktreePath, task);
+	// Scripts and agent env see the repo as the project root; `project` itself keeps keying the task file.
+	const rootProject = rootProjectFor(project, task);
 	// Only a fresh coordinator launch with no picked agent; every other task keeps the global default.
 	if (!agentId && !resume && !opts?.shellNotice && isCoordinatorTask(task)) {
 		const coordinator = coordinatorLaunchDefault(await agents.getAllAgents(), await loadSettings());
@@ -310,6 +356,7 @@ export async function launchTaskPty(
 	const accountId = opts?.codexHome
 		? codexAccountIdForHome(opts.codexHome) ?? null
 		: opts?.accountId !== undefined ? opts.accountId : task.accountId;
+	const bedrockProfile = opts?.bedrockProfile !== undefined ? opts.bedrockProfile : task.bedrockProfile;
 	const skipSessionPersist = opts?.skipSessionPersist ?? false;
 	const artifactTemplateEnv = ensureArtifactTemplateEnv(project, task, worktreePath);
 	log.info("launchTaskPty START", {
@@ -339,7 +386,7 @@ export async function launchTaskPty(
 		taskTitle: task.title,
 		taskDescription: resumeFresh ? "" : task.description,
 		projectName: project.name,
-		projectPath: project.path,
+		projectPath: rootProject.path,
 		worktreePath,
 	};
 	// The brief reaches the agent as a launch argument, and Claude Code fires
@@ -355,18 +402,26 @@ export async function launchTaskPty(
 	let resolvedAgentFamily: AgentFamily | undefined;
 	let resolvedLaunchModel: string | undefined;
 	let mainPaneEntry: NonNullable<Task["sessionState"]>["panes"][number] | null = null;
-	const projectEnv = await repoConfig.resolveProjectEnv(project, worktreePath, { foreignCode: task.foreignCode });
+	const projectEnv = await repoConfig.resolveProjectEnv(rootProject, worktreePath, { foreignCode: task.foreignCode });
 	const reservationKey = `${task.id}:${crypto.randomUUID()}`;
 	// The account the session really runs on: the default applied, or Auto's pick.
 	let launchAccountId = accountId;
 	let accountPick: agents.ResolvedAgentCommand["accountPick"];
 	let staleAccountDropped = false;
 	let freshLaunchSessionId: string | null = null;
+	let agentFromDefault = false;
+	let launchBedrockProfile: string | null | undefined;
 
 	try {
 		// Recovery carries the pane's account alongside its session id. Older pane
 		// snapshots fall back to the task selection; undefined uses the default.
-		const cmdOptions: agents.CommandOptions = { accountId, accountFromStore: typeof accountId === "string" ? true : undefined };
+		const cmdOptions: agents.CommandOptions = {
+			accountId,
+			accountFromStore: typeof accountId === "string" ? true : undefined,
+			projectEnv,
+			bedrockProfile,
+			protocolMode: taskProtocolMode(project, task),
+		};
 		let freshSessionId: string | null = null;
 		if (!resume && !skipSessionPersist && !opts?.shellNotice) {
 			cmdOptions.autoRouting = await autoRoutingContext(project, reservationKey, projectEnv);
@@ -403,10 +458,12 @@ export async function launchTaskPty(
 			if (resolved.resolvedAccountId !== undefined) launchAccountId = resolved.resolvedAccountId;
 			accountPick = resolved.accountPick;
 			staleAccountDropped = !!resolved.staleAccountDropped;
+			launchBedrockProfile = resolved.resolvedBedrockProfile;
+			if (resolved.bedrockProfileMissing) await notifyBedrockProfileMissing(task);
 		} else {
 			log.info("Resolving command for project", { projectName: project.name });
 			const resolved = await agents.resolveCommandForProject(
-				project,
+				rootProject,
 				task.title,
 				ctx.taskDescription,
 				worktreePath,
@@ -422,7 +479,18 @@ export async function launchTaskPty(
 			if (resolved.resolvedAccountId !== undefined) launchAccountId = resolved.resolvedAccountId;
 			accountPick = resolved.accountPick;
 			staleAccountDropped = !!resolved.staleAccountDropped;
+			// No pick runs the global default. Name it on the pane only: the task keeps
+			// following the default on its next launch.
+			if (resolved.agent) {
+				agentId = resolved.agent.id;
+				configId = resolved.config?.id ?? null;
+				agentFromDefault = true;
+			}
+			launchBedrockProfile = resolved.resolvedBedrockProfile;
+			if (resolved.bedrockProfileMissing) await notifyBedrockProfileMissing(task);
 		}
+		// A removed account the pin replaced must not be stored again.
+		if (staleAccountDropped && launchAccountId === accountId) launchAccountId = undefined;
 		if (staleAccountDropped) await notifyStaleAccountDropped(task);
 
 		if (opts?.codexHome) extraEnv.CODEX_HOME = opts.codexHome;
@@ -440,7 +508,10 @@ export async function launchTaskPty(
 			const carriedOriginCwd = resume && effectiveSessionId && effectiveSessionId === priorMain?.sessionId
 				? priorMain.sessionOriginCwd ?? undefined
 				: undefined;
+			// A resume passes the pane's own agent back in, so the default marker rides along with it.
+			const carriedDefault = resume && !!priorMain?.agentFromDefault && agentId === priorMain.agentId;
 			const paneEntry = {
+				main: true,
 				agentCmd: resolvedBaseCmd,
 				sessionId: effectiveSessionId ?? null,
 				agentId: agentId ?? task.agentId,
@@ -449,6 +520,8 @@ export async function launchTaskPty(
 					? codexAccountIdForHome(extraEnv.CODEX_HOME) : undefined) ?? launchAccountId,
 				agentFamily: resolvedAgentFamily,
 				sessionOriginCwd: carriedOriginCwd,
+				agentFromDefault: agentFromDefault || carriedDefault || undefined,
+				...(launchBedrockProfile !== undefined ? { bedrockProfile: launchBedrockProfile } : {}),
 			};
 			mainPaneEntry = paneEntry;
 			const sessionState = { panes: [paneEntry, ...(resume ? task.sessionState?.panes.slice(1).map((pane) => ({ ...pane, paneId: null })) ?? [] : [])] };
@@ -456,8 +529,12 @@ export async function launchTaskPty(
 			// and legacy-pane resume read a concrete account instead of routing again.
 			const routedPatch: Partial<Task> = accountPick
 				? { accountId: accountPick.accountId, accountPick: { reason: accountPick.reason, at: new Date().toISOString() } }
-				// A removed stored account is replaced on the task too, so the notice does not repeat.
-				: staleAccountDropped && launchAccountId !== undefined ? { accountId: launchAccountId } : {};
+				// A removed stored account is cleared on the task, so the notice does not repeat and the
+				// task follows the default again — `null` would pin it to the system login instead.
+				: staleAccountDropped ? { accountId: undefined } : {};
+			// Pin the resolved AWS profile so a later relaunch of this task does not
+			// drift onto a changed agent default.
+			if (launchBedrockProfile !== undefined) routedPatch.bedrockProfile = launchBedrockProfile;
 			try {
 				await data.updateTask(project, task.id, { sessionState, ...routedPatch });
 				log.info("Persisted sessionState", { taskId: task.id.slice(0, 8), sessionId: paneEntry.sessionId });
@@ -492,7 +569,7 @@ export async function launchTaskPty(
 	const env = {
 		...AGENT_ENV_DEFAULTS,
 		...projectEnv,
-		...buildTaskLifecycleEnv(project, task, worktreePath, opts?.branchName),
+		...buildTaskLifecycleEnv(rootProject, task, worktreePath, opts?.branchName),
 		...buildAgentEnv(extraEnv, task.id),
 		...artifactTemplateEnv,
 	};
@@ -516,7 +593,7 @@ export async function launchTaskPty(
 
 	// A plain shell runs no agent, so there is nothing to trust — and nothing to write into ~/.claude.json.
 	if (!opts?.shellNotice) {
-		await ensureAgentTrust(worktreePath, project.path, resolvedBaseCmd, launchAccountId, task.foreignCode, resolvedAgentFamily, env);
+		await ensureAgentTrust(worktreePath, rootProject.path, resolvedBaseCmd, launchAccountId, task.foreignCode, resolvedAgentFamily, env);
 	}
 
 	// Hooks splice a flag after the command's FIRST token, so they must land on the
@@ -544,8 +621,15 @@ export async function launchTaskPty(
 		// An older shared CLI sends neither receipt: gating on it would drop the
 		// handoff and print "Unknown command" at every exit, so keep today's path.
 		&& await hookCliSupports(AGENT_SESSION_STARTED_METHOD) && await hookCliSupports(AGENT_EXITED_METHOD)) {
-		noteAgentLaunched(task.id, trackedSessionId);
+		noteAgentLaunched(task.id, trackedSessionId, { startReceipts: true });
 		exitReport = agentExitReportArgv(task.id, trackedSessionId);
+	} else if (!opts?.shellNotice && !skipSessionPersist && resolvedBaseCmd && resolvedBaseCmd !== "bash"
+		&& await hookCliSupports(AGENT_EXITED_METHOD)) {
+		// No start receipts here (Codex, Gemini, a Claude resume…): a bare launch id
+		// still ties the exit to this spawn, and only a non-zero code moves the card.
+		const launchId = crypto.randomUUID();
+		noteAgentLaunched(task.id, launchId, { startReceipts: false });
+		exitReport = agentExitReportArgv(task.id, launchId);
 	}
 
 	if (resolvedBaseCmd && resolvedBaseCmd !== "bash") {
@@ -556,8 +640,8 @@ export async function launchTaskPty(
 			?? allAgents.find((agent) => agent.baseCommand === resolvedBaseCmd);
 		// A path cached for a previous base command must not vouch for the new
 		// one; a path the user set is theirs and always counts.
-		const { binaryName, resolvedPath: binaryPath } = resolveAgentLaunchBinary(matchedAgent?.id ?? launchedAgentId, resolvedBaseCmd, settings);
-		if (!binaryPath) {
+		const { binaryName, resolvedPath: binaryPath, unverifiable } = resolveAgentLaunchBinary(matchedAgent?.id ?? launchedAgentId, resolvedBaseCmd, settings);
+		if (!binaryPath && !unverifiable) {
 			// Only reachable past the launch-boundary check (a resume, or a binary
 			// removed mid-preparation): the pane waits for the install instead.
 			const installCmd = (matchedAgent && agentInstallCommand(matchedAgent, process.platform))
@@ -576,7 +660,7 @@ export async function launchTaskPty(
 			await writeLaunchScript(retryScriptPath, retryScript);
 			tmuxCmd = buildScriptRunnerCommand(retryScriptPath, { shellPath: userShell });
 			log.info("Replaced tmuxCmd with agent-check retry wrapper");
-		} else if (binaryName === "codex") {
+		} else if (binaryPath && binaryName === "codex") {
 			const launched = withResolvedCodexBinary(tmuxCmd, binaryName, binaryPath);
 			if (launched !== tmuxCmd) log.info("Codex launched by its resolved path", { binaryPath });
 			tmuxCmd = launched;
@@ -747,14 +831,18 @@ export async function launchColumnAgent(
 		log.warn("launchColumnAgent: no worktreePath, skipping", { taskId: task.id.slice(0, 8) });
 		return;
 	}
-	assertTaskWorkspacePresent(project, worktreePath);
+	assertTaskWorkspacePresent(project, worktreePath, task);
 
 	const { agentId, configId, prompt: rawPrompt } = agentConfig;
+	const rootProject = rootProjectFor(project, task);
 	const baseBranch = task.baseBranch || project.defaultBaseBranch || "main";
 	// `{baseBranch}` becomes the ref this task is actually compared against — a
 	// column agent told to diff against `origin/<base>` in a repo with no remote
 	// reviews nothing at all.
-	const prompt = rawPrompt.replace(/\{baseBranch\}/g, await git.resolveCompareRef(project.path, baseBranch));
+	const compareRef = project.kind === "virtual" && task.attachedRepo
+		? await git.resolveReadOnlyCompareRef(task.attachedRepo, baseBranch)
+		: await git.resolveCompareRef(project.path, baseBranch);
+	const prompt = rawPrompt.replace(/\{baseBranch\}/g, compareRef);
 
 	log.info("launchColumnAgent START", {
 		taskId: task.id.slice(0, 8),
@@ -770,7 +858,7 @@ export async function launchColumnAgent(
 		taskTitle: `${options.paneTitle}: ${task.title}`,
 		taskDescription: prompt,
 		projectName: project.name,
-		projectPath: project.path,
+		projectPath: rootProject.path,
 		worktreePath,
 	};
 	// A column agent runs in the same worktree, so its own launch prompt reaches
@@ -783,7 +871,7 @@ export async function launchColumnAgent(
 	let resolvedPermissionMode: PermissionMode | undefined;
 	let resolvedAgentFamily: AgentFamily | undefined;
 	let launchAccountId: string | null | undefined;
-	const projectEnv = await repoConfig.resolveProjectEnv(project, worktreePath, { foreignCode: task.foreignCode });
+	const projectEnv = await repoConfig.resolveProjectEnv(rootProject, worktreePath, { foreignCode: task.foreignCode });
 	const reservationKey = `${task.id}:column:${crypto.randomUUID()}`;
 
 	try {
@@ -791,7 +879,10 @@ export async function launchColumnAgent(
 		// the default, which routes when the default is Auto.
 		const resolved = await agents.resolveCommandForAgent(agentId, configId, ctx, {
 			skipSystemPrompt: true,
+			projectEnv,
 			autoRouting: await autoRoutingContext(project, reservationKey, projectEnv),
+			// The column's own pick, else the AWS account the task itself runs on.
+			bedrockProfile: agentConfig.bedrockProfile !== undefined ? agentConfig.bedrockProfile : task.bedrockProfile,
 		});
 		tmuxCmd = resolved.command;
 		extraEnv = resolved.extraEnv;
@@ -799,6 +890,7 @@ export async function launchColumnAgent(
 		resolvedPermissionMode = resolved.config?.permissionMode;
 		resolvedAgentFamily = resolved.agentFamily;
 		launchAccountId = resolved.resolvedAccountId;
+		if (resolved.bedrockProfileMissing) await notifyBedrockProfileMissing(task);
 	} catch (err) {
 		releaseAccountReservation(reservationKey);
 		log.error("launchColumnAgent: failed to resolve command", { error: String(err) });
@@ -810,7 +902,7 @@ export async function launchColumnAgent(
 		...buildAgentEnv(extraEnv, task.id),
 		...ensureArtifactTemplateEnv(project, task, worktreePath),
 	};
-	await ensureAgentTrust(worktreePath, project.path, resolvedBaseCmd, launchAccountId, task.foreignCode, resolvedAgentFamily, env);
+	await ensureAgentTrust(worktreePath, rootProject.path, resolvedBaseCmd, launchAccountId, task.foreignCode, resolvedAgentFamily, env);
 	tmuxCmd = await applyAgentHooksToCommand(worktreePath, resolvedBaseCmd, tmuxCmd, {
 		stopTarget: getPrimaryStopTarget(project.autoReviewEnabled, task.taskType),
 		permissionMode: resolvedPermissionMode,
@@ -868,6 +960,8 @@ export function cleanupTaskTmuxState(taskId: string): void {
  * 2. If exactly one entry has paneId=null and exactly one live pane is
  *    unmatched, assign it (the setup pane exited, leaving the real agent).
  * 3. If no live panes remain and null-paneId entries exist, remove them too.
+ * 4. If the task-level agent belonged to a removed pane, put the surviving main
+ *    pane's agent back on the task and push the update to the renderer.
  */
 export async function handlePaneExited(taskId: string, _exitedPaneId: string): Promise<void> {
 	try {
@@ -888,7 +982,9 @@ export async function handlePaneExited(taskId: string, _exitedPaneId: string): P
 		const unmatchedLive = [...livePaneIds].filter(id => !matchedIds.has(id));
 		const nullEntries = surviving.filter(p => !p.paneId && !p.parked);
 
+		let adoptedFrom: (typeof panes)[number] | undefined;
 		if (nullEntries.length === 1 && unmatchedLive.length === 1) {
+			adoptedFrom = nullEntries[0];
 			// High confidence: the one unmatched live pane is the one null entry's agent
 			const adopted = { ...nullEntries[0], paneId: unmatchedLive[0] };
 			surviving = surviving.map(p => p === nullEntries[0] ? adopted : p);
@@ -899,7 +995,18 @@ export async function handlePaneExited(taskId: string, _exitedPaneId: string): P
 		}
 
 		if (surviving.length !== panes.length || surviving.some((p, i) => p.paneId !== panes[i].paneId)) {
-			await data.updateTask(project, task.id, { sessionState: { panes: surviving } });
+			// spawnAgentInTask writes the task-level agent. When the pane it points at is gone, restore it
+			// from the surviving main pane (flagged at launch); extra, hunter and legacy unflagged panes never do.
+			const sameAgent = (p: { agentId?: string | null; configId?: string | null }) =>
+				(p.agentId ?? null) === (task.agentId ?? null) && (p.configId ?? null) === (task.configId ?? null);
+			const removed = panes.filter(p => p !== adoptedFrom && !surviving.includes(p));
+			const owner = surviving.find(p => p.main && !p.parked);
+			const restoreAgent = !!owner && removed.some(sameAgent) && !surviving.some(p => !p.parked && sameAgent(p));
+			const updated = await data.updateTask(project, task.id, {
+				sessionState: { panes: surviving },
+				...(restoreAgent ? { agentId: owner.agentId ?? null, configId: owner.configId ?? null } : {}),
+			});
+			if (restoreAgent) getPushMessage()?.("taskUpdated", { projectId: project.id, task: updated });
 			log.info("Reconciled sessionState after pane exit", {
 				taskId: taskId.slice(0, 8),
 				before: panes.length,

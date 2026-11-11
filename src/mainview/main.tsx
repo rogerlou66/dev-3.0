@@ -1,5 +1,6 @@
 import { presetForcesDark } from "../shared/appearance-preset";
 import { bootstrapAppearancePreset, getAppearancePreset } from "./appearance-preset";
+import "./random-uuid-polyfill";
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { init } from "ghostty-web";
@@ -24,6 +25,7 @@ import { buildChannelTitlePrefix } from "../shared/update-channel";
 import RootErrorBoundary from "./components/RootErrorBoundary";
 import MobilePortraitGate from "./components/MobilePortraitGate";
 import { recordError, recordRejection } from "./diagnostics";
+import { startBoardPlugins } from "./board-views/plugins";
 
 // ── Global crash handlers (renderer) ──
 // Catch unhandled errors that would otherwise silently kill the page. Besides
@@ -147,6 +149,9 @@ async function bootstrap() {
 		console.warn("[main] Failed to read app version:", err);
 		document.title = "dev-3.0";
 	}
+
+	// The board-view runtime (Cordis root + built-in views) is up before the first board renders.
+	startBoardPlugins();
 
 	debugLog("boot", "[main] Rendering React app...");
 	// RootErrorBoundary wraps the providers (not just <App/>) so a crash in

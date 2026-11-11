@@ -2,26 +2,31 @@ import { interfaceOnboarding } from "../interface-onboarding";
 import { existsSync, mkdirSync, readdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve as resolvePath } from "node:path";
-import { PATHS, Utils } from "../electrobun-platform";
+import { PATHS, Updater, Utils } from "../electrobun-platform";
+import { getLaunchLocationIssue as detectLaunchLocation, installBundleCopy, scheduleRelaunch } from "../launch-location";
 import { readHostClipboardImage } from "../clipboard-image-reader";
-import type { AgentSkillInfo, AutoConfigureResult, BoardCopyOffer, ChangelogEntry, ExternalApp, FolderEntry, FolderListing, GitInitOffer, Project, SharedArtifact, TipState } from "../../shared/types";
+import type { AgentSkillInfo, LaunchLocationIssue, AutoConfigureResult, BoardCopyOffer, ChangelogEntry, ExternalApp, FolderEntry, FolderListing, GitInitOffer, Project, SharedArtifact, TipState } from "../../shared/types";
 import { BUILTIN_OPS_BOARD_NAME, DEFAULT_EXTERNAL_APPS, STUCK_PREPARATION_FETCH_THRESHOLD_MS, extractRepoName } from "../../shared/types";
 import { parseChangelogCredits } from "../../shared/changelog-credits";
 import * as data from "../data";
 import * as git from "../git";
 import * as pty from "../pty-server";
+import { ptyHttpUrl } from "../pty-server-access";
 import { loadSettings, saveSettings } from "../settings";
 import { consumeQuitDialogPending, markQuitConfirmed } from "../quit-manager";
 import { consumePendingTaskNavigation as consumeTaskNavigationPending } from "../task-navigation";
 import type { TaskNavigationTarget } from "../../shared/types";
+import { previewTaskPrRef as previewTaskPrRefTarget, resolveTaskPrRef as resolveTaskPrRefTarget, type TaskPrRefPreview, type TaskPrRefResolution } from "../task-pr-refs";
 import { BUNDLED_CHANGELOG } from "../changelog-bundled";
 import * as repoConfig from "../repo-config";
 import { autoConfigureProject } from "../project-autoconfig";
+import { storeNewProjectInProject } from "./settings-config";
 import { boardCopyOfferForNewProject, restoreBoardCopy } from "../board-copy";
 import { DEV3_HOME } from "../paths";
 import { createSandboxProject } from "../sandbox-project";
 import { IGNORED_FOLDER_JUNK, initGitInPlace, probeGitInit } from "../git-init-in-place";
-import { pathBasename, projectStorageKey } from "../../shared/project-storage-key";
+import { pathBasename } from "../../shared/project-storage-key";
+import { projectWorktreesRoot, storesInProject } from "../../shared/project-storage";
 import { listFilesystemRoots } from "../../shared/filesystem-roots";
 import { listAgentSkills as scanAgentSkills } from "../skills-catalog";
 import { spawn } from "../spawn";
@@ -61,6 +66,32 @@ async function quitApp(params?: { dontShowAgain?: boolean }): Promise<void> {
 	Utils.quit();
 }
 
+async function getLaunchLocationIssue(): Promise<LaunchLocationIssue> {
+	return detectLaunchLocation(() => Updater.localInfo.channel());
+}
+
+// "Move to Applications" from the launch-location gate. On success the app quits a beat
+// later (so this reply reaches the renderer) and a detached helper reopens the new copy.
+async function moveAppToApplications(): Promise<{ ok: true; destination: string } | { ok: false; error: string }> {
+	const issue = await getLaunchLocationIssue();
+	if (!issue) return { ok: false, error: "dev3 is not running from an installer location." };
+	log.info("→ moveAppToApplications", { from: issue.bundlePath, to: issue.destination });
+	try {
+		const { launch, replaced } = await installBundleCopy(issue.bundlePath, issue.destination);
+		log.info("moveAppToApplications: relaunching", { launch, replaced, eject: issue.volumePath });
+		scheduleRelaunch(launch, issue.volumePath);
+	} catch (err) {
+		const error = err instanceof Error ? err.message : String(err);
+		log.error("moveAppToApplications failed", { error });
+		return { ok: false, error };
+	}
+	setTimeout(() => {
+		markQuitConfirmed();
+		Utils.quit();
+	}, 300);
+	return { ok: true, destination: issue.destination };
+}
+
 // Renderer-initiated quit (Cmd+Q). WKWebView swallows the native menu Cmd+Q
 // accelerator when a terminal has focus, so the renderer catches the keystroke
 // itself and asks us to start the quit. We funnel it through `Utils.quit()` so
@@ -82,6 +113,16 @@ async function consumePendingQuitDialog(): Promise<boolean> {
 // A reopened window consumes the CLI request after its listeners are mounted.
 async function consumePendingTaskNavigation(): Promise<TaskNavigationTarget | null> {
 	return consumeTaskNavigationPending();
+}
+
+// A `<seq:N>` / `<pr:N>` reference clicked or hovered in agent-written text.
+// A bare reference resolves on `contextProjectId`, the project of the text.
+async function resolveTaskPrRef(params: { ref: string; contextProjectId?: string }): Promise<TaskPrRefResolution | null> {
+	return resolveTaskPrRefTarget(params.ref ?? "", params.contextProjectId);
+}
+
+async function previewTaskPrRef(params: { ref: string; contextProjectId?: string; fresh?: boolean }): Promise<TaskPrRefPreview | null> {
+	return previewTaskPrRefTarget(params.ref ?? "", params.contextProjectId, params.fresh === true);
 }
 
 // Renderer-initiated new window (Cmd+Shift+N). Electrobun's native menu
@@ -309,9 +350,9 @@ function isInsideDev3Home(path: string): boolean {
 }
 
 async function addProjectImpl(
-	params: { path: string; name?: string; autoConfigure?: boolean; boardCopy?: boolean },
+	params: { path: string; name?: string; gitWorkflow?: boolean; autoConfigure?: boolean; boardCopy?: boolean },
 	opts: { offerGitInit?: boolean } = {},
-): Promise<{ ok: true; project: Project; autoConfigured?: AutoConfigureResult; boardCopyOffer?: BoardCopyOffer } | { ok: false; error: string; gitInit?: GitInitOffer }> {
+): Promise<{ ok: true; project: Project; autoConfigured?: AutoConfigureResult; boardCopyOffer?: BoardCopyOffer; storageKeptHome?: true } | { ok: false; error: string; gitInit?: GitInitOffer; notGitRepo?: true }> {
 	log.info("→ addProject", params);
 	try {
 		// Protect the synthetic virtual-project namespace: a real git repo must
@@ -321,10 +362,15 @@ async function addProjectImpl(
 			return { ok: false, error: "Cannot add a project inside the dev-3.0 data directory" };
 		}
 		const isRepo = await git.isGitRepo(params.path);
-		const gitInit = opts.offerGitInit ? await probeGitInit(params.path) : null;
-		if (!isRepo) {
+		// With the git workflow off, the folder needs neither a repository nor a commit.
+		const gitless = params.gitWorkflow === false;
+		const gitInit = opts.offerGitInit && !gitless ? await probeGitInit(params.path) : null;
+		if (!isRepo && !gitless) {
 			log.warn("Not a git repo", { path: params.path, offerGitInit: !!gitInit });
-			return { ok: false, error: "Selected folder is not a git repository", ...(gitInit ? { gitInit } : {}) };
+			return { ok: false, error: "Selected folder is not a git repository", notGitRepo: true, ...(gitInit ? { gitInit } : {}) };
+		}
+		if (gitless && !existsSync(params.path)) {
+			return { ok: false, error: `Folder does not exist: ${params.path}` };
 		}
 		// A repo without a commit cannot host a worktree; offer to make the first one.
 		if (gitInit) {
@@ -334,6 +380,7 @@ async function addProjectImpl(
 		// A renderer cannot name a project from its path: in remote mode the browser
 		// may be macOS while the repo lives on a Windows drive.
 		const name = params.name?.trim() || pathBasename(params.path);
+		const addStartedAt = Date.now();
 		const added = await data.addProject(params.path, name);
 		// Read before the copy is switched on: its first write must not become the offer.
 		const boardCopyOffer = await boardCopyOfferForNewProject(added).catch((err) => {
@@ -341,12 +388,29 @@ async function addProjectImpl(
 			return null;
 		});
 		const project = params.boardCopy && !added.boardCopy ? await data.updateProject(added.id, { boardCopy: true }) : added;
-		try {
-			const defaultBranch = await git.getDefaultBranch(params.path);
-			await data.updateProject(project.id, { defaultBaseBranch: defaultBranch });
-			project.defaultBaseBranch = defaultBranch;
-		} catch (err) {
-			log.warn("Could not detect default branch, keeping 'main'", { error: String(err) });
+		if (isRepo) {
+			// Detected even with the git workflow off, so switching it on later starts from the real base.
+			try {
+				const defaultBranch = await git.getDefaultBranch(params.path);
+				await data.updateProject(project.id, { defaultBaseBranch: defaultBranch });
+				project.defaultBaseBranch = defaultBranch;
+			} catch (err) {
+				log.warn("Could not detect default branch, keeping 'main'", { error: String(err) });
+			}
+		}
+		if (params.gitWorkflow === false) {
+			Object.assign(project, await data.updateProject(project.id, { gitWorkflow: false }));
+		}
+		// Only a record created by this call: re-adding a known project never moves its data.
+		const createdNow = Date.parse(added.createdAt) >= addStartedAt;
+		let storageKeptHome = false;
+		if (createdNow && !storesInProject(project) && (await loadSettings()).newProjectsStoreInProject === true) {
+			try {
+				Object.assign(project, await storeNewProjectInProject(project));
+			} catch (err) {
+				log.warn("Kept the new project's data in ~/.dev3.0", { id: project.id, error: String(err) });
+				storageKeptHome = true;
+			}
 		}
 		// Written before resolveProjectConfig so the returned project already carries it.
 		const autoConfigured = params.autoConfigure
@@ -368,6 +432,7 @@ async function addProjectImpl(
 			project: resolved,
 			...(autoConfigured ? { autoConfigured } : {}),
 			...(boardCopyOffer ? { boardCopyOffer } : {}),
+			...(storageKeptHome ? { storageKeptHome: true as const } : {}),
 		};
 	} catch (err) {
 		log.error("addProject failed", { error: String(err), params });
@@ -391,7 +456,7 @@ async function addVirtualProject(params: { name: string }): Promise<{ ok: true; 
 /** How often clone output updates are pushed to the renderer. */
 const CLONE_PROGRESS_PUSH_INTERVAL_MS = 150;
 
-async function cloneAndAddProject(params: { url: string; baseDir: string; repoName?: string; progressId?: string; autoConfigure?: boolean; boardCopy?: boolean }): Promise<{ ok: true; project: Project; autoConfigured?: AutoConfigureResult; boardCopyOffer?: BoardCopyOffer } | { ok: false; error: string }> {
+async function cloneAndAddProject(params: { url: string; baseDir: string; repoName?: string; progressId?: string; autoConfigure?: boolean; boardCopy?: boolean }): Promise<{ ok: true; project: Project; autoConfigured?: AutoConfigureResult; boardCopyOffer?: BoardCopyOffer; storageKeptHome?: true } | { ok: false; error: string }> {
 	log.info("→ cloneAndAddProject", params);
 	try {
 		const name = params.repoName || extractRepoName(params.url);
@@ -503,7 +568,7 @@ function isEffectivelyEmpty(path: string): boolean {
  *   `gitInit` describing what would happen. The user's files are never committed.
  */
 async function initAndAddProject(params: { path: string; name?: string; initNonEmpty?: boolean; autoConfigure?: boolean; boardCopy?: boolean }): Promise<
-	{ ok: true; project: Project; gitInit?: GitInitOffer; autoConfigured?: AutoConfigureResult; boardCopyOffer?: BoardCopyOffer } | { ok: false; error: string; gitInit?: GitInitOffer }
+	{ ok: true; project: Project; gitInit?: GitInitOffer; autoConfigured?: AutoConfigureResult; boardCopyOffer?: BoardCopyOffer; storageKeptHome?: true } | { ok: false; error: string; gitInit?: GitInitOffer }
 > {
 	log.info("→ initAndAddProject", params);
 	try {
@@ -687,7 +752,7 @@ async function saveUploadedFile(
 	opts?: { filename?: string; mimeType?: string },
 ): Promise<{ path: string }> {
 	const project = await data.getProject(projectId);
-	const uploadsDir = `${DEV3_HOME}/worktrees/${projectStorageKey(project.path)}/uploads`;
+	const uploadsDir = `${projectWorktreesRoot(DEV3_HOME, project.path, storesInProject(project) ? "project" : undefined)}/uploads`;
 	mkdirSync(uploadsDir, { recursive: true });
 	const filename = buildUploadedFilename(opts);
 	const fullPath = `${uploadsDir}/${filename}`;
@@ -781,12 +846,12 @@ async function getSharedMediaUrl(params: { path: string }): Promise<{ url: strin
 		log.warn("← getSharedMediaUrl: not a stored clip, rejected");
 		return null;
 	}
-	return { url: `http://127.0.0.1:${pty.getPtyPort()}${path}`, path };
+	return { url: ptyHttpUrl(pty.getPtyPort(), path), path };
 }
 
 async function getFileMediaUrl(params: { path: string }): Promise<{ url: string; path: string }> {
 	const path = await mintPreviewMediaLink(params.path);
-	return { url: `http://127.0.0.1:${pty.getPtyPort()}${path}`, path };
+	return { url: ptyHttpUrl(pty.getPtyPort(), path), path };
 }
 
 async function readArtifactContent(params: { artifact: SharedArtifact }) {
@@ -1003,9 +1068,13 @@ export const appHandlers = {
 	rendererHeartbeatStop: ({ clientId }: { clientId: string }) => forgetRendererClient(clientId),
 	consumeArtifactFreezeNotice: () => consumeArtifactFreezeNotice(),
 	quitApp,
+	getLaunchLocationIssue,
+	moveAppToApplications,
 	requestQuit,
 	consumePendingQuitDialog,
 	consumePendingTaskNavigation,
+	resolveTaskPrRef,
+	previewTaskPrRef,
 	openNewWindow,
 	hideApp,
 	setWindowForeground,
@@ -1019,7 +1088,7 @@ export const appHandlers = {
 	reorderProjects,
 	listDirectory,
 	listAgentSkills,
-	addProject: (params: { path: string; name?: string; autoConfigure?: boolean; boardCopy?: boolean }) => addProjectImpl(params, { offerGitInit: true }),
+	addProject: (params: { path: string; name?: string; gitWorkflow?: boolean; autoConfigure?: boolean; boardCopy?: boolean }) => addProjectImpl(params, { offerGitInit: true }),
 	restoreBoardCopy: (params: { projectId: string }) => restoreBoardCopy(params.projectId),
 	createSandboxProject,
 	addVirtualProject,

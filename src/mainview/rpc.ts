@@ -127,6 +127,7 @@ const pushMessageHandlers: Record<string, (payload: any) => void> = {
 	agentsUpdated: (payload) => window.dispatchEvent(new CustomEvent("rpc:agentsUpdated", { detail: payload })),
 	openTaskNavigation: (payload) => window.dispatchEvent(new CustomEvent("rpc:openTaskNavigation", { detail: payload })),
 	boardCopyFailed: (payload) => window.dispatchEvent(new CustomEvent("rpc:boardCopyFailed", { detail: payload })),
+	staleAgentPath: (payload) => window.dispatchEvent(new CustomEvent("rpc:staleAgentPath", { detail: payload })),
 	cliToast: (payload) => window.dispatchEvent(new CustomEvent("rpc:cliToast", { detail: payload })),
 	agentMessageLogChanged: (payload) => window.dispatchEvent(new CustomEvent("rpc:agentMessageLogChanged", { detail: payload })),
 	notificationLogChanged: (payload) => window.dispatchEvent(new CustomEvent("rpc:notificationLogChanged", { detail: payload })),
@@ -694,9 +695,9 @@ function initBrowserApi(): ApiShape {
 
 		async getProjectPtyUrl(params: { projectId: string }): Promise<string> {
 			// Server-side: ensure the tmux session exists.
-			// We discard the URL it returns (`ws://localhost:<ptyPort>`) because
-			// `localhost` resolves on the laptop in browser mode, not on the
-			// server. Build the proxied `/pty` URL relative to window.location.
+			// We discard the URL it returns: it names the host's own loopback PTY
+			// server, which this device cannot reach and must not. Build the
+			// proxied `/pty` URL relative to window.location.
 			await rpcRequest("getProjectPtyUrl", params);
 			return `${wsProtocol}//${window.location.host}/pty?session=project-${params.projectId}`;
 		},

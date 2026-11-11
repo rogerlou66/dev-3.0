@@ -16,6 +16,9 @@ import { spawn } from "./spawn";
 import { DEV3_HOME } from "./paths";
 import { listDiffSnapshots, readDiffSnapshot, writeDiffSnapshot } from "./diff-snapshots";
 import { projectStorageKey } from "../shared/project-storage-key";
+import { startBranchMissingMessage } from "../shared/preparation-failure";
+import { allProjectWorktreesRoots, taskDirFor } from "../shared/project-storage";
+import { ensureInProjectStorageDirs } from "./in-project-storage";
 import * as github from "./github";
 
 const log = createLogger("git");
@@ -66,14 +69,17 @@ function gitSubcommand(cmd: string[]): string | undefined {
 
 /**
  * Exit 1 with empty stderr is a "no", not a failure, for the probes that answer
- * that way: `rev-parse --verify --quiet` (ref absent) and `merge-base --is-ancestor`
- * (not an ancestor). An unresolvable ref still exits 128 with stderr and is logged.
+ * that way: `rev-parse --verify --quiet` (ref absent), `merge-base --is-ancestor`
+ * (not an ancestor), `config --get` (key unset) and `merge-tree --write-tree`
+ * (conflicts). An unresolvable ref still exits 128 with stderr and is logged.
  */
 function isExpectedNo(cmd: string[], code: number | null, stderr: string): boolean {
 	if (code !== 1 || stderr.trim()) return false;
 	switch (gitSubcommand(cmd)) {
 		case "rev-parse": return cmd.includes("--verify") && cmd.includes("--quiet");
 		case "merge-base": return cmd.includes("--is-ancestor");
+		case "config": return cmd.includes("--get");
+		case "merge-tree": return cmd.includes("--write-tree");
 		default: return false;
 	}
 }
@@ -94,6 +100,69 @@ export function withGitDefaults(cmd: string[]): string[] {
 
 const PROCESS_CLEANUP_GRACE_MS = 1_000;
 
+/**
+ * Read-only probes the pollers fire every few seconds. One that never exits
+ * (wedged fsmonitor, stalled filesystem) used to live forever and the next poll
+ * stacked another on top (#2153), so these get a timeout even when the caller
+ * passes none. See decisions/2026/11/04/git-probe-timeout-and-coalescing.md.
+ */
+const READ_PROBE_SUBCOMMANDS = new Set(["status", "rev-parse", "symbolic-ref", "rev-list", "merge-base"]);
+export const DEFAULT_GIT_PROBE_TIMEOUT_MS = 30_000;
+let gitProbeTimeoutMs = DEFAULT_GIT_PROBE_TIMEOUT_MS;
+
+export function _setGitProbeTimeoutForTest(ms: number | null): void {
+	gitProbeTimeoutMs = ms ?? DEFAULT_GIT_PROBE_TIMEOUT_MS;
+}
+
+function defaultTimeoutFor(cmd: string[]): number | undefined {
+	const sub = gitSubcommand(cmd);
+	return cmd[0] === "git" && sub && READ_PROBE_SUBCOMMANDS.has(sub) ? gitProbeTimeoutMs : undefined;
+}
+
+export type GitRunResult = { ok: boolean; stdout: string; stderr: string; timedOut?: true };
+
+// Windows has neither process groups nor negative-pid kill.
+const OWN_PROCESS_GROUP = process.platform !== "win32";
+
+/**
+ * git runs as its own process-group leader so a timeout reaches what it spawned
+ * too (fsmonitor hook, submodule `git status`). TERM first so git can drop its
+ * lock files, then KILL whatever of the group is still there.
+ */
+async function killProcessGroup(proc: { pid?: number; kill: (signal?: number) => void; exited: Promise<unknown> }): Promise<void> {
+	const signalGroup = (signal: NodeJS.Signals) => {
+		try {
+			if (OWN_PROCESS_GROUP && proc.pid) process.kill(-proc.pid, signal);
+			else proc.kill(signal === "SIGKILL" ? 9 : undefined);
+		} catch {
+			// ESRCH: the group is already gone.
+		}
+	};
+	signalGroup("SIGTERM");
+	const exited = await settleWithin(proc.exited.then(() => true, () => true), PROCESS_CLEANUP_GRACE_MS, false);
+	// Without a group, an exited leader leaves nothing to kill.
+	if (OWN_PROCESS_GROUP && proc.pid || !exited) signalGroup("SIGKILL");
+}
+
+// Probes still running when dev3 exits would otherwise outlive it; they are
+// read-only, so killing them on the way out loses nothing.
+const liveProbeGroups = new Set<number>();
+let probeExitHookInstalled = false;
+
+function trackProbeGroup(pid: number | undefined): () => void {
+	if (!OWN_PROCESS_GROUP || !pid) return () => {};
+	if (!probeExitHookInstalled) {
+		probeExitHookInstalled = true;
+		process.on("exit", () => {
+			for (const group of liveProbeGroups) {
+				try { process.kill(-group, "SIGKILL"); } catch { /* already gone */ }
+			}
+		});
+	}
+	liveProbeGroups.add(pid);
+	return () => liveProbeGroups.delete(pid);
+}
+
 async function settleWithin<T>(promise: Promise<T>, timeoutMs: number, fallback: T): Promise<T> {
 	let timeoutId: ReturnType<typeof setTimeout> | undefined;
 	try {
@@ -112,15 +181,18 @@ export async function run(
 	cmd: string[],
 	cwd: string,
 	opts?: { timeoutMs?: number; env?: Record<string, string> },
-): Promise<{ ok: boolean; stdout: string; stderr: string }> {
+): Promise<GitRunResult> {
 	const finalCmd = withGitDefaults(cmd);
+	const timeoutMs = opts?.timeoutMs ?? defaultTimeoutFor(finalCmd);
 	log.debug("Executing git command", { cwd, command: finalCmd });
 	const proc = spawn(finalCmd, {
 		cwd,
 		stdout: "pipe",
 		stderr: "pipe",
 		env: opts?.env,
+		detached: OWN_PROCESS_GROUP,
 	});
+	const untrackProbe = defaultTimeoutFor(finalCmd) ? trackProbeGroup(proc.pid) : () => {};
 	// Start draining stdout/stderr immediately, BEFORE awaiting exit. Otherwise a
 	// command whose output exceeds the OS pipe buffer (~64KB) blocks on write with
 	// nobody reading — proc.exited never resolves and we deadlock (commands without
@@ -129,19 +201,17 @@ export async function run(
 	const stderrPromise = new Response(proc.stderr).text().catch(() => "");
 
 	let timeoutId: ReturnType<typeof setTimeout> | undefined;
-	const outcome = opts?.timeoutMs
+	const outcome = timeoutMs
 		? await Promise.race([
 			proc.exited.then((code) => ({ code, timedOut: false as const })),
 			new Promise<{ code: null; timedOut: true }>((resolve) => {
-				timeoutId = setTimeout(() => resolve({ code: null, timedOut: true }), opts.timeoutMs);
+				timeoutId = setTimeout(() => resolve({ code: null, timedOut: true }), timeoutMs);
 			}),
 		])
 		: { code: await proc.exited, timedOut: false as const };
 	if (timeoutId) clearTimeout(timeoutId);
-	if (outcome.timedOut) {
-		proc.kill();
-		await settleWithin(proc.exited.catch(() => null), PROCESS_CLEANUP_GRACE_MS, null);
-	}
+	if (outcome.timedOut) await killProcessGroup(proc);
+	untrackProbe();
 	// On timeout the killed process closes its pipes, so the readers resolve with
 	// whatever partial output arrived; bound the wait just in case.
 	const [stdout, stderr] = outcome.timedOut
@@ -150,11 +220,12 @@ export async function run(
 			settleWithin(stderrPromise, PROCESS_CLEANUP_GRACE_MS, ""),
 		])
 		: await Promise.all([stdoutPromise, stderrPromise]);
-	const failure = outcome.timedOut ? `timed out after ${opts?.timeoutMs}ms` : stderr.trim();
-	const result = { ok: outcome.code === 0, stdout: stdout.trim(), stderr: failure };
+	const failure = outcome.timedOut ? `timed out after ${timeoutMs}ms` : stderr.trim();
+	const result = { ok: outcome.code === 0, stdout: stdout.trim(), stderr: failure, ...(outcome.timedOut ? { timedOut: true as const } : {}) };
 	if (!result.ok && !isExpectedNo(finalCmd, outcome.code, stderr)) {
 		log.warn("Git command failed", {
 			command: finalCmd,
+			subcommand: gitSubcommand(finalCmd),
 			exitCode: outcome.code,
 			stderr: result.stderr,
 		});
@@ -772,7 +843,15 @@ export async function isGitRepo(path: string): Promise<boolean> {
 	return isRepo;
 }
 
-export async function getDefaultBranch(path: string): Promise<string> {
+/** Top level of the repository containing `path`, or null when it is not inside one. */
+export async function getRepoTopLevel(path: string): Promise<string | null> {
+	if (!existsSync(path)) return null;
+	const result = await run(["git", "rev-parse", "--show-toplevel"], path);
+	return result.ok && result.stdout ? result.stdout : null;
+}
+
+/** `local` reads only what the repo already has: no `remote set-head`, so no network and no write into it. */
+export async function getDefaultBranch(path: string, opts: { local?: boolean } = {}): Promise<string> {
 	log.info("Detecting default branch", { path });
 
 	// Strategy 1: symbolic-ref (works after clone when origin/HEAD is set)
@@ -787,11 +866,11 @@ export async function getDefaultBranch(path: string): Promise<string> {
 	}
 
 	// Strategy 2: auto-set origin/HEAD from the remote (requires network)
-	const setHead = await run(
+	const setHead = opts.local ? null : await run(
 		["git", "remote", "set-head", "origin", "--auto"],
 		path,
 	);
-	if (setHead.ok) {
+	if (setHead?.ok) {
 		const retry = await run(
 			["git", "symbolic-ref", "refs/remotes/origin/HEAD"],
 			path,
@@ -873,8 +952,9 @@ export function projectSlug(projectPath: string): string {
 	return projectStorageKey(projectPath);
 }
 
+/** `…/<shortId>` holding `worktree/` and `logs/`, in home or the project folder — see `taskDirFor`. */
 export function taskDir(project: Project, task: Task): string {
-	return `${DEV3_HOME}/worktrees/${projectSlug(project.path)}/${shortId(task.id)}`;
+	return taskDirFor(DEV3_HOME, project, task);
 }
 
 /**
@@ -941,9 +1021,10 @@ function canonicalWorktreePath(candidate: string): string {
 }
 
 function isManagedTaskWorktreePath(project: Project, candidate: string): boolean {
-	const root = canonicalWorktreePath(`${DEV3_HOME}/worktrees/${projectSlug(project.path)}`);
-	const relative = relativePath(root, canonicalWorktreePath(candidate));
-	return /^[0-9a-f]{8}[\\/]worktree$/i.test(relative);
+	const target = canonicalWorktreePath(candidate);
+	return allProjectWorktreesRoots(DEV3_HOME, project.path).some((root) =>
+		/^[0-9a-f]{8}[\\/]worktree$/i.test(relativePath(canonicalWorktreePath(root), target)),
+	);
 }
 
 export async function recoverStaleInitializingWorktrees(
@@ -1294,6 +1375,7 @@ export async function createWorktree(
 	const wtPath = worktreePath(project, task);
 	const tDir = taskDir(project, task);
 
+	if (task.taskDirLocation === "project") await ensureInProjectStorageDirs(project.path);
 	// Create the task container directory (with logs/ subfolder). `mkdir -p` is
 	// not a Windows binary, and this runs before any worktree exists.
 	mkdirSync(`${tDir}/logs`, { recursive: true });
@@ -1442,6 +1524,9 @@ export async function createWorktree(
 			}
 
 			log.error("Failed to create worktree from existing branch", { stderr: result.stderr, taskId: task.id });
+			if (!await resolveRef(project.path, existingBranch)) {
+				throw new Error(startBranchMissingMessage(existingBranch));
+			}
 			throw new Error(`Failed to create worktree: ${result.stderr}`);
 		}
 
@@ -1543,6 +1628,50 @@ export async function createWorktree(
 	});
 
 	return { worktreePath: wtPath, branchName: branch };
+}
+
+/**
+ * Worktree of a user's own repo for an Operations task, at `wtPath` (under the ops
+ * dir) on `dev3/task-<shortId>`. Idempotent for a reopen: an existing worktree is
+ * kept. A leftover branch of this task (same derived name) is adopted, never reset.
+ * shortcut: no lock-contention retry or stale-dir reclaim like createWorktree, add when it bites.
+ */
+export async function createOpsWorktree(
+	repo: string,
+	task: Task,
+	wtPath: string,
+	baseBranch: string,
+): Promise<{ worktreePath: string; branchName: string }> {
+	const branch = branchName(task);
+	if (existsSync(`${wtPath}/.git`)) return { worktreePath: wtPath, branchName: branch };
+	await reportCurrentPreparationStage("creating-worktree");
+	mkdirSync(dirnamePath(wtPath), { recursive: true });
+	// A registration left by a failed prune would make `add` refuse this very path.
+	await pruneWorktrees(repo);
+	const fetched = await fetchOrigin(repo, baseBranch);
+	const remoteBase = `origin/${baseBranch}`;
+	const base = fetched && (await run(["git", "rev-parse", "--verify", "--quiet", remoteBase], repo)).ok ? remoteBase : baseBranch;
+	const args = await localBranchExists(repo, branch)
+		? ["git", "worktree", "add", wtPath, branch]
+		: ["git", "worktree", "add", "-b", branch, wtPath, base];
+	const result = await run(args, repo);
+	if (!result.ok) {
+		const elsewhere = /already (?:checked out|used by worktree) at '([^']+)'/.exec(result.stderr)?.[1];
+		if (elsewhere) throw new Error(`Branch ${branch} is checked out at ${elsewhere}; switch it away and retry`);
+		throw new Error(`Failed to create worktree: ${result.stderr}`);
+	}
+	log.info("Operations worktree created", { wtPath, branch, base, taskId: task.id });
+	return { worktreePath: wtPath, branchName: branch };
+}
+
+/** Drop registrations of worktrees whose directory is gone. Never throws. */
+export async function pruneWorktrees(repo: string): Promise<void> {
+	try {
+		const result = await run(["git", "worktree", "prune"], repo);
+		if (!result.ok) log.warn("git worktree prune failed", { repo, stderr: result.stderr });
+	} catch (err) {
+		log.warn("git worktree prune failed", { repo, error: String(err) });
+	}
 }
 
 export interface BranchInfo {
@@ -1717,6 +1846,15 @@ async function detectDefaultCompareRefUncached(
 	return baseBranch;
 }
 
+/**
+ * Compare ref for a repo that is not ours to modify (an attached Operations repo).
+ * `resolveCompareRef` may rewrite branch tracking; this only reads.
+ */
+export async function resolveReadOnlyCompareRef(repo: string, baseBranch: string, explicit?: string): Promise<string> {
+	if (explicit) return explicit;
+	return await refExists(repo, `origin/${baseBranch}`) ? `origin/${baseBranch}` : baseBranch;
+}
+
 export async function getCurrentBranch(worktreePath: string): Promise<string | null> {
 	const result = await run(["git", "rev-parse", "--abbrev-ref", "HEAD"], worktreePath);
 	if (!result.ok || result.stdout === "HEAD") return null; // detached HEAD
@@ -1770,10 +1908,31 @@ export async function getRemoteBranchTips(worktreePath: string, branch: string):
 	return distinct(known.filter(({ time }) => time === newest).map(({ sha }) => sha));
 }
 
+// One `git status` per worktree at a time: every caller of isWorktreeDirty is a
+// poller, so a caller arriving mid-scan takes that scan's answer instead of
+// forking another git on top of it.
+const dirtyChecksInFlight = new Map<string, Promise<GitRunResult>>();
+
 export async function isWorktreeDirty(worktreePath: string): Promise<boolean> {
-	const result = await run(["git", "status", "--porcelain"], worktreePath);
+	let check = dirtyChecksInFlight.get(worktreePath);
+	if (!check) {
+		check = run(["git", "status", "--porcelain"], worktreePath)
+			.finally(() => dirtyChecksInFlight.delete(worktreePath));
+		dirtyChecksInFlight.set(worktreePath, check);
+	}
+	const result = await check;
+	// A scan that never finished proves nothing about cleanliness; "clean" would
+	// let the merge watcher offer completion over uncommitted work.
+	if (result.timedOut) return true;
 	if (!result.ok) return false;
 	return result.stdout.trim().length > 0;
+}
+
+/** Like isWorktreeDirty, but a failed `git status` counts as dirty: for callers about to delete. */
+export async function isWorktreeDirtyOrUnknown(worktreePath: string): Promise<boolean> {
+	// Explicit flags: user config (showUntrackedFiles=no, submodule ignore=all) must not hide work from a delete guard.
+	const result = await run(["git", "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"], worktreePath);
+	return !result.ok || result.stdout.trim().length > 0;
 }
 
 // Per-project fetch deduplication: reuse in-flight fetch promises and enforce
@@ -3395,9 +3554,10 @@ export interface RemoveWorktreeOptions {
 	 * `legacy` (default): today's completion/cancellation rule. `task-owned`: a
 	 * branch is deleted only when dev3 provably created it for THIS task (the To Do
 	 * reset), judged separately for the live and the recorded branch.
-	 * `unique-kept` (preparation-failure cleanup): the legacy rule, but a branch
-	 * holding commits reachable from it alone is kept, and the delete is a
-	 * compare-and-swap on the tip that was judged.
+	 * `unique-kept` (preparation-failure cleanup, and any teardown in a project
+	 * with the git workflow off): the legacy rule, but a branch holding commits
+	 * reachable from it alone is kept, and the delete is a compare-and-swap on the
+	 * tip that was judged.
 	 */
 	branchPolicy?: "legacy" | "task-owned" | "unique-kept";
 	/** Runs before each owned branch is deleted; a throw keeps that branch. */
@@ -3478,6 +3638,12 @@ export async function removeWorktree(
 	log.info("Removing worktree", { path: task.worktreePath, taskId: task.id });
 
 	const targetPath = task.worktreePath;
+	// The project's own checkout is never a task worktree: removing it would take
+	// the user's folder and its branch with it.
+	if (canonicalWorktreePath(targetPath) === canonicalWorktreePath(project.path)) {
+		log.warn("Refusing to remove the project folder as a worktree", { path: targetPath, taskId: task.id });
+		return none;
+	}
 	const worktreeDirPresent = existsSync(targetPath);
 	const registration = (await listWorktreeRegistrations(project.path))
 		.find((candidate) => canonicalWorktreePath(candidate.path) === canonicalWorktreePath(targetPath));

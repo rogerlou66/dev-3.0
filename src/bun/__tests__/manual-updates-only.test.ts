@@ -27,7 +27,8 @@ describe("the app has no updater", () => {
 	});
 
 	it("never calls Electrobun's network updater", () => {
-		for (const path of ["../index.ts", "../headless-entry.ts", "../app-version.ts", "../electrobun-platform.ts"]) {
+		for (const path of ["../index.ts", "../headless-entry.ts", "../app-version.ts", "../electrobun-platform.ts", "../launch-location.ts"]) {
+			expect(read(path), path).not.toMatch(/from\s+["'][^"']*\/updater["']/);
 			expect(read(path), path).not.toMatch(/Updater\.(checkForUpdate|downloadUpdate|applyUpdate|updateInfo)\b/);
 		}
 	});

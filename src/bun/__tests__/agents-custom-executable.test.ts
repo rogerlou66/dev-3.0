@@ -22,11 +22,13 @@ vi.mock("../agent-accounts", async (importOriginal) => {
 	};
 });
 
-import { claudeAccountDir, prepareClaudeLogin, registerStagedClaudeAccount, importCurrentClaudeAccount, type AccountPaths } from "../agent-accounts";
+import { claudeAccountDir, prepareClaudeLogin, registerStagedClaudeAccount, importCurrentClaudeAccount, setActiveClaudeAccount, type AccountPaths } from "../agent-accounts";
 import { resolveCommandForAgent, resolveCommandForProject } from "../agents";
 import type { Project } from "../../shared/types";
-import { DEV3_AGENT_ACCOUNT_ID_ENV } from "../../shared/agent-accounts";
+import { ENV_UNSET } from "../../shared/agent-accounts";
 import { DEV3_HOME } from "../paths";
+import { resetStaleAgentPathNoticesForTests } from "../stale-agent-path";
+import { setPushMessage } from "../rpc-handlers/shared-pure";
 
 const ctx = { taskTitle: "t", taskDescription: "d", projectName: "p", projectPath: "/p", worktreePath: "/w" };
 let root: string;
@@ -58,12 +60,13 @@ afterEach(() => rmSync(root, { recursive: true, force: true }));
 describe("launch with a custom executable", () => {
 	it("fails with the path in the message when the file is missing, without falling back to the system claude", async () => {
 		const missing = join(root, "missing-wrapper");
-		state.settings = { ...state.settings, agentCustomBinaryPaths: { "builtin-claude": missing } };
+		state.settings = { ...state.settings, agentCustomBinaryPaths: { "builtin-claude": missing }, strictAgentCustomBinaryPaths: { "builtin-claude": missing } };
 		await expect(resolveCommandForAgent("builtin-claude", null, ctx)).rejects.toThrow(missing);
 	});
 
 	it("fails when the file is not executable", async () => {
 		chmodSync(wrapper, 0o644);
+		state.settings = { ...state.settings, strictAgentCustomBinaryPaths: { "builtin-claude": wrapper } };
 		await expect(resolveCommandForAgent("builtin-claude", null, ctx)).rejects.toThrow(/not executable/);
 	});
 
@@ -78,9 +81,7 @@ describe("launch with a custom executable", () => {
 		expect(first.command).toContain(wrapper);
 		expect(first.agentFamily).toBe("claude");
 		expect(first.extraEnv.CLAUDE_CONFIG_DIR).toBe(claudeAccountDir(a.id, paths));
-		expect(first.extraEnv[DEV3_AGENT_ACCOUNT_ID_ENV]).toBe(a.id);
 		expect(second.extraEnv.CLAUDE_CONFIG_DIR).toBe(claudeAccountDir(b.id, paths));
-		expect(second.extraEnv[DEV3_AGENT_ACCOUNT_ID_ENV]).toBe(b.id);
 	});
 
 	it("fails the launch for an unknown account instead of running on the system login", async () => {
@@ -99,9 +100,37 @@ describe("launch with a custom executable", () => {
 
 	it("fails resolveCommandForProject for a broken custom path too", async () => {
 		const missing = join(root, "missing-wrapper");
-		state.settings = { ...state.settings, agentCustomBinaryPaths: { "builtin-claude": missing } };
+		state.settings = { ...state.settings, agentCustomBinaryPaths: { "builtin-claude": missing }, strictAgentCustomBinaryPaths: { "builtin-claude": missing } };
 		const project = { name: "p", path: "/p" } as Project;
 		await expect(resolveCommandForProject(project, "t", "d", "/w")).rejects.toThrow(missing);
+	});
+});
+
+describe("a custom path saved before custom paths became strict", () => {
+	beforeEach(() => resetStaleAgentPathNoticesForTests());
+
+	it("launches the command from PATH when it is gone, and warns once with the path", async () => {
+		const push = vi.fn();
+		setPushMessage(push);
+		const missing = join(root, "old-nvm", "claude");
+		state.settings = { ...state.settings, agentCustomBinaryPaths: { "builtin-claude": missing }, agentBinaryPaths: { "builtin-claude": missing } };
+		const first = await resolveCommandForAgent("builtin-claude", null, ctx);
+		await resolveCommandForAgent("builtin-claude", null, ctx);
+		expect(first.command).not.toContain(missing);
+		expect(push.mock.calls.filter(([name]) => name === "staleAgentPath")).toEqual([
+			["staleAgentPath", { agentId: "builtin-claude", agentName: expect.any(String), path: missing, command: "claude" }],
+		]);
+	});
+
+	it("still fails when it was re-chosen in a strict build but the strict entry names another path", async () => {
+		const missing = join(root, "missing-wrapper");
+		state.settings = { ...state.settings, agentCustomBinaryPaths: { "builtin-claude": missing }, strictAgentCustomBinaryPaths: { "builtin-claude": missing } };
+		await expect(resolveCommandForAgent("builtin-claude", null, ctx)).rejects.toThrow(missing);
+	});
+
+	it("is used as before while it still works", async () => {
+		state.settings = { ...state.settings, agentCustomBinaryPaths: { "builtin-claude": wrapper } };
+		expect((await resolveCommandForAgent("builtin-claude", null, ctx)).command).toContain(wrapper);
 	});
 });
 
@@ -137,5 +166,74 @@ describe("a stored account that was removed", () => {
 		const account = registerStagedClaudeAccount(accountId, paths);
 		rmSync(claudeAccountDir(account.id, paths), { recursive: true });
 		await expect(resolveCommandForAgent("builtin-claude", null, ctx, { accountId: account.id, accountFromStore: true })).rejects.toThrow(/config folder not found/);
+	});
+});
+
+describe("a project that pins its own Claude folder", () => {
+	const projectEnv = { CLAUDE_CONFIG_DIR: "/p/.claude", ANTHROPIC_MODEL: "project-model" };
+	async function defaultAccount() {
+		const paths = state.paths as AccountPaths;
+		mkdirSync(paths.claudeHome, { recursive: true });
+		const account = registerStagedClaudeAccount((await prepareClaudeLogin(paths)).accountId, paths);
+		writeFileSync(join(claudeAccountDir(account.id, paths), ".claude.json"), "{}");
+		await setActiveClaudeAccount(account.id, paths);
+		state.pickId = account.id;
+		return { account, dir: claudeAccountDir(account.id, paths) };
+	}
+
+	it("keeps the project folder over the default account, set explicitly for panes that only get this env", async () => {
+		await defaultAccount();
+		const resolved = await resolveCommandForAgent("builtin-claude", null, ctx, { projectEnv });
+		expect(resolved.extraEnv.CLAUDE_CONFIG_DIR).toBe("/p/.claude");
+		expect(resolved.resolvedAccountId).toBeUndefined();
+	});
+
+	it("does not clear the project's own ANTHROPIC_* under a kept pin, nor let them steer --model", async () => {
+		await defaultAccount();
+		const kept = await resolveCommandForAgent("builtin-claude", null, ctx, { projectEnv });
+		expect(kept.extraEnv.ANTHROPIC_MODEL).toBeUndefined();
+		expect(kept.command).not.toContain("project-model");
+	});
+
+	it("keeps every sentinel under an explicit pick, so no project credential joins that login", async () => {
+		const { account } = await defaultAccount();
+		const env = { ...projectEnv, ANTHROPIC_AUTH_TOKEN: "gateway-token" };
+		const picked = await resolveCommandForAgent("builtin-claude", null, ctx, { accountId: account.id, projectEnv: env });
+		expect(picked.extraEnv.ANTHROPIC_MODEL).toBe(ENV_UNSET);
+		expect(picked.extraEnv.ANTHROPIC_AUTH_TOKEN).not.toBe("gateway-token");
+	});
+
+	it("keeps the project folder when Auto would route, on a fresh launch", async () => {
+		await defaultAccount();
+		const routing = { exclusions: [], reservationKey: "k", claudeConfigPinned: true };
+		const resolved = await resolveCommandForAgent("builtin-claude", null, ctx, { accountId: "auto", autoRouting: routing as never, projectEnv });
+		expect(resolved.extraEnv.CLAUDE_CONFIG_DIR).toBe("/p/.claude");
+		expect(resolved.accountPick).toBeUndefined();
+	});
+
+	it("keeps the project folder when the stored account was removed, and records no account", async () => {
+		await defaultAccount();
+		const resolved = await resolveCommandForAgent("builtin-claude", null, ctx, { accountId: "removed-account", accountFromStore: true, projectEnv });
+		expect(resolved.staleAccountDropped).toBe(true);
+		expect(resolved.resolvedAccountId).toBeUndefined();
+		expect(resolved.extraEnv.CLAUDE_CONFIG_DIR).toBe("/p/.claude");
+	});
+
+	it("still uses an account picked for the task", async () => {
+		const { account, dir } = await defaultAccount();
+		const resolved = await resolveCommandForAgent("builtin-claude", null, ctx, { accountId: account.id, projectEnv });
+		expect(resolved.extraEnv.CLAUDE_CONFIG_DIR).toBe(dir);
+	});
+
+	it("still uses the system login when it is picked explicitly", async () => {
+		await defaultAccount();
+		const resolved = await resolveCommandForAgent("builtin-claude", null, ctx, { accountId: null, projectEnv });
+		expect(resolved.extraEnv.CLAUDE_CONFIG_DIR).toBe(ENV_UNSET);
+	});
+
+	it("an unpinned project still gets the default account", async () => {
+		const { dir } = await defaultAccount();
+		const resolved = await resolveCommandForAgent("builtin-claude", null, ctx, { projectEnv: { ANTHROPIC_MODEL: "x" } });
+		expect(resolved.extraEnv.CLAUDE_CONFIG_DIR).toBe(dir);
 	});
 });

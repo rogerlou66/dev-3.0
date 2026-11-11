@@ -2,10 +2,11 @@ import type { ResumeDialogPane } from "../agent-resume";
 import type { AgentSessionAction } from "../task-hibernate";
 import type { ExternalSenderRequester } from "../external-senders";
 import type { TaskStatus } from "./task-status";
+import type { AgentMessageSource } from "./scheduled-messages";
 import { DEFAULT_PRIORITY, type TaskPriority } from "./task-priority";
 import type { Task } from "./task";
 import type { GlobalSettings } from "./global-settings";
-import type { Project } from "./project";
+import { taskUsesWorktree, type Project } from "./project";
 import type { Label } from "./labels-columns";
 import { getTaskOverview, taskSeqLabel } from "./task-display";
 
@@ -17,6 +18,9 @@ export interface LaunchVariant {
 	agentId: string | null;
 	configId: string | null;
 	accountId?: string | null;
+	/** Per-launch AWS profile pick for a Bedrock agent: `undefined` → the agent's
+	 *  default; `null` → none; a name → that `ProviderSettings.profiles` entry. */
+	bedrockProfile?: string | null;
 }
 
 /**
@@ -29,6 +33,8 @@ export interface AgentLaunchChoice {
 	variants: LaunchVariant[];
 	/** undefined → the request's `defaultPriority`; otherwise the user's pick. */
 	priority?: TaskPriority;
+	/** Resume requests only: the Claude account to resume on. undefined keeps each pane's saved one; null is the system login. */
+	resumeAccountId?: string | null;
 }
 
 /** A one-shot deferred launch persisted on a `todo` task. See {@link Task.scheduledLaunch}. */
@@ -39,6 +45,33 @@ export interface ScheduledLaunch {
 	targetStatus: TaskStatus;
 	/** Agent/config/account variants captured from the Launch modal at schedule time. */
 	variants: LaunchVariant[];
+}
+
+/** What a "start after" launch waits for on its prerequisite task. */
+export type LaunchAfterUntil = "completed" | "merged";
+export const LAUNCH_AFTER_UNTIL: readonly LaunchAfterUntil[] = ["completed", "merged"];
+
+/**
+ * A conditional launch persisted on a `todo` task: it starts when another task
+ * of the same project completes, or when that task's PR merges. Kept apart
+ * from {@link ScheduledLaunch} so an older build that does not know it ignores
+ * it instead of firing early. See {@link Task.launchAfter}.
+ */
+export interface LaunchAfter {
+	/** Prerequisite task id, same project. */
+	taskId: string;
+	/** Prerequisite seq at arm time, for the card chip and CLI output. */
+	seq: number;
+	until: LaunchAfterUntil;
+	/** `--agent`/`--config` given at arm time; absent means the default agent. */
+	variant?: LaunchVariant | null;
+	/**
+	 * The agent that armed it. Absent means a person at a terminal, whose launch
+	 * fires directly; an agent's launch goes through the launch approval dialog.
+	 */
+	armedBy?: AgentMessageSource | null;
+	/** ISO timestamp of arming. */
+	armedAt: string;
 }
 
 /**
@@ -60,6 +93,8 @@ export interface TaskDialogSubject {
 	labels: Label[];
 	/** Effective overview (user override → agent), or null when neither is set. */
 	overview: string | null;
+	/** Finishing the task keeps its folder: it shares a gitless project's folder, so no worktree is removed. */
+	keepsFolder?: boolean;
 }
 
 /**
@@ -91,6 +126,8 @@ export interface AgentCancellationRequest {
 	projectId: string;
 	taskTitle: string;
 	subject: TaskDialogSubject;
+	/** Reset only: the branch survives, so the dialog must not say it is deleted. */
+	branchKept?: boolean;
 }
 
 /**
@@ -103,8 +140,9 @@ export interface AgentCancellationRequest {
 export interface AgentLaunchRequest {
 	/** CLI +Agent request: one pane, not a task/variant launch. */
 	spawn?: { choice: LaunchVariant; prompt?: string; handoff: boolean };
-	/** `dev3 agent resume`: restore these saved panes exactly — the dialog offers no agent choice. */
-	resume?: { panes: ResumeDialogPane[] };
+	/** `dev3 agent resume`: restore these saved panes. The dialog offers no agent choice, only the
+	 *  Claude account; `accountId` is the current pick (undefined keeps each pane's saved account). */
+	resume?: { panes: ResumeDialogPane[]; accountId?: string | null };
 	/** `dev3 task hibernate` / `dev3 task wake --shell`: act on the task's session — the dialog offers no agent choice. */
 	sessionAction?: AgentSessionAction;
 	/**
@@ -215,5 +253,6 @@ export function buildTaskDialogSubject(task: Task, project: Project): TaskDialog
 		priority: task.priority ?? DEFAULT_PRIORITY,
 		labels,
 		overview: getTaskOverview(task),
+		keepsFolder: !taskUsesWorktree(project, task),
 	};
 }

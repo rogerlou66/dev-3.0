@@ -1,4 +1,6 @@
 import { mkdir, readFile, readdir, stat, unlink, writeFile } from "node:fs/promises";
+import { storesInProject } from "../shared/project-storage";
+import { liveProjectDataDir, liveStorage } from "./project-storage-live";
 import type { Project, Task, TaskHistoryChange, TaskHistoryEntry, TaskMovement, TaskOrigin, TaskPriority, TaskStatus, TaskType, TipState } from "../shared/types";
 import { appendTaskMovement, DEFAULT_PRIORITY, DEFAULT_REVIEW_AGENT_ID, DEFAULT_REVIEW_CONFIG_ID, getTaskOverview, getTaskTitle, isStatusGuardBlocked, remapColumnAgents, titleFromDescription } from "../shared/types";
 import {
@@ -32,7 +34,7 @@ const TASK_BACKUPS_DIR = "tasks-backups";
 const TASK_BACKUP_RETENTION_HOURS = 72;
 // `name` is display-only: `path` is deliberately absent, so a rename never moves
 // a data dir, worktree dir or slug (AGENTS.md on-disk invariants).
-type ProjectUpdates = Partial<Pick<Project, "name" | "setupScript" | "setupScriptLaunchMode" | "devScript" | "cleanupScript" | "defaultBaseBranch" | "githubAuthHost" | "githubAuthLogin" | "clonePaths" | "labels" | "customColumns" | "columnOrder" | "autoReviewEnabled" | "peerReviewEnabled" | "sparseCheckoutEnabled" | "sparseCheckoutPaths" | "builtinColumnAgents" | "customStatusLabels" | "sensitive" | "autoAccountExclusions" | "reviewModePrompt" | "coordinatorPrompt" | "prReviewPrompt" | "artifactTemplate" | "artifactTemplatePath" | "env" | "conversationImportOfferedAt" | "boardCopy" | "boardCopyMessages">>;
+type ProjectUpdates = Partial<Pick<Project, "name" | "setupScript" | "setupScriptLaunchMode" | "devScript" | "cleanupScript" | "defaultBaseBranch" | "githubAuthHost" | "githubAuthLogin" | "clonePaths" | "labels" | "customColumns" | "columnOrder" | "autoReviewEnabled" | "peerReviewEnabled" | "sparseCheckoutEnabled" | "sparseCheckoutPaths" | "builtinColumnAgents" | "customStatusLabels" | "sensitive" | "autoAccountExclusions" | "gitWorkflow" | "reviewModePrompt" | "coordinatorPrompt" | "prReviewPrompt" | "artifactTemplate" | "artifactTemplatePath" | "env" | "conversationImportOfferedAt" | "boardCopy" | "boardCopyMessages" | "storageRoot">>;
 
 type BoardChangeListener = (projectId: string | null) => void;
 const boardChangeListeners = new Set<BoardChangeListener>();
@@ -71,11 +73,23 @@ export class DataFileReadError extends Error {
 }
 
 function tasksFile(project: Project): string {
-	return `${DEV3_HOME}/data/${projectSlug(project.path)}/tasks.json`;
+	return `${liveProjectDataDir(project)}/tasks.json`;
 }
 
 function tasksBackupDir(project: Project): string {
-	return `${DEV3_HOME}/data/${projectSlug(project.path)}/${TASK_BACKUPS_DIR}`;
+	return `${liveProjectDataDir(project)}/${TASK_BACKUPS_DIR}`;
+}
+
+/**
+ * Lock the project's tasks file and run `fn`. A storage switch can move the file
+ * while a caller waits on the old lock; it then retries on the new one.
+ */
+export async function withTasksLock<T>(project: Project, fn: () => Promise<T>): Promise<T> {
+	for (;;) {
+		const file = tasksFile(project);
+		const outcome = await withFileLock(file, async () => (tasksFile(project) === file ? { value: await fn() } : null));
+		if (outcome) return outcome.value;
+	}
 }
 
 export function deriveTaskBaseBranch(project: Project, existingBranch?: string | null): string {
@@ -756,7 +770,7 @@ async function rawLoadTasks(project: Project, options?: { strict?: boolean; pers
 			}
 		}
 
-		log.info(`Loaded ${tasks.length} task(s)`, { projectId: project.id });
+		log.debug(`Loaded ${tasks.length} task(s)`, { projectId: project.id });
 		if (useCache && preReadStat) {
 			tasksCache.set(file, { ...preReadStat, value: tasks.map((t) => ({ ...t })) });
 		}
@@ -813,8 +827,7 @@ export async function saveTasks(
 	project: Project,
 	tasks: Task[],
 ): Promise<void> {
-	const file = tasksFile(project);
-	await withFileLock(file, () => rawSaveTasks(project, tasks));
+	await withTasksLock(project, () => rawSaveTasks(project, tasks));
 }
 
 /**
@@ -823,8 +836,7 @@ export async function saveTasks(
  * return false instead of being overwritten. Used by the board-copy restore.
  */
 export async function restoreTasksIntoEmptyBoard(project: Project, tasks: Task[]): Promise<boolean> {
-	const file = tasksFile(project);
-	return withFileLock(file, async () => {
+	return withTasksLock(project, async () => {
 		const existing = await rawLoadTasks(project, { strict: true });
 		if (existing.length > 0) return false;
 		await rawSaveTasks(project, tasks);
@@ -876,6 +888,7 @@ export async function addTask(
 		agentId?: string | null;
 		configId?: string | null;
 		accountId?: string | null;
+		bedrockProfile?: string | null;
 		seq?: number;
 		/** Overrides the title derived from the description (blank-description drafts). */
 		title?: string;
@@ -896,7 +909,12 @@ export async function addTask(
 		customTitle?: string | null;
 		titleEditedByUser?: boolean;
 		labelIds?: string[];
+		userLabelIds?: string[];
 		opsWorkDir?: string | null;
+		/** Own worktree in a project with the git workflow off - see Task.ownWorktree. */
+		ownWorktree?: boolean;
+		attachedRepo?: string | null;
+		opsWorktree?: boolean;
 		notes?: Task["notes"];
 		overview?: string | null;
 		userOverview?: string | null;
@@ -913,8 +931,7 @@ export async function addTask(
 		epicId?: string;
 	},
 ): Promise<Task> {
-	const file = tasksFile(project);
-	return withFileLock(file, async () => {
+	return withTasksLock(project, async () => {
 		const title = extras?.title?.trim() || titleFromDescription(description);
 		log.info("Creating task", { projectId: project.id, title, status });
 		const tasks = await rawLoadTasks(project, { strict: true, persistMigrations: true });
@@ -957,12 +974,14 @@ export async function addTask(
 			agentId: extras?.agentId ?? null,
 			configId: extras?.configId ?? null,
 			...(extras?.accountId !== undefined ? { accountId: extras.accountId } : {}),
+			...(extras?.bedrockProfile !== undefined ? { bedrockProfile: extras.bedrockProfile } : {}),
 			createdAt: now,
 			updatedAt: now,
 			...(status === "in-progress" ? { lifecycleStartedAt: now } : {}),
 			statusEnteredAt: now,
 			tmuxSocket: "dev3",
 			labelIds: extras?.labelIds ?? [],
+			userLabelIds: extras?.userLabelIds ?? [],
 			relations: extras?.relations ?? [],
 			...(extras?.existingBranch ? { existingBranch: extras.existingBranch } : {}),
 			...(extras?.preparing ? { preparing: true } : {}),
@@ -980,6 +999,10 @@ export async function addTask(
 			...(extras?.customTitle ? { customTitle: extras.customTitle } : {}),
 			...(extras?.titleEditedByUser ? { titleEditedByUser: true } : {}),
 			...(extras?.opsWorkDir ? { opsWorkDir: extras.opsWorkDir } : {}),
+			...(extras?.ownWorktree ? { ownWorktree: true } : {}),
+			...(extras?.attachedRepo ? { attachedRepo: extras.attachedRepo } : {}),
+			...(extras?.opsWorktree ? { opsWorktree: true } : {}),
+			...(storesInProject(liveStorage(project)) ? { taskDirLocation: "project" as const } : {}),
 			...(extras?.notes && extras.notes.length > 0 ? { notes: extras.notes } : {}),
 			...(extras?.overview ? { overview: extras.overview } : {}),
 			...(extras?.userOverview ? { userOverview: extras.userOverview } : {}),
@@ -1022,6 +1045,18 @@ export async function addTask(
 	});
 }
 
+/**
+ * Field names plus the status, never the values: a `prStatusCache` refresh alone
+ * carried every CI check URL and was ~80% of each day's log.
+ */
+export function summarizeTaskUpdate(taskId: string, updates: Partial<Task>): Record<string, unknown> {
+	return {
+		taskId,
+		fields: Object.keys(updates),
+		...(updates.status !== undefined ? { status: updates.status } : {}),
+	};
+}
+
 export async function updateTask(
 	project: Project,
 	taskId: string,
@@ -1031,9 +1066,8 @@ export async function updateTask(
 		ifStatusNot?: string;
 	},
 ): Promise<Task> {
-	const file = tasksFile(project);
-	return withFileLock(file, async () => {
-		log.info("Updating task", { taskId, updates });
+	return withTasksLock(project, async () => {
+		log.info("Updating task", summarizeTaskUpdate(taskId, updates));
 		const tasks = await rawLoadTasks(project, { strict: true, persistMigrations: true });
 		const idx = tasks.findIndex((t) => t.id === taskId);
 		if (idx === -1) throw new Error(`Task not found: ${taskId}`);
@@ -1052,8 +1086,7 @@ export async function updateTaskWith<T>(
 		ifStatusNot?: string;
 	},
 ): Promise<{ task: Task; result: T }> {
-	const file = tasksFile(project);
-	return withFileLock(file, async () => {
+	return withTasksLock(project, async () => {
 		log.info("Updating task with mutator", { projectId: project.id, taskId });
 		const tasks = await rawLoadTasks(project, { strict: true, persistMigrations: true });
 		const idx = tasks.findIndex((t) => t.id === taskId);
@@ -1077,8 +1110,7 @@ async function updateTasks(
 	apply: (task: Task) => Task | null,
 	wholeGroup: boolean,
 ): Promise<Task[]> {
-	const file = tasksFile(project);
-	return withFileLock(file, async () => {
+	return withTasksLock(project, async () => {
 		log.info(`Setting task ${op}`, { taskId, projectId: project.id });
 		const tasks = await rawLoadTasks(project, { strict: true, persistMigrations: true });
 		const target = tasks.find((task) => task.id === taskId);
@@ -1155,8 +1187,7 @@ export async function setTaskTerminalBackend(
 	if (!isTerminalBackendIdentity(backend)) {
 		throw new Error(`Unsupported terminal backend identity: ${String(backend)}`);
 	}
-	const file = tasksFile(project);
-	return withFileLock(file, async () => {
+	return withTasksLock(project, async () => {
 		log.info("Setting task terminal backend", { taskId, backend, projectId: project.id });
 		const tasks = await rawLoadTasks(project, { strict: true, persistMigrations: true });
 		const idx = tasks.findIndex((t) => t.id === taskId);
@@ -1172,8 +1203,7 @@ export async function deleteTask(
 	project: Project,
 	taskId: string,
 ): Promise<void> {
-	const file = tasksFile(project);
-	return withFileLock(file, async () => {
+	return withTasksLock(project, async () => {
 		log.info("Deleting task", { taskId, projectId: project.id });
 		const tasks = await rawLoadTasks(project, { strict: true, persistMigrations: true });
 		const filtered = tasks.filter((t) => t.id !== taskId);
@@ -1201,8 +1231,9 @@ export async function getTask(
  * re-derived: `projectId` → target, `seq` → next free target seq, `baseBranch`
  * → the target project's default. Labels match by NAME (attach the target
  * project's same-name label, else drop — never auto-create). `customColumnId`,
- * `opsWorkDir`, and `scheduledLaunch` are cleared (target has different columns;
- * a deferred launch carries the old project's agent/branch config).
+ * `opsWorkDir`, `attachedRepo`, `opsWorktree`, `scheduledLaunch` and `launchAfter` are
+ * cleared (target has different columns; a deferred launch carries the old project's
+ * agent/branch config, and a start-after condition points at a task on the old board).
  *
  * Guards: only `status === "todo"` is movable; the target must be a different,
  * non-deleted project (cross-kind git↔virtual moves are allowed — a To Do task
@@ -1265,7 +1296,11 @@ export async function moveTaskToProject(
 				labelIds: remappedLabelIds,
 				customColumnId: null,
 				opsWorkDir: null,
+				attachedRepo: null,
+				opsWorktree: undefined,
 				scheduledLaunch: null,
+				launchAfter: null,
+				taskDirLocation: storesInProject(liveStorage(targetProject)) ? "project" : undefined,
 				updatedAt: now,
 			};
 
@@ -1452,8 +1487,7 @@ export async function addTaskFocusMs(
 	byHour: Record<string, number> = {},
 ): Promise<void> {
 	if (!(ms > 0)) return;
-	const file = tasksFile(project);
-	return withFileLock(file, async () => {
+	return withTasksLock(project, async () => {
 		const tasks = await rawLoadTasks(project, { strict: true, persistMigrations: true });
 		const idx = tasks.findIndex((t) => t.id === taskId);
 		if (idx === -1) return;
@@ -1476,6 +1510,8 @@ const PREFERENCES_FILE = `${DEV3_HOME}/preferences.json`;
 
 interface Preferences {
 	lastPickedFolder?: string;
+	/** Last AWS profile picked in a launch dialog, per project id (null = none). */
+	bedrockProfileByProject?: Record<string, string | null>;
 }
 
 async function rawLoadPreferences(): Promise<Preferences> {
@@ -1501,6 +1537,27 @@ export async function setLastPickedFolder(folder: string): Promise<void> {
 	return withFileLock(PREFERENCES_FILE, async () => {
 		const prefs = await rawLoadPreferences();
 		prefs.lastPickedFolder = folder;
+		await rawSavePreferences(prefs);
+	});
+}
+
+/** The AWS profile the launch dialogs preselect for this project; undefined
+ *  when the project never launched with an explicit pick. */
+export async function getRememberedBedrockProfile(projectId: string): Promise<string | null | undefined> {
+	const prefs = await rawLoadPreferences();
+	const byProject = prefs.bedrockProfileByProject ?? {};
+	return projectId in byProject ? byProject[projectId] : undefined;
+}
+
+/** Remember the last explicit AWS profile pick among `picks` (undefined = no pick). */
+export async function rememberBedrockProfile(projectId: string, picks: Array<string | null | undefined>): Promise<void> {
+	const explicit = picks.filter((pick): pick is string | null => pick !== undefined);
+	if (explicit.length === 0) return;
+	const pick = explicit[explicit.length - 1];
+	return withFileLock(PREFERENCES_FILE, async () => {
+		const prefs = await rawLoadPreferences();
+		if (prefs.bedrockProfileByProject?.[projectId] === pick) return;
+		prefs.bedrockProfileByProject = { ...prefs.bedrockProfileByProject, [projectId]: pick };
 		await rawSavePreferences(prefs);
 	});
 }

@@ -1,23 +1,28 @@
 import type { AgentFamily, CodingAgent, PaneSessionEntry, Project, Task } from "../../../shared/types";
-import { getPrimaryStopTarget } from "../../../shared/types";
+import { ACTIVE_STATUSES, getPrimaryStopTarget, taskProtocolMode } from "../../../shared/types";
 import * as data from "../../data";
 import * as pty from "../../pty-server";
+import { ptyWsUrl } from "../../pty-server-access";
 import * as agents from "../../agents";
-import { codexAccountIdForHome } from "../../agent-accounts";
+import { codexAccountIdForHome, defaultAccountPaths, getActiveClaudeConfigDir } from "../../agent-accounts";
+import { isAutoAccountId } from "../../../shared/agent-accounts";
 import { chooseTaskCodexConversations } from "../../codex-task-selection";
 import { getAgentAdapter } from "../../../shared/agent-adapters/registry";
 import { agentKey } from "../../../shared/agent-adapters/families";
 import * as repoConfig from "../../repo-config";
-import { resolveResumableSessionIds } from "../../agent-transcripts";
+import { resolveLaunchProject, rootProjectFor } from "../../ops-worktree";
+import { claudeConfigDirHasSession, resolveResumableSessionIds } from "../../agent-transcripts";
 import { DEFAULT_TMUX_SOCKET, taskSessionName, tmux } from "../../tmux";
 import { dev3TaskTempPath } from "../../temp-paths";
 import { taskTerminalBackendIdentity } from "../../task-terminal-backend";
-import { nativeTaskPanesAlive, stopNativeTaskPanes } from "../../native-task-panes";
+import { nativeTaskPaneCommandsStrict, nativeTaskPanesAlive, stopNativeTaskPanes } from "../../native-task-panes";
 import { assertTaskWorkspacePresent } from "../../task-workspace-guard";
+import { taskMainAgentLiveness } from "../../scheduled-message-author";
+import { NATIVE_AGENT_PANE_ID } from "../../agent-prompt-native";
 import type { ResumePaneMode, ResumePaneReport, ResumeUnavailableReason, TaskResumeResult } from "../../../shared/agent-resume";
 import { WAKE_SHELL_NOTICE } from "../../../shared/task-hibernate";
 import { getPushMessage, buildCmdScript, log, writeLaunchScript } from "../shared-pure";
-import { applyAgentHooksToCommand, ensureAgentTrust, launchTaskPty, notifyStaleAccountDropped } from "./task-launch";
+import { applyAgentHooksToCommand, ensureAgentTrust, launchTaskPty, notifyBedrockProfileMissing, notifyStaleAccountDropped } from "./task-launch";
 import { findTaskAcrossProjects, markTerminalAttached, wakeIfHibernated } from "./task-state";
 
 /**
@@ -54,7 +59,7 @@ export async function sessionStateOrLostCodexPane(project: Project | null, task:
 	if (task.sessionState?.panes?.length) return task.sessionState;
 	if (!project || !task.worktreePath) return null;
 	try {
-		const resolvedProject = project.kind === "virtual" ? project : await repoConfig.resolveProjectConfig(project, task.worktreePath);
+		const resolvedProject = await resolveLaunchProject(project, task, task.worktreePath);
 		const lost = await lostCodexMainPane(resolvedProject, task);
 		return lost ? { panes: [lost] } : null;
 	} catch (err) {
@@ -78,6 +83,7 @@ async function lostCodexMainPane(project: Project, task: Task): Promise<PaneSess
 	const baseCommand = config?.baseCommandOverride || agent.baseCommand;
 	if (agentKey(baseCommand, agent.agentFamily) !== "codex") return null;
 	const pane: PaneSessionEntry = {
+		main: true,
 		agentCmd: baseCommand,
 		sessionId: null,
 		agentId: task.agentId,
@@ -116,12 +122,17 @@ export class ResumeUnavailableError extends Error {
 }
 
 export interface ResumeTaskOptions {
+	/** Replace the live terminal. "always" (user restart) refuses unless every conversation is restored exactly;
+	 * "if-exited" (keep-alive) acts only on a dead agent and reopens it like a plain resume. */
+	restart?: "always" | "if-exited";
 	/** Report a live terminal instead of tearing it down to relaunch. */
 	refuseLive?: boolean;
 	/** Refuse when any pane has no conversation id and would fall back to the harness's own latest. */
 	requireSessionIds?: boolean;
 	/** Refuse when any pane runs a harness that cannot resume and would start over from the description. */
 	refuseFresh?: boolean;
+	/** Resume every Claude pane on this account instead of its saved one; null is the system login. */
+	accountId?: string | null;
 }
 
 export type ResumeTaskSessionOutcome =
@@ -143,9 +154,9 @@ const TEARDOWN_POLL_MS = 100;
 /**
  * End a task's terminal and wait until the backend agrees it is gone. A relaunch
  * racing a fire-and-forget `kill-session` attaches to the dying session
- * (`new-session -A`) instead of starting the agent. Callers confirm with `refuseLive`.
+ * (`new-session -A`) instead of starting the agent.
  */
-export async function tearDownTaskTerminal(task: Task): Promise<void> {
+async function tearDownTaskTerminal(task: Task): Promise<void> {
 	if (taskTerminalBackendIdentity(task) === "native") {
 		if (pty.hasSession(task.id)) await pty.destroySessionAwaited(task.id);
 		else await stopNativeTaskPanes(task.id);
@@ -167,15 +178,87 @@ export async function tearDownTaskTerminal(task: Task): Promise<void> {
  */
 export function resumeTaskSession(taskId: string, opts: ResumeTaskOptions = {}): Promise<ResumeTaskSessionOutcome> {
 	const inFlight = resumeFlights.get(taskId);
+	// Joining would drop the account pick and still report success.
+	if (inFlight && opts.accountId !== undefined) {
+		return Promise.reject(new Error("Another resume of this task is already running. Try the account switch again once it finishes."));
+	}
 	if (inFlight) return inFlight;
 	const run = performTaskResume(taskId, opts).finally(() => resumeFlights.delete(taskId));
 	resumeFlights.set(taskId, run);
 	return run;
 }
 
-export async function resumeTask(params: { taskId: string }): Promise<string> {
-	const outcome = await resumeTaskSession(params.taskId);
-	return outcome.kind === "resumed" ? outcome.url : `ws://localhost:${pty.getPtyPort()}?session=${params.taskId}`;
+export async function resumeTask(params: { taskId: string; restart?: boolean; accountId?: string | null }): Promise<string> {
+	let outcome = await resumeTaskSession(params.taskId, params.restart ? { restart: "always" } : { accountId: params.accountId });
+	// A concurrent watchdog probe can refuse a live agent; an explicit restart still applies.
+	if (params.restart && outcome.kind === "already-running") {
+		outcome = await resumeTaskSession(params.taskId, { restart: "always" });
+	}
+	if (params.restart && outcome.kind === "resumed" && outcome.result.panes.some((pane) => pane.status !== "resumed")) {
+		throw new Error("The terminal restarted, but some agent panes could not be restored. Their conversations remain saved.");
+	}
+	return outcome.kind === "resumed" ? outcome.url : ptyWsUrl(pty.getPtyPort(), params.taskId);
+}
+
+/** Only Claude panes take an account choice: a Codex conversation lives in its own account's home. */
+export function paneTakesAccountChoice(pane: Pick<PaneSessionEntry, "agentCmd" | "agentFamily">): boolean {
+	return agents.isClaudeCommand(pane.agentCmd, pane.agentFamily ?? undefined);
+}
+
+/**
+ * The checks an account choice must pass whatever the conversations are: a named account
+ * that exists and is signed in, and a saved Claude pane for it to reach. Returns that
+ * account's config dir. `dev3 agent resume` runs it before asking anybody.
+ */
+export async function assertResumeAccountUsable(
+	accountId: string | null,
+	panes: readonly Pick<PaneSessionEntry, "agentCmd" | "agentFamily">[],
+	mainOnly: boolean,
+	reports?: ResumePaneReport[],
+): Promise<string> {
+	if (isAutoAccountId(accountId)) {
+		throw new ResumeUnavailableError("account-invalid", "Auto picks an account for a new conversation; resume on a named account or the system login.", reports);
+	}
+	// The native backend relaunches only the main pane; the rest stay saved and are not judged.
+	if (!panes.some((pane, i) => paneTakesAccountChoice(pane) && (!mainOnly || i === 0))) {
+		throw new ResumeUnavailableError("account-invalid", "No saved pane runs Claude, so there is no account to switch. A Codex conversation stays on the account it started on.", reports);
+	}
+	try {
+		return (await getActiveClaudeConfigDir(accountId)) ?? defaultAccountPaths().claudeHome;
+	} catch (err) {
+		throw new ResumeUnavailableError("account-invalid", err instanceof Error ? err.message : String(err), reports);
+	}
+}
+
+/** Refuses an account choice that would fail or silently start over, before anything is woken. */
+async function assertAccountReachesPanes(
+	accountId: string | null,
+	panes: readonly PaneSessionEntry[],
+	targets: readonly { sessionId: string | null; mode: ResumePaneMode }[],
+	reports: ResumePaneReport[],
+	mainOnly: boolean,
+	switches: (pane: PaneSessionEntry, i: number) => boolean,
+): Promise<void> {
+	const configDir = await assertResumeAccountUsable(accountId, panes, mainOnly, reports);
+	for (const [i, pane] of panes.entries()) {
+		if (!switches(pane, i) || (mainOnly && i > 0)) continue;
+		const { sessionId, mode } = targets[i];
+		// `--continue` under another account opens that account's latest, not this pane's conversation.
+		if (mode === "agent-latest") {
+			throw new ResumeUnavailableError(
+				"account-cannot-see-conversation",
+				"A saved Claude pane has no conversation id, so on another account it would open that account's latest conversation instead of this one. Nothing was resumed; keep the saved account.",
+				reports,
+			);
+		}
+		if (!sessionId || mode === "fresh" || mode === "fresh-session" || claudeConfigDirHasSession(configDir, sessionId)) continue;
+		log.warn("Account cannot see the conversation", { sessionId: sessionId.slice(0, 8), configDir });
+		throw new ResumeUnavailableError(
+			"account-cannot-see-conversation",
+			`The chosen account cannot see conversation ${sessionId.slice(0, 8)}: its config folder keeps its own conversation history. Nothing was resumed; keep the saved account or pick another.`,
+			reports,
+		);
+	}
 }
 
 async function performTaskResume(taskId: string, opts: ResumeTaskOptions): Promise<ResumeTaskSessionOutcome> {
@@ -185,13 +268,28 @@ async function performTaskResume(taskId: string, opts: ResumeTaskOptions): Promi
 	if (!task || !project || !task.worktreePath) {
 		throw new Error(`Cannot resume: task ${params.taskId} not found or has no worktree`);
 	}
+	if (opts.restart) {
+		if (!ACTIVE_STATUSES.includes(task.status) || task.draft || task.hibernated || task.preparing || task.shuttingDown) {
+			throw new Error("Cannot restart: the task must be active and neither preparing, shutting down nor hibernated.");
+		}
+		assertTaskWorkspacePresent(project, task.worktreePath, task);
+		// A user restart must restore everything it stops; the watchdog only revives an agent that already died.
+		if (opts.restart === "always" && taskTerminalBackendIdentity(task) === "native") {
+			const live = await nativeTaskPaneCommandsStrict(task.id);
+			if ((task.sessionState?.panes.length ?? 0) > 1 || (live.kind === "read" && live.panes.some((pane) => pane.paneId !== NATIVE_AGENT_PANE_ID))) {
+				throw new Error("Cannot restart a native terminal with extra panes: only its main agent can be restored. Close the extra panes first. Nothing was stopped.");
+			}
+		}
+		// Before anything is claimed or woken: a leave-alone pass must write nothing.
+		if (opts.restart === "if-exited" && await taskTerminalAlive(task) && await taskMainAgentLiveness(task) !== "exited") {
+			return { kind: "already-running", backend: taskTerminalBackendIdentity(task) };
+		}
+	}
 	if (opts.refuseLive && await taskTerminalAlive(task)) {
 		return { kind: "already-running", backend: taskTerminalBackendIdentity(task) };
 	}
 	const woke = task.hibernated === true;
-	const resolvedProject = project.kind === "virtual"
-		? project
-		: await repoConfig.resolveProjectConfig(project, task.worktreePath);
+	const resolvedProject = await resolveLaunchProject(project, task, task.worktreePath);
 	const stored = task.sessionState?.panes ?? [];
 	const lost = stored.length ? null : await lostCodexMainPane(resolvedProject, task);
 	const panes = lost ? [lost] : [...stored];
@@ -217,11 +315,15 @@ async function performTaskResume(taskId: string, opts: ResumeTaskOptions): Promi
 		// The selection engine chose a Codex id from the transcripts it read.
 		return codexChoices.has(i) && target.sessionId ? { ...target, mode: "exact" as const } : target;
 	});
+	const accountOverride = opts.accountId;
+	// Re-picking the account a pane already runs on is not a switch.
+	const switchesAccount = (pane: PaneSessionEntry, i: number) =>
+		accountOverride !== undefined && accountOverride !== pane.accountId && !codexHomes.has(i) && paneTakesAccountChoice(pane);
 	const reports: ResumePaneReport[] = panes.map((pane, i) => ({
 		index: i,
 		agentId: pane.agentId,
 		configId: pane.configId,
-		accountId: pane.accountId ?? null,
+		accountId: (switchesAccount(pane, i) ? accountOverride : pane.accountId) ?? null,
 		agentFamily: pane.agentFamily ?? null,
 		storedSessionId: stored[i]?.sessionId ?? null,
 		sessionId: targets[i].mode === "fresh" ? null : targets[i].sessionId,
@@ -229,6 +331,12 @@ async function performTaskResume(taskId: string, opts: ResumeTaskOptions): Promi
 		status: "skipped",
 		paneId: null,
 	}));
+	if (opts.restart === "always" && targets.some((target, i) =>
+		!target.sessionId || (target.mode !== "exact" && target.mode !== "unverified")
+		|| (stored[i]?.sessionId && target.sessionId !== stored[i].sessionId),
+	)) {
+		throw new ResumeUnavailableError("session-id-unknown", "Cannot restart: every agent needs its own saved, resumable conversation. Nothing was stopped.", reports);
+	}
 	if (opts.refuseFresh && targets.some((target) => target.mode === "fresh")) {
 		throw new ResumeUnavailableError(
 			"harness-cannot-resume",
@@ -243,10 +351,24 @@ async function performTaskResume(taskId: string, opts: ResumeTaskOptions): Promi
 			reports,
 		);
 	}
+	if (accountOverride !== undefined) {
+		await assertAccountReachesPanes(accountOverride, panes, targets, reports, taskTerminalBackendIdentity(task) !== "tmux", switchesAccount);
+	}
 	await wakeIfHibernated(project, task);
 
-	// Destroy any dead session in memory
-	if (pty.hasSession(params.taskId)) {
+	if (opts.restart) {
+		// Pane-exit reconciliation must not discard the conversations while the old terminal dies.
+		const priorState = task.sessionState;
+		task.sessionState = { panes: panes.map((pane, i) => ({ ...pane, sessionId: targets[i].sessionId, paneId: null, parked: true })) };
+		await data.updateTask(project, task.id, { sessionState: task.sessionState });
+		try {
+			await tearDownTaskTerminal(task);
+			if (await taskTerminalAlive(task)) throw new Error("Cannot restart: the previous terminal has not stopped. Try again once it exits.");
+		} catch (error) {
+			await data.updateTask(project, task.id, { sessionState: priorState });
+			throw error;
+		}
+	} else if (pty.hasSession(params.taskId)) {
 		await pty.destroySessionAwaited(params.taskId);
 	}
 
@@ -262,9 +384,11 @@ async function performTaskResume(taskId: string, opts: ResumeTaskOptions): Promi
 		main.configId,
 		false,
 		true,
-		{ sessionId: mainResume ?? undefined, accountId: main.accountId, codexHome: codexHomes.get(0), freshSessionId: mainFreshSessionId },
+		{ sessionId: mainResume ?? undefined, accountId: switchesAccount(main, 0) ? accountOverride : main.accountId, bedrockProfile: main.bedrockProfile, codexHome: codexHomes.get(0), freshSessionId: mainFreshSessionId },
 	);
 	if (mainAccountId !== undefined) reports[0].accountId = mainAccountId;
+	// Start Fresh and reconnect read the task's account, so a switch must not revert there.
+	if (switchesAccount(main, 0)) await data.updateTask(project, task.id, { accountId: accountOverride });
 	reports[0].status = "resumed";
 	if (mainFreshSessionId) reports[0].sessionId = mainFreshSessionId;
 	const backend = taskTerminalBackendIdentity(task);
@@ -291,22 +415,26 @@ async function performTaskResume(taskId: string, opts: ResumeTaskOptions): Promi
 				taskTitle: task.title,
 				taskDescription: "",
 				projectName: project.name,
-				projectPath: project.path,
+				projectPath: rootProjectFor(project, task).path,
 				worktreePath: task.worktreePath,
 			};
+			const projectEnv = await repoConfig.resolveProjectEnv(resolvedProject, task.worktreePath, { foreignCode: task.foreignCode });
 			const paneIdUpdates: Array<{ index: number; paneId: string; accountId: string | null | undefined; sessionId: string | null }> = [];
 			for (let i = 1; i < panes.length; i++) {
 				const pane = panes[i];
 				try {
 					const paneResume = targets[i].sessionId;
 					const codexHome = codexHomes.get(i);
-					let accountId = codexHome ? codexAccountIdForHome(codexHome) ?? null : pane.accountId;
+					let accountId = codexHome ? codexAccountIdForHome(codexHome) ?? null : switchesAccount(pane, i) ? accountOverride : pane.accountId;
 					// Every conversation of this worktree belongs to another pane, so
 					// `--continue` would open one of theirs: start this pane over instead.
 					const freshSessionId = targets[i].mode === "fresh-session" ? crypto.randomUUID() : null;
+					const protocolMode = taskProtocolMode(project, task);
 					const cmdOpts: agents.CommandOptions = freshSessionId
-						? { sessionId: freshSessionId, accountId, accountFromStore: true }
-						: { resume: true, accountId, accountFromStore: true };
+						? { sessionId: freshSessionId, accountId, accountFromStore: true, protocolMode }
+						: { resume: true, accountId, accountFromStore: true, protocolMode };
+					cmdOpts.projectEnv = projectEnv;
+					cmdOpts.bedrockProfile = pane.bedrockProfile !== undefined ? pane.bedrockProfile : task.bedrockProfile;
 					if (paneResume) cmdOpts.sessionId = paneResume;
 					let resumeCmd: string;
 					let resumeBaseCmd = pane.agentCmd;
@@ -321,6 +449,7 @@ async function performTaskResume(taskId: string, opts: ResumeTaskOptions): Promi
 						extraEnv = resolved.extraEnv;
 						resumeBaseCmd = resolved.config?.baseCommandOverride || resolved.agent?.baseCommand || pane.agentCmd;
 						resumeAgentFamily = resolved.agentFamily ?? resumeAgentFamily;
+						if (resolved.bedrockProfileMissing) await notifyBedrockProfileMissing(task);
 						if (resolved.staleAccountDropped) {
 							accountId = resolved.resolvedAccountId;
 							await notifyStaleAccountDropped(task);
@@ -330,19 +459,18 @@ async function performTaskResume(taskId: string, opts: ResumeTaskOptions): Promi
 					}
 					if (codexHome) extraEnv.CODEX_HOME = codexHome;
 					// The pane inherits the session's project env, so trust follows its CLAUDE_CONFIG_DIR too.
-					const paneEnv = {
-						...(await repoConfig.resolveProjectEnv(resolvedProject, task.worktreePath, { foreignCode: task.foreignCode })),
-						...extraEnv,
-					};
-					await ensureAgentTrust(task.worktreePath, project.path, resumeBaseCmd, accountId, task.foreignCode, resumeAgentFamily, paneEnv);
+					const paneEnv = { ...projectEnv, ...extraEnv };
+					await ensureAgentTrust(task.worktreePath, rootProjectFor(project, task).path, resumeBaseCmd, accountId, task.foreignCode, resumeAgentFamily, paneEnv);
 					resumeCmd = await applyAgentHooksToCommand(task.worktreePath, resumeBaseCmd, resumeCmd, {
 						stopTarget: getPrimaryStopTarget(project.autoReviewEnabled, task.taskType),
 						family: resumeAgentFamily,
 					});
 					const scriptPath = dev3TaskTempPath(params.taskId, `resume-pane-${i}.sh`);
-					await writeLaunchScript(scriptPath, buildCmdScript(resumeCmd, extraEnv, { keepShell: true }));
+					// Export the project env too, like a fresh spawn: a split pane otherwise inherits the main pane's.
+					await writeLaunchScript(scriptPath, buildCmdScript(resumeCmd, paneEnv, { keepShell: true }));
 					const wrappedCmd = `bash "${scriptPath}"`;
 					const newPaneId = await pty.splitAndRunCommand(params.taskId, socket, wrappedCmd, task.worktreePath);
+					if (opts.restart && !newPaneId) throw new Error("The restarted agent pane was not created.");
 					if (newPaneId) paneIdUpdates.push({ index: i, paneId: newPaneId, accountId, sessionId: freshSessionId ?? paneResume });
 					reports[i] = { ...reports[i], status: "resumed", paneId: newPaneId ?? null, accountId: accountId ?? null, sessionId: freshSessionId ?? paneResume };
 					log.info("Resumed extra pane", { taskId: params.taskId.slice(0, 8), paneIndex: i, paneId: newPaneId, command: resumeCmd.slice(0, 100) });
@@ -383,8 +511,8 @@ async function performTaskResume(taskId: string, opts: ResumeTaskOptions): Promi
 	}
 	getPushMessage()?.("taskTerminalResumed", { taskId: params.taskId, projectId: project.id });
 
-	const url = `ws://localhost:${pty.getPtyPort()}?session=${params.taskId}`;
-	log.info("← resumeTask", { url });
+	const url = ptyWsUrl(pty.getPtyPort(), params.taskId);
+	log.info("← resumeTask", { taskId: params.taskId.slice(0, 8) });
 	const socket = task.tmuxSocket ?? DEFAULT_TMUX_SOCKET;
 	return {
 		kind: "resumed",
@@ -415,18 +543,18 @@ export async function restartTask(params: { taskId: string }): Promise<string> {
 	}
 
 	// Remember agent info before clearing
+	// A pane that ran the global default does not pin it: starting fresh follows the current default.
 	const mainPane = task.sessionState?.panes?.[0];
-	const agentId = mainPane?.agentId ?? task.agentId;
-	const configId = mainPane?.configId ?? task.configId;
+	const pinnedPane = mainPane?.agentFromDefault ? undefined : mainPane;
+	const agentId = pinnedPane?.agentId ?? task.agentId;
+	const configId = pinnedPane?.configId ?? task.configId;
 
 	// Clear old session state — a new one will be generated by launchTaskPty.
 	// The abandoned conversation stays on disk; the floor keeps a scan off it.
 	const priorState = { sessionState: task.sessionState ?? null, codexScanFloorAt: task.codexScanFloorAt ?? null };
 	await data.updateTask(project, task.id, { sessionState: null, codexScanFloorAt: new Date().toISOString() });
 
-	const resolvedProject = project.kind === "virtual"
-		? project
-		: await repoConfig.resolveProjectConfig(project, task.worktreePath);
+	const resolvedProject = await resolveLaunchProject(project, task, task.worktreePath);
 	try {
 		await launchTaskPty(
 			resolvedProject,
@@ -445,8 +573,8 @@ export async function restartTask(params: { taskId: string }): Promise<string> {
 
 	await markTerminalAttached(project, task);
 
-	const url = `ws://localhost:${pty.getPtyPort()}?session=${params.taskId}`;
-	log.info("← restartTask", { url });
+	const url = ptyWsUrl(pty.getPtyPort(), params.taskId);
+	log.info("← restartTask", { taskId: params.taskId.slice(0, 8) });
 	return url;
 }
 
@@ -463,18 +591,16 @@ export async function wakeTaskShell(params: { taskId: string }): Promise<string>
 	}
 	if (!task.hibernated) throw new Error(`Cannot wake: task ${params.taskId} is not hibernated`);
 	// Before the flag clears: a launch that then throws would strand the task awake with no terminal.
-	assertTaskWorkspacePresent(project, task.worktreePath);
+	assertTaskWorkspacePresent(project, task.worktreePath, task);
 	await wakeIfHibernated(project, task);
 	if (pty.hasSession(params.taskId)) {
 		await pty.destroySessionAwaited(params.taskId);
 	}
-	const resolvedProject = project.kind === "virtual"
-		? project
-		: await repoConfig.resolveProjectConfig(project, task.worktreePath);
+	const resolvedProject = await resolveLaunchProject(project, task, task.worktreePath);
 	await launchTaskPty(resolvedProject, task, task.worktreePath, null, null, false, false, { shellNotice: WAKE_SHELL_NOTICE });
 	await markTerminalAttached(project, task);
 	getPushMessage()?.("taskTerminalResumed", { taskId: params.taskId, projectId: project.id });
-	const url = `ws://localhost:${pty.getPtyPort()}?session=${params.taskId}`;
-	log.info("← wakeTaskShell", { url });
+	const url = ptyWsUrl(pty.getPtyPort(), params.taskId);
+	log.info("← wakeTaskShell", { taskId: params.taskId.slice(0, 8) });
 	return url;
 }

@@ -3,8 +3,10 @@ import { assertTaskWorkspacePresent, worktreeAccessState } from "../../task-work
 import type { PortInfo, PtyThroughputStats, WorktreeAccessState } from "../../../shared/types";
 import * as data from "../../data";
 import * as pty from "../../pty-server";
+import { ptyWsUrl } from "../../pty-server-access";
 import * as portPool from "../../port-pool";
 import * as repoConfig from "../../repo-config";
+import { resolveLaunchProject } from "../../ops-worktree";
 import { getPortsForTask } from "../../port-scanner";
 import { throughputSnapshot } from "../../pty-throughput";
 import { getUserShell } from "../../shell-env";
@@ -35,7 +37,7 @@ export async function openFileBrowser(params: { taskId: string; projectId: strin
 		const project = await data.getProject(params.projectId);
 		const task = await data.getTask(project, params.taskId);
 		if (!task.worktreePath) throw new Error("Task has no worktree");
-		assertTaskWorkspacePresent(project, task.worktreePath);
+		assertTaskWorkspacePresent(project, task.worktreePath, task);
 
 		const socket = task.tmuxSocket ?? DEFAULT_TMUX_SOCKET;
 		if (await auxPaneAlive(task, "fileBrowser", socket)) {
@@ -143,7 +145,7 @@ export async function getPtyUrl(params: { taskId: string; resume?: boolean }) {
 		if (foundTask && foundProject && isActive(foundTask.status) && foundTask.worktreePath) {
 			// Neither a restore, a resume offer nor a fresh launch for a worktree that
 			// is gone or unreadable: the renderer shows why instead.
-			assertTaskWorkspacePresent(foundProject, foundTask.worktreePath);
+			assertTaskWorkspacePresent(foundProject, foundTask.worktreePath, foundTask);
 			const identity = taskTerminalBackendIdentity(foundTask);
 			const sessionAlive = identity === "native"
 				? await nativeTaskPanesAlive(params.taskId)
@@ -164,10 +166,7 @@ export async function getPtyUrl(params: { taskId: string; resume?: boolean }) {
 				// Tmux session exists — just reconnect (no resume needed).
 				// Skip session persist so we don't overwrite the real session ID.
 				try {
-					// Virtual boards have no git repo config to resolve — pass through.
-					const resolvedProject = foundProject.kind === "virtual"
-						? foundProject
-						: await repoConfig.resolveProjectConfig(foundProject, foundTask.worktreePath);
+					const resolvedProject = await resolveLaunchProject(foundProject, foundTask, foundTask.worktreePath);
 					await launchTaskPty(resolvedProject, foundTask, foundTask.worktreePath, foundTask.agentId, foundTask.configId, false, false, { skipSessionPersist: true });
 					log.info("Reconnected to existing tmux session", { taskId: params.taskId.slice(0, 8) });
 					await markTerminalAttached(foundProject, foundTask);
@@ -192,9 +191,7 @@ export async function getPtyUrl(params: { taskId: string; resume?: boolean }) {
 				}
 				// No tmux, no session state — launch fresh
 				try {
-					const resolvedProject = foundProject.kind === "virtual"
-						? foundProject
-						: await repoConfig.resolveProjectConfig(foundProject, foundTask.worktreePath);
+					const resolvedProject = await resolveLaunchProject(foundProject, foundTask, foundTask.worktreePath);
 					await launchTaskPty(resolvedProject, foundTask, foundTask.worktreePath, foundTask.agentId, foundTask.configId, false, false);
 					log.info("Launched fresh PTY session", { taskId: params.taskId.slice(0, 8) });
 					await markTerminalAttached(foundProject, foundTask);
@@ -214,9 +211,8 @@ export async function getPtyUrl(params: { taskId: string; resume?: boolean }) {
 		}
 	}
 
-	const url = `ws://localhost:${pty.getPtyPort()}?session=${params.taskId}`;
-	log.info("← getPtyUrl", { url, sessionExists: pty.hasSession(params.taskId) });
-	return { url };
+	log.info("← getPtyUrl", { sessionExists: pty.hasSession(params.taskId) });
+	return { url: ptyWsUrl(pty.getPtyPort(), params.taskId) };
 }
 
 export async function getProjectPtyUrl(params: { projectId: string }): Promise<string> {
@@ -250,9 +246,8 @@ export async function getProjectPtyUrl(params: { projectId: string }): Promise<s
 		pty.createSession(sessionKey, params.projectId, project.path, getUserShell(), env, DEFAULT_TMUX_SOCKET, "project");
 	}
 
-	const url = `ws://localhost:${pty.getPtyPort()}?session=${sessionKey}`;
-	log.info("← getProjectPtyUrl", { url });
-	return url;
+	log.info("← getProjectPtyUrl", { sessionKey });
+	return ptyWsUrl(pty.getPtyPort(), sessionKey);
 }
 
 export async function destroyProjectTerminal(params: { projectId: string }): Promise<void> {

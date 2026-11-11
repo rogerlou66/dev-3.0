@@ -12,6 +12,7 @@ export const ompAdapter: AgentAdapter = {
 	// `--resume [id]` resolves an existing session id prefix or path.
 	supportsPreAssignedSessionId: false,
 	skillBody: OMP_SKILL_BODY,
+	skillFamily: "omp",
 	trustKinds: ["claude"],
 
 	launchArgs(baseCmd, config, ctx, options) {
@@ -45,7 +46,7 @@ export const ompAdapter: AgentAdapter = {
 			if (options?.systemPromptFile) {
 				args.push("--append-system-prompt", quoteIfUnsafe(options.systemPromptFile));
 			} else {
-				args.push("--append-system-prompt", shellEscape(OMP_SKILL_BODY));
+				args.push("--append-system-prompt", shellEscape(options?.protocolBody ?? OMP_SKILL_BODY));
 			}
 		}
 

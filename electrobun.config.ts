@@ -44,7 +44,7 @@ export default {
 	app: {
 		name: "dev-3.0",
 		identifier: "dev3.electrobun.dev",
-		version: "1.62.2",
+		version: "1.64.0",
 	},
 	runtime: {
 		// Standard macOS behavior: closing the last window does NOT quit the app —

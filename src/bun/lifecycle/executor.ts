@@ -21,19 +21,24 @@ import {
 	DEFAULT_REVIEW_PROMPT,
 	getPreparingStageProgress,
 	getTaskTitle,
+	hasGitWorkflow,
+	isOpsWorktreeTask,
+	taskUsesWorktree,
 	taskResetConsentMatches,
 } from "../../shared/types";
-import { voidAgentRequest } from "../agent-requests";
+import { voidAgentRequestsForTask } from "../agent-requests";
 import { deliverAgentPrompt } from "../agent-prompt-delivery";
 import { pinPrReviewTurn, releasePrReviewTurn } from "../pr-review-turn-pin";
 import { assertLaunchAgentsInstalled } from "../agent-launch-availability";
 import { requestGracefulAgentExit } from "../agent-graceful-exit";
 import { clonePaths } from "../cow-clone";
+import { resolveLaunchProject, rootProjectFor } from "../ops-worktree";
 import { chooseTaskCodexConversations } from "../codex-task-selection";
 import { dumpTerminalTaskConversations } from "../conversation-archive";
 import * as data from "../data";
 import { recordPullRequestSighting } from "../../shared/task-pull-requests";
 import * as git from "../git";
+import { folderWorkDir } from "../task-folder";
 import { DEV3_HOME, OPS_DIR } from "../paths";
 import * as portPool from "../port-pool";
 import {
@@ -332,11 +337,27 @@ async function reopenCodexLaunch(project: Project, task: Task, worktreePath: str
 	}
 }
 
+/**
+ * The folder whose every process may be killed with the task, or null. A chosen
+ * Operations folder or a gitless project folder is shared with the user and with
+ * other tasks, so only a worktree or a managed Operations folder qualifies.
+ */
+function taskOwnedFolder(project: Project, task: Task, folder: string | null): string | null {
+	if (!folder) return null;
+	if (taskUsesWorktree(project, task)) return folder;
+	return folder.startsWith(`${OPS_DIR}/`) ? folder : null;
+}
+
+/**
+ * A gitless project has no pull request or merge watch to land a task's own
+ * branch, so tearing its worktree down keeps any commits found nowhere else.
+ */
+function keepsUniqueBranch(project: Project): boolean {
+	return !hasGitWorkflow(project);
+}
+
 function derivedPreparationPath(project: Project, task: Task): string {
-	if (project.kind === "virtual") {
-		return task.opsWorkDir?.trim() || git.virtualWorkDir(project, task);
-	}
-	return `${git.taskDir(project, task)}/worktree`;
+	return folderWorkDir(project, task) ?? `${git.taskDir(project, task)}/worktree`;
 }
 
 /**
@@ -346,9 +367,9 @@ function derivedPreparationPath(project: Project, task: Task): string {
  * agent starts — by the time anyone reads the log, the agent has already run
  * without the file (issue #1728).
  */
-async function runCowClones(project: Project, task: Task, worktreePath: string): Promise<void> {
+async function runCowClones(project: Project, task: Task, worktreePath: string, sourceRoot = project.path): Promise<void> {
 	const results = project.clonePaths?.length
-		? await clonePaths(project.path, worktreePath, project.clonePaths)
+		? await clonePaths(sourceRoot, worktreePath, project.clonePaths)
 		: [];
 	const failures: CloneFailure[] = results
 		.filter((r) => r.error)
@@ -424,25 +445,46 @@ async function prepareTask(
 				assertLaunchAgentsInstalled([{ agentId: launch.agentId, configId: launch.configId }])
 			));
 		}
-		if (project.kind === "virtual") {
-			const workDir = task.opsWorkDir?.trim() || git.virtualWorkDir(project, task);
-			await preparationStep(task, effect.runId, "creating-worktree", "createOpsWorkDir", () => (
-				mkdir(workDir, { recursive: true })
+		// Operations tasks and git projects with the workflow off run in a folder, not a fresh worktree.
+		const workDir = folderWorkDir(project, task);
+		if (workDir) {
+			const opsWorktree = project.kind === "virtual" && isOpsWorktreeTask(task)
+				? await preparationStep(task, effect.runId, "creating-worktree", "createOpsWorktree", () => (
+					git.createOpsWorktree(task.attachedRepo!, task, workDir, task.baseBranch)
+				))
+				: null;
+			if (!opsWorktree) {
+				await preparationStep(task, effect.runId, "creating-worktree", "createOpsWorkDir", () => (
+					mkdir(workDir, { recursive: true })
+				));
+			}
+			const launchProject = await preparationStep(task, effect.runId, "resolving-config", "resolveLaunchProject", () => (
+				resolveLaunchProject(project, task, workDir)
 			));
+			if (opsWorktree) {
+				if (launchProject.sparseCheckoutEnabled && launchProject.sparseCheckoutPaths?.length) {
+					await preparationStep(task, effect.runId, "applying-sparse-checkout", "applySparseCheckout", () => (
+						git.applySparseCheckout(workDir, launchProject.sparseCheckoutPaths!)
+					));
+				}
+				await preparationStep(task, effect.runId, "cloning-shared-paths", "runCowClones", () => (
+					runCowClones(launchProject, task, workDir, task.attachedRepo!)
+				));
+			}
 			await preparationStep(task, effect.runId, "launching-pty", "launchTaskPty", async () => {
-				const reopen = effect.isReopen ? await reopenCodexLaunch(project, task, workDir, launch) : {};
+				const reopen = effect.isReopen ? await reopenCodexLaunch(launchProject, task, workDir, launch) : {};
 				await launchTaskPty(
-					project,
+					launchProject,
 					taskWithLaunchDescription(task, effect.isReopen),
 					workDir,
 					launch.agentId,
 					launch.configId,
 					true,
 					effect.isReopen && !reopen.shellNotice,
-					reopen,
+					{ ...(opsWorktree ? { branchName: opsWorktree.branchName } : {}), ...reopen },
 				);
 			});
-			return { worktreePath: workDir, branchName: null };
+			return { worktreePath: workDir, branchName: opsWorktree?.branchName ?? null };
 		}
 
 		const resolvedProject = await preparationStep(
@@ -615,13 +657,21 @@ export async function runCleanupScript(
 	transition: CleanupTransition,
 ): Promise<void> {
 	if (!task.worktreePath || !existsSync(task.worktreePath)) return;
-	const resolved = await resolveOperationalProjectConfig(project, task.worktreePath, { foreignCode: task.foreignCode });
+	// With the git workflow off the task ran in the user's own folder, which a
+	// cleanup script written for a throwaway worktree must never touch.
+	if (project.kind !== "virtual" && !taskUsesWorktree(project, task)) return;
+	// Only a worktree-mode task runs the repo's cleanup script (its setup ran). Any other Operations task
+	// may sit in the user's own checkout, where the repo's teardown is not ours to run.
+	const rootProject = rootProjectFor(project, task);
+	const resolved = project.kind === "virtual" && !isOpsWorktreeTask(task)
+		? project
+		: await resolveOperationalProjectConfig(rootProject, task.worktreePath, { foreignCode: task.foreignCode });
 	const script = resolved.cleanupScript?.trim() || 'echo "Task finished"';
 	const dialect = launchDialect();
 	const scriptPath = dev3TaskTempPath(task.id, `cleanup${dialect.scriptExtension}`);
 	const cleanupEnv = {
 		...(resolved.env ?? {}),
-		...buildCleanupScriptEnv(task, project, transition),
+		...buildCleanupScriptEnv(task, rootProject, transition),
 	};
 	await Bun.write(scriptPath, `${[...dialect.header(), script].join("\n")}\n`);
 	// The cleanup script is shown in a throwaway tmux session — POSIX-only.
@@ -648,10 +698,13 @@ export async function captureCompletedDiffStats(
 	project: Project,
 	task: Task,
 ): Promise<CompletedDiffStats | undefined> {
-	if (project.kind === "virtual" || !task.worktreePath) return undefined;
+	const opsWorktree = isOpsWorktreeTask(task);
+	if ((!taskUsesWorktree(project, task) && !opsWorktree) || !task.worktreePath) return undefined;
 	const baseBranch = task.baseBranch || project.defaultBaseBranch || "main";
 	try {
-		const ref = await git.resolveCompareRef(project.path, baseBranch);
+		const ref = opsWorktree
+			? await git.resolveReadOnlyCompareRef(task.attachedRepo!, baseBranch)
+			: await git.resolveCompareRef(project.path, baseBranch);
 		let stats = await git.getBranchDiffStats(task.worktreePath, ref);
 		if (ref !== baseBranch && stats.files === 0 && stats.insertions === 0 && stats.deletions === 0) {
 			const local = await git.getBranchDiffStats(task.worktreePath, baseBranch);
@@ -683,7 +736,7 @@ async function columnAgentConfig(
 	if (column.status === "review-by-ai" && column.customColumnId === null) {
 		// Project Settings saves this into the main checkout's .dev3 files, so a
 		// worktree-only read would launch a stale config (#1940).
-		const resolved = await resolveOperationalProjectConfig(project, task.worktreePath, { foreignCode: task.foreignCode });
+		const resolved = await resolveOperationalProjectConfig(rootProjectFor(project, task), task.worktreePath, { foreignCode: task.foreignCode });
 		if (resolved.builtinColumnAgents && !resolved.builtinColumnAgents["review-by-ai"]) return null;
 		const configured = resolved.builtinColumnAgents?.["review-by-ai"];
 		return {
@@ -1154,8 +1207,12 @@ export async function executeLifecycleEffect(
 			// Best-effort on purpose (no "abort" policy): a stubborn foreign process
 			// must not block a completion. Survivors are logged by the reaper.
 			await reapWorktreeProcesses(
-				ctx.sourceTask.worktreePath
-					?? (effect.allowDerivedPath ? derivedPreparationPath(ctx.project, ctx.sourceTask) : null),
+				taskOwnedFolder(
+					ctx.project,
+					ctx.sourceTask,
+					ctx.sourceTask.worktreePath
+						?? (effect.allowDerivedPath ? derivedPreparationPath(ctx.project, ctx.sourceTask) : null),
+				),
 				ctx.sourceTask.id.slice(0, 8),
 			);
 			return {};
@@ -1165,7 +1222,7 @@ export async function executeLifecycleEffect(
 				? derivedPreparationPath(ctx.project, ctx.sourceTask)
 				: ctx.sourceTask.worktreePath;
 			const target = worktreePath ? { ...ctx.sourceTask, worktreePath } : ctx.sourceTask;
-			if (effect.failureCleanup) await git.removeWorktree(ctx.project, target, { branchPolicy: "unique-kept" });
+			if (effect.failureCleanup || keepsUniqueBranch(ctx.project)) await git.removeWorktree(ctx.project, target, { branchPolicy: "unique-kept" });
 			else await git.removeWorktree(ctx.project, target);
 			await forgetWorktreeTrust(worktreePath);
 			return {};
@@ -1174,14 +1231,23 @@ export async function executeLifecycleEffect(
 			{
 				const worktreePath = ctx.sourceTask.worktreePath
 					?? (effect.allowDerivedPath ? derivedPreparationPath(ctx.project, ctx.sourceTask) : null);
-				if (ctx.project.kind === "virtual") {
+				if (!taskUsesWorktree(ctx.project, ctx.sourceTask)) {
+					// Only a managed Operations folder is ever deleted; a chosen folder or
+					// the project folder itself belongs to the user.
 					if (worktreePath?.startsWith(`${OPS_DIR}/`)) {
-						await rm(worktreePath, { recursive: true, force: true });
+						// No recorded path: the dir may hold work from before a reset or a failed launch.
+						const unrecorded = isOpsWorktreeTask(ctx.sourceTask) && !ctx.sourceTask.worktreePath;
+						if (unrecorded && existsSync(`${worktreePath}/.git`) && await git.isWorktreeDirtyOrUnknown(worktreePath)) {
+							log.warn("Kept a worktree with uncommitted or unreadable state and no recorded path", { taskId: ctx.sourceTask.id.slice(0, 8), worktreePath });
+						} else {
+							await rm(worktreePath, { recursive: true, force: true });
+							if (isOpsWorktreeTask(ctx.sourceTask)) await git.pruneWorktrees(ctx.sourceTask.attachedRepo!);
+						}
 					}
 				} else {
-					await git.removeWorktree(ctx.project, worktreePath
-						? { ...ctx.sourceTask, worktreePath }
-						: ctx.sourceTask);
+					const target = worktreePath ? { ...ctx.sourceTask, worktreePath } : ctx.sourceTask;
+					if (keepsUniqueBranch(ctx.project)) await git.removeWorktree(ctx.project, target, { branchPolicy: "unique-kept" });
+					else await git.removeWorktree(ctx.project, target);
 				}
 				await forgetWorktreeTrust(worktreePath);
 			}
@@ -1215,7 +1281,7 @@ export async function executeLifecycleEffect(
 			ctx.stateTask = ctx.task;
 			// The run is over: no approval asked about it may land on the fresh card —
 			// a late "complete" would otherwise mark it Completed.
-			for (const kind of ["reset", "complete", "cancel", "launch"] as const) voidAgentRequest(kind, ctx.task.id);
+			voidAgentRequestsForTask(ctx.task.id);
 			const outcome = ctx.resetBranchOutcome ?? { deleted: [], kept: [] };
 			resetBranchOutcomes.set(ctx.task.id, outcome);
 			const keptNote = keptBranchesNote(outcome);
@@ -1230,6 +1296,7 @@ export async function executeLifecycleEffect(
 		}
 		case "deleteTaskRecord":
 			await data.deleteTask(ctx.project, ctx.task.id);
+			voidAgentRequestsForTask(ctx.task.id);
 			return {};
 		case "persistColumn": {
 			let updates: Partial<Task>;
@@ -1291,7 +1358,8 @@ export async function executeLifecycleEffect(
 			const taskUpdates: Partial<Task> = {
 				status: effect.status,
 				customColumnId: null,
-				...(ctx.project.kind === "virtual" ? {} : { worktreePath: null, branchName: null }),
+				// An Operations task keeps its folder path; nothing else of a finished task does.
+				...(ctx.project.kind === "virtual" && !isOpsWorktreeTask(ctx.task) ? {} : { worktreePath: null, branchName: null }),
 				...(ctx.completedDiffStats ? { completedDiffStats: ctx.completedDiffStats } : {}),
 				runtimeState: runtimeState({ phase: "idle" }),
 				// A finished task has nothing left to freeze; a leftover flag would
@@ -1304,9 +1372,9 @@ export async function executeLifecycleEffect(
 			const persisted = await data.updateTask(ctx.project, ctx.task.id, taskUpdates);
 			ctx.task = taskAfterPersistedUpdate(ctx.task, persisted, taskUpdates);
 			ctx.stateTask = ctx.task;
-			// Pending reset/extra-agent approvals belong to the run that just ended.
-			voidAgentRequest("reset", ctx.task.id);
-			voidAgentRequest("launch", ctx.task.id);
+			// Every pending approval belongs to the run that just ended — a completion
+			// dialog left open here would ask to complete a task that already is.
+			voidAgentRequestsForTask(ctx.task.id);
 			return {};
 		}
 		case "persistPreparationStage": {

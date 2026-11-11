@@ -6,8 +6,10 @@ import type { Project, Task, TaskStatus } from "../../shared/types";
 import { parseClaudeSessionStats } from "../../shared/session-stats";
 import {
 	attachTaskIdentity,
+	attributeManagedConfigDir,
 	buildClaudeManagedSettings,
 	findLatestCodexRollout,
+	forgetClaudeSessionDump,
 	readClaudeSessionDumps,
 	readClaudeSnapshot,
 	readCodexSnapshot,
@@ -35,6 +37,11 @@ describe("buildClaudeManagedSettings", () => {
 		const s = buildClaudeManagedSettings("/bin/dev3", true);
 		expect(s.skipDangerousModePermissionPrompt).toBe(true);
 		expect(s.statusLine).toEqual({ type: "command", command: '"/bin/dev3" statusline' });
+	});
+
+	it("adds the AWS SSO refresh only when asked", () => {
+		expect(buildClaudeManagedSettings("/bin/dev3", true)).not.toHaveProperty("awsAuthRefresh");
+		expect(buildClaudeManagedSettings("/bin/dev3", true, true).awsAuthRefresh).toBe("aws sso login");
 	});
 });
 
@@ -201,6 +208,17 @@ describe("readClaudeSessionDumps", () => {
 		expect(readClaudeSessionDumps(join(tmp, "missing"))).toEqual([]);
 	});
 
+	it("forgets one task's dump and leaves the others", () => {
+		const now = Date.now();
+		for (const id of ["task-a", "task-b"]) {
+			writeFileSync(join(tmp, `${id}.json`), JSON.stringify({ capturedAt: now, payload: payload(10) }));
+		}
+		forgetClaudeSessionDump("task-a", tmp);
+		forgetClaudeSessionDump("task-a", tmp);
+		forgetClaudeSessionDump("../task-b", tmp);
+		expect(readClaudeSessionDumps(tmp, now).map((s) => s.taskId)).toEqual(["task-b"]);
+	});
+
 	it("takes the billing login from the dump envelope", () => {
 		const now = Date.now();
 		writeFileSync(join(tmp, "managed.json"), JSON.stringify({ capturedAt: now - 3_000, accountId: "acc-1", payload: payload(10) }));
@@ -243,5 +261,20 @@ describe("attachTaskIdentity", () => {
 			},
 		});
 		expect(out.map((s) => s.taskId)).toEqual(["x"]);
+	});
+});
+
+describe("attributeManagedConfigDir", () => {
+	const dev3Home = "/u/.dev3.0";
+	const base = { source: "claude" as const, capturedAt: 1, windows: [], creditsBalance: null, monthlyCredits: null, planType: null };
+
+	it("turns a config-dir dump of a managed account's own dir into that account's reading", () => {
+		const snap = { ...base, accountId: null, configDir: `${dev3Home}/agent-accounts/claude/acc-1` };
+		expect(attributeManagedConfigDir(snap, dev3Home)).toEqual({ ...base, accountId: "acc-1" });
+	});
+
+	it("leaves a real project pin alone", () => {
+		const snap = { ...base, accountId: null, configDir: "/work/proj/.claude" };
+		expect(attributeManagedConfigDir(snap, dev3Home)).toBe(snap);
 	});
 });
