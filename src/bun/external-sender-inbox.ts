@@ -1,3 +1,4 @@
+import { automaticCleanupEnabled } from "./auto-cleanup-policy";
 /**
  * The reply inbox of an external sender: what tasks wrote back with
  * `dev3 message --to-sender <id>`.
@@ -157,7 +158,7 @@ export function postToSenderInbox(
 	now: Date = new Date(),
 ): SenderInboxItem {
 	const dir = senderInboxDir(senderId);
-	pruneSenderInbox(senderId, now);
+	if (automaticCleanupEnabled()) pruneSenderInbox(senderId, now);
 	const unacked = scanUnacked(dir).length;
 	if (unacked >= SENDER_INBOX_MAX_UNACKED) {
 		throw new Error(

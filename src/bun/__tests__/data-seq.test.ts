@@ -420,7 +420,8 @@ describe("tasks.json hourly backups", () => {
 		expect(readSavedTasks()[0].title).toBe("Second update");
 	});
 
-	it("keeps only the latest 72 hourly backups", async () => {
+	it("keeps only the latest 72 hourly backups when cleanup is explicitly enabled", async () => {
+		writeFileSync(`${TEST_HOME}/settings.json`, JSON.stringify({ autoCleanupTaskHistory: true }));
 		vi.useFakeTimers();
 
 		seedTasks([{ ...makeRawTask({ id: "a", title: "Task 0", description: "Task 0" }), seq: 1 }]);

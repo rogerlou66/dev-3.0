@@ -52,6 +52,7 @@ function makeRow(overrides: Partial<AgentMessageLogInput> = {}): AgentMessageLog
 }
 
 beforeEach(() => {
+	rmSync(`${home}/settings.json`, { force: true });
 	resetAgentMessageLogPruneState();
 	push.mockReset();
 	rmSync(messageLogDir(project), { recursive: true, force: true });
@@ -232,6 +233,12 @@ describe("hook delivery receipts", () => {
 });
 
 describe("retention", () => {
+	it("preserves expired messages by default when a new message arrives", () => {
+		appendAgentMessageLog(project, makeRow({ body: "ancient" }), new Date(2020, 0, 1));
+		resetAgentMessageLogPruneState();
+		appendAgentMessageLog(project, makeRow({ body: "today" }), new Date(2026, 7, 23));
+		expect(readAgentMessageLog(project).rows.map((row) => row.body)).toEqual(["today", "ancient"]);
+	});
 	it("deletes day-files past the window and keeps the boundary day", () => {
 		const now = new Date(2026, 7, 23, 12, 0, 0);
 		const dayMs = 24 * 60 * 60 * 1000;
@@ -250,6 +257,7 @@ describe("retention", () => {
 	});
 
 	it("prunes from the write path, once per day per project", () => {
+		writeFileSync(`${home}/settings.json`, JSON.stringify({ autoCleanupTaskHistory: true }));
 		const now = new Date(2026, 7, 23, 12, 0, 0);
 		const expired = new Date(now.getTime() - 400 * 24 * 60 * 60 * 1000);
 		appendAgentMessageLog(project, makeRow({ body: "ancient" }), expired);

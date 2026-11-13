@@ -40,7 +40,7 @@ function startClockJobs(): void {
 	startTaskKeepAliveScheduler();
 	// Daily `doctor --worktrees --prune-older-than 14d`. First check an hour after boot.
 	startWorktreeCleanupScheduler();
-	// Packs day logs older than three days into `.tgz`. First pass five minutes after boot.
+	// Packs day logs only when cleanup is opted in. First check five minutes after boot.
 	startLogArchiveScheduler();
 }
 

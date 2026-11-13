@@ -1,3 +1,4 @@
+import { automaticCleanupEnabled } from "./auto-cleanup-policy";
 /**
  * Hourly safety snapshots for every file of user state under ~/.dev3.0.
  *
@@ -218,6 +219,7 @@ export async function writeHourlySnapshot(
 	await mkdir(backupDir, { recursive: true });
 	await writeFile(backupFile, currentContent);
 
+	if (!automaticCleanupEnabled()) return currentContent;
 	const backupFiles = (await readdir(backupDir))
 		.filter((entry) => HOURLY_BACKUP_FILE_PATTERN.test(entry))
 		.sort();

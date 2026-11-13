@@ -49,6 +49,12 @@ function seedProjects(projects: Partial<Project>[]): void {
 }
 
 describe("daily projects.json backups", () => {
+	it("keeps every existing daily backup by default", async () => {
+		seedProjects([{ id: "p", name: "P", path: "/tmp/p" } as Project]);
+		for (let i = 1; i <= 9; i++) writeFileSync(`${TEST_HOME}/projects-2026-05-0${i}.json.bak`, "[]");
+		await backupProjectsDaily(new Date("2026-11-13T12:00:00Z"));
+		expect(listBackups()).toHaveLength(10);
+	});
 	it("writes a daily .bak with the pre-save content on first save of the day", async () => {
 		seedProjects([{ id: "old", name: "Old", path: "/tmp/old" } as Project]);
 
@@ -79,6 +85,7 @@ describe("daily projects.json backups", () => {
 	});
 
 	it("prunes backups older than 7 days, keeping the newest 7", async () => {
+		writeFileSync(`${TEST_HOME}/settings.json`, JSON.stringify({ autoCleanupTaskHistory: true }));
 		seedProjects([{ id: "old", name: "Old", path: "/tmp/old" } as Project]);
 		for (let i = 1; i <= 9; i++) {
 			writeFileSync(`${TEST_HOME}/projects-2026-05-0${i}.json.bak`, "[]");
@@ -125,6 +132,7 @@ describe("hourly projects.json backups", () => {
 	});
 
 	it("keeps one snapshot per hour and prunes beyond 72", async () => {
+		writeFileSync(`${TEST_HOME}/settings.json`, JSON.stringify({ autoCleanupTaskHistory: true }));
 		seedProjects([{ id: "a", name: "A", path: "/tmp/a" } as Project]);
 		const hour = new Date("2026-08-31T10:00:00.000Z");
 

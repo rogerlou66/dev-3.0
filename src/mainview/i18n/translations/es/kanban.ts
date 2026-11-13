@@ -22,6 +22,7 @@ const kanban = {
 	"kanban.launchAccountRemoved": "La cuenta que usaba esta tarea fue eliminada: se inició con la cuenta predeterminada.",
 	"kanban.launchAwsProfileMissing": "El perfil de AWS de esta tarea ya no figura en su agente, así que se inició con el entorno del proyecto. Restaura el nombre del perfil en Ajustes para volver a él.",
 	"kanban.awsProfilesChangedFromCli": "La CLI de dev3 cambió los perfiles de AWS de un agente, que deciden la cuenta de AWS de sus lanzamientos. Revísalos en Ajustes → Agentes.",
+	"kanban.badge.waitingForAnswer": "Esperando tu respuesta",
 	"kanban.taskPreparationFailed": "No se pudo preparar \"{taskTitle}\" — devuelta a Por hacer: {error}",
 	"task.launchFailed": "Error de inicio: {error}",
 	"workspaceCard.fullTitle": "Título de la tarea",

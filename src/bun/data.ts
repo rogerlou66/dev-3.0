@@ -1,3 +1,4 @@
+import { automaticCleanupEnabled } from "./auto-cleanup-policy";
 import { mkdir, readFile, readdir, stat, unlink, writeFile } from "node:fs/promises";
 import { storesInProject } from "../shared/project-storage";
 import { liveProjectDataDir, liveStorage } from "./project-storage-live";
@@ -287,6 +288,7 @@ export async function backupProjectsDaily(now: Date = new Date()): Promise<void>
 		log.info("Wrote daily projects backup", { file: backupFile });
 	}
 
+	if (!automaticCleanupEnabled()) return;
 	const backupFiles = (await readdir(DEV3_HOME))
 		.filter((entry) => PROJECTS_BACKUP_FILE_PATTERN.test(entry))
 		.sort();

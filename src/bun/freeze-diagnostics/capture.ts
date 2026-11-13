@@ -1,3 +1,4 @@
+import { automaticCleanupEnabled } from "../auto-cleanup-policy";
 import { execFile } from "node:child_process";
 import { appendFileSync, mkdirSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -29,8 +30,9 @@ export function createCaptureStore(directory: string, session: string) {
 	// Only this collector's files are eligible; ordinary app logs and user files stay out.
 	const files = readdirSync(directory).filter((name) => /^freeze-\d+-\d+\.((?:previous\.)?jsonl|\d+-(host|renderer-\d+)\.txt|\d+-pty\.json)$/.test(name));
 	const sessions = [...new Set(files.map((name) => name.split(".")[0]!))].sort().reverse();
+	const cleanupEnabled = automaticCleanupEnabled();
 	for (const name of files) {
-		if (sessions.indexOf(name.split(".")[0]!) >= 4) {
+		if (cleanupEnabled && sessions.indexOf(name.split(".")[0]!) >= 4) {
 			try { unlinkSync(join(directory, name)); } catch { /* best-effort retention */ }
 		}
 	}

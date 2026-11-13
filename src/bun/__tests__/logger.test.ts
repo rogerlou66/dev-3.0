@@ -1,5 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+const cleanup = vi.hoisted(() => vi.fn(() => false));
+vi.mock("../auto-cleanup-policy", () => ({ automaticCleanupEnabled: cleanup }));
+
 // Capture file writes without touching the real filesystem.
 const appendFileSync = vi.fn();
 const mkdirSync = vi.fn();
@@ -188,6 +191,26 @@ describe("diagnostic log retention", () => {
 	beforeEach(() => {
 		readdirSync.mockReset();
 		unlinkSync.mockReset();
+		cleanup.mockReturnValue(false);
+	});
+
+	it("does not scan or delete old files while logging when cleanup is disabled", () => {
+		vi.useFakeTimers();
+		vi.setSystemTime(new Date(2026, 6, 24));
+		setMinLevel("info");
+		createLogger("retention-test").info("keep history");
+		expect(readdirSync).not.toHaveBeenCalled();
+		expect(unlinkSync).not.toHaveBeenCalled();
+	});
+
+	it("scans for expired logs after an explicit cleanup opt-in", () => {
+		vi.useFakeTimers();
+		vi.setSystemTime(new Date(2026, 6, 25));
+		cleanup.mockReturnValue(true);
+		readdirSync.mockReturnValue([]);
+		setMinLevel("info");
+		createLogger("retention-test").info("apply opted-in retention");
+		expect(readdirSync).toHaveBeenCalled();
 	});
 
 	it("removes daily files older than the documented retention window", () => {

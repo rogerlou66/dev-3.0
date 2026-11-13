@@ -1,5 +1,6 @@
 import { archiveOldLogs } from "./log-archive";
 import { createLogger } from "./logger";
+import { automaticCleanupEnabled } from "./auto-cleanup-policy";
 
 const log = createLogger("log-archive");
 
@@ -11,7 +12,7 @@ let dailyTimer: ReturnType<typeof setInterval> | null = null;
 let running = false;
 
 async function runOnce(): Promise<void> {
-	if (running) return;
+	if (running || !automaticCleanupEnabled()) return;
 	running = true;
 	try {
 		const result = await archiveOldLogs();

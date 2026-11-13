@@ -1,3 +1,4 @@
+import { automaticCleanupEnabled } from "./auto-cleanup-policy";
 /**
  * Append-only log of every `dev3 notify` the app handled.
  *
@@ -102,7 +103,7 @@ function pruneIfNeeded(now: Date): void {
 	const today = dayStamp(now);
 	if (lastPrunedDay === today) return;
 	lastPrunedDay = today;
-	pruneNotificationLog(now);
+	if (automaticCleanupEnabled()) pruneNotificationLog(now);
 }
 
 /** Test seam: forget that today was already pruned. */

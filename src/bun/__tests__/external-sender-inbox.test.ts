@@ -58,6 +58,12 @@ afterEach(() => {
 });
 
 describe("post and wait", () => {
+	it("preserves expired sender replies by default when a new reply arrives", () => {
+		postToSenderInbox(SENDER, reply("old"), new Date(2020, 0, 1));
+		resetSenderInboxPruneState();
+		postToSenderInbox(SENDER, reply("new"), new Date(2026, 10, 13));
+		expect(existsSync(`${dir()}/2020-01-01.jsonl`)).toBe(true);
+	});
 	it("stores a reply under the colon-free slug, 0600, and hands it straight back", async () => {
 		const item = postToSenderInbox(SENDER, reply("hello", { inReplyTo: "m-1" }));
 		expect(dir()).toMatch(/external-senders\/openclaw__home__main$/);

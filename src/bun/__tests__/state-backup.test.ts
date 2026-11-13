@@ -328,6 +328,17 @@ describe("the collapse rule, per file, in both directions", () => {
 });
 
 describe("retention", () => {
+	beforeEach(() => write("settings.json", { autoCleanupTaskHistory: true }));
+
+	it("preserves older hourly snapshots when automatic cleanup is off", async () => {
+		write("settings.json", { autoCleanupTaskHistory: false });
+		write("spaces.json", spaces(4));
+		await snapshotProtectedState(HOUR_A);
+		const dir = `${TEST_HOME}/spaces-backups`;
+		for (let i = 0; i < 80; i++) writeFileSync(`${dir}/2026-05-${String(i % 28 + 1).padStart(2, "0")}T${String(i % 24).padStart(2, "0")}Z.json`, "{}");
+		await snapshotProtectedState(HOUR_B);
+		expect(listSlots("spaces")).toHaveLength(82);
+	});
 	it("evicts the oldest hour once the window is full, and never the good copy", async () => {
 		write("spaces.json", spaces(4));
 		await snapshotProtectedState(HOUR_A);

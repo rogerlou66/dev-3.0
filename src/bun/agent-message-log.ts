@@ -1,3 +1,4 @@
+import { automaticCleanupEnabled } from "./auto-cleanup-policy";
 /**
  * Append-only, per-project log of every message delivered into a task's agent.
  *
@@ -103,7 +104,7 @@ function pruneIfNeeded(project: Project, now: Date): void {
 	const today = dayStamp(now);
 	if (lastPrunedDay.get(project.id) === today) return;
 	lastPrunedDay.set(project.id, today);
-	pruneAgentMessageLog(project, now);
+	if (automaticCleanupEnabled()) pruneAgentMessageLog(project, now);
 }
 
 /** Test seam: forget which projects were pruned today. */

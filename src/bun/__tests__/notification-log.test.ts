@@ -43,6 +43,7 @@ function readDay(day: string): string[] {
 }
 
 beforeEach(() => {
+	rmSync(`${home}/settings.json`, { force: true });
 	resetNotificationLogPruneState();
 	rmSync(notificationLogDir(), { recursive: true, force: true });
 });
@@ -148,6 +149,7 @@ describe("notification log on disk", () => {
 	});
 
 	it("prunes once per day, not on every append", () => {
+		writeFileSync(`${home}/settings.json`, JSON.stringify({ autoCleanupTaskHistory: true }));
 		const day = new Date(2026, 8, 7, 8, 0);
 		mkdirSync(notificationLogDir(), { recursive: true });
 		appendFileSync(`${notificationLogDir()}/2020-01-01.jsonl`, "{}\n");
@@ -157,5 +159,12 @@ describe("notification log on disk", () => {
 		appendFileSync(`${notificationLogDir()}/2020-01-02.jsonl`, "{}\n");
 		appendNotificationLog(makeRow(), new Date(2026, 8, 7, 9, 0));
 		expect(readdirSync(notificationLogDir())).toContain("2020-01-02.jsonl");
+	});
+
+	it("preserves expired notification history by default when a new notification arrives", () => {
+		mkdirSync(notificationLogDir(), { recursive: true });
+		appendFileSync(`${notificationLogDir()}/2020-01-01.jsonl`, "{}\n");
+		appendNotificationLog(makeRow(), new Date(2026, 8, 7));
+		expect(readdirSync(notificationLogDir())).toContain("2020-01-01.jsonl");
 	});
 });

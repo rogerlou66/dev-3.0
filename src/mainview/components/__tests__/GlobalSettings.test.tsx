@@ -1044,13 +1044,13 @@ describe("GlobalSettings", () => {
 			await user.click(toggle);
 			expect(mockedApi.request.saveGlobalSettings).toHaveBeenLastCalledWith(expect.objectContaining({ experimentalTerminalBidi: false }));
 		});
-		it("defaults the daily task-file cleanup to off and persists explicit choices", async () => {
+		it("defaults automatic file and history cleanup to off and persists explicit choices", async () => {
 			setupMocks(mockAgents, { ...mockGlobalSettings });
 			const user = userEvent.setup();
 			renderGlobalSettings("system");
 			await waitForLoad();
 
-			const toggle = await screen.findByRole("switch", { name: "Clean up old task files" });
+			const toggle = await screen.findByRole("switch", { name: "Clean up old files and history" });
 			expect(toggle).toHaveAttribute("aria-checked", "false");
 
 			await user.click(toggle);

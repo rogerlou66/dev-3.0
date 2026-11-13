@@ -36,6 +36,7 @@ export const antigravityAdapter: AgentAdapter = {
 	command: "agy",
 	supportsResume: true,
 	supportsPreAssignedSessionId: false,
+	hooksReportPermissionWaits: false,
 	// Delivered as a SessionStart system message by `dev3 hook antigravity`, and
 	// as the `dev3` skill under ~/.gemini/config/skills for sessions dev3 did not start.
 	skillBody: GENERIC_SKILL_BODY,

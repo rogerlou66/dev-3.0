@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { mkdtempSync, readdirSync, statSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -20,9 +20,12 @@ import { wantsPtyOutput, type FreezeBeat, type PtyOutputRequest } from "../freez
 import { createPtyOutputRecorder, PTY_OUTPUT_PIN_AFTER_MS, ptyOutputRecorder } from "../freeze-diagnostics/pty-output";
 
 const logRoot = vi.hoisted(() => ({ path: "/unused" }));
+const cleanup = vi.hoisted(() => vi.fn(() => false));
+vi.mock("../auto-cleanup-policy", () => ({ automaticCleanupEnabled: cleanup }));
 vi.mock("../logger", () => ({ createLogger: () => ({ info: vi.fn(), warn: vi.fn() }), getLogPath: () => logRoot.path }));
 const beat: FreezeBeat = { clientId: "page-a", visible: true, sinceLastBeatMs: 2_000, hiddenSinceLastBeat: false, terminals: 1, frameErrorPanes: 0 };
 const directories: string[] = [];
+beforeEach(() => cleanup.mockReturnValue(false));
 afterEach(() => { for (const dir of directories.splice(0)) rmSync(dir, { recursive: true, force: true }); });
 function fixture() {
 	const monitor = createFreezeMonitor(0);
@@ -178,6 +181,7 @@ describe("opt-in local freeze diagnostics", () => {
 	});
 
 	it("retains five sessions and bounds files without touching unrelated logs", () => {
+		cleanup.mockReturnValue(true);
 		const dir = mkdtempSync(join(tmpdir(), "dev3-freeze-store-"));
 		directories.push(dir);
 		writeFileSync(join(dir, "keep.log"), "user content");
@@ -191,6 +195,7 @@ describe("opt-in local freeze diagnostics", () => {
 	});
 
 	it("rotates terminal-output dumps with the rest of their session", () => {
+		cleanup.mockReturnValue(true);
 		const dir = mkdtempSync(join(tmpdir(), "dev3-freeze-pty-rotate-"));
 		directories.push(dir);
 		for (let i = 1; i <= 6; i++) {
@@ -200,6 +205,13 @@ describe("opt-in local freeze diagnostics", () => {
 		expect(readdirSync(dir).filter((name) => name.endsWith("-pty.json")).sort()).toEqual(
 			[2, 3, 4, 5, 6].map((i) => `freeze-${i}-10.1-pty.json`),
 		);
+	});
+
+	it("preserves earlier diagnostic sessions when cleanup is disabled", () => {
+		const dir = mkdtempSync(join(tmpdir(), "dev3-freeze-preserve-"));
+		directories.push(dir);
+		for (let i = 1; i <= 6; i++) createCaptureStore(dir, `freeze-${i}-10`).log({ event: "started" });
+		expect(readdirSync(dir).filter((name) => name.endsWith("jsonl"))).toHaveLength(6);
 	});
 });
 

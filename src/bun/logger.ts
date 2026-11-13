@@ -1,6 +1,7 @@
 import { appendFileSync, mkdirSync, readdirSync, unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { DEV3_HOME } from "./paths";
+import { automaticCleanupEnabled } from "./auto-cleanup-policy";
 
 type LogLevel = "debug" | "info" | "warn" | "error";
 
@@ -326,6 +327,7 @@ function pruneLogFilesIfNeeded(): void {
 	const today = dateStr();
 	if (lastPrunedLogDate === today) return;
 	lastPrunedLogDate = today;
+	if (!automaticCleanupEnabled()) return;
 	try {
 		pruneLogFiles();
 	} catch {
