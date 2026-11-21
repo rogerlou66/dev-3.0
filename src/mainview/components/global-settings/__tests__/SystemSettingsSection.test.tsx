@@ -28,6 +28,8 @@ function renderSection(settings: Partial<GlobalSettings> = {}) {
 				onResourceLevelsChange={onResourceLevelsChange}
 				onConfirmBeforeQuitToggle={vi.fn()}
 				onAutoCleanupTaskHistoryToggle={onAutoCleanupTaskHistoryToggle}
+				onLogRetentionChange={vi.fn()}
+				hostSettingsLoaded
 			/>
 		</I18nProvider>
 	);

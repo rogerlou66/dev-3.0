@@ -76,7 +76,7 @@ in-app opt-out switch. Upstream merges must preserve the removal.
 Do not add a telemetry channel or analytics event as part of an upstream feature. Keep its local
 behavior and remove its tracking integration, with regression coverage for any new outbound path.
 
-Automatic task-file cleanup is opt-in in this fork. Keep `autoCleanupTaskHistory` disabled unless explicitly set to `true`, including the loader, scheduler and settings UI.
+Automatic file/history cleanup is opt-in in this fork. Keep `autoCleanupTaskHistory` disabled unless explicitly set to `true`, including loaders, schedulers and settings UI; retention-day settings alone do not authorize automatic deletion. Idle-task hibernation is also opt-in: missing, malformed or zero `autoHibernateMinutes` disables suggestions and countdowns in desktop, headless and renderer paths.
 
 **This section governs egress dev-3.0 chooses the destination for.** Data sent somewhere the
 *user* configured — a notification hook, a webhook, a push subscription — is their own data going
@@ -195,7 +195,7 @@ Before `dev3 pr create` (it pushes) or any push of a PR branch, rebase on the li
 
 **Path:** `change-logs/YYYY/MM/DD/<type>-[<NN>-]<short-slug>.md` — type prefixes: `feature-`, `fix-`, `refactor-`, `docs-`, `chore-`.
 
-**The `YYYY/MM/DD` is the expected PR merge date, not the start date.** If the task spans days, move (rename) the entry before opening/merging the PR so it matches the actual merge day (with auto-merge, normally the day you open the PR) — the changelog UI groups by ship date.
+**The `YYYY/MM/DD` is the day you write the entry — never move it afterwards.** Nobody can predict when a PR merges (least of all an external contributor facing several review rounds), and the release a change ships in is computed from git between `v*` tags (`scripts/release-window.ts`), so the path date only groups entries on the Changelog screen. Reviewers must not ask for the date to be changed.
 
 **Content:** plain text, 1-3 sentences, no frontmatter/headers, one paragraph max.
 

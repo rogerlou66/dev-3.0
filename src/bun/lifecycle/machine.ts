@@ -413,6 +413,8 @@ function moveTransition(
 				effects.push(effect({ type: "removeWorktree", allowDerivedPath }, "abort", teardownFailed));
 			} else if (state.facts.opsWorktree) {
 				effects.push(effect({ type: "removeTaskWorkspace", allowDerivedPath: true }, "abort", teardownFailed));
+			} else if (state.facts.attachedRepoInFolder) {
+				effects.push(effect({ type: "removeAttachedWorktree", approvedAttachedRepo: event.approvedAttachedRepo ?? null }));
 			}
 		} else if (!skipCleanup && state.facts.opsWorktree) {
 			// After a reset or a failed preparation the path is gone from the record, but the worktree may not be.
@@ -478,6 +480,7 @@ function resetTransition(
 	const consentHolds = taskResetConsentMatches({
 		worktreePath: state.facts.worktreePath ?? null,
 		lifecycleStartedAt: state.facts.lifecycleStartedAt ?? null,
+		attachedRepo: state.facts.attachedRepo ?? null,
 	}, event.consent);
 	if (!needsReset || !consentHolds) {
 		return { next: state, effects: [effect({ type: "reject", message: RESET_CONSENT_STALE_ERROR }, "abort")] };
@@ -506,7 +509,9 @@ function resetTransition(
 				// An owned Operations worktree goes like a git one; its branch is kept.
 				: state.facts.opsWorktree
 					? [effect({ type: "removeTaskWorkspace" }, "abort", failed)]
-					: []),
+					: state.facts.attachedRepoInFolder
+						? [effect({ type: "removeAttachedWorktree", approvedAttachedRepo: event.consent.approvedAttachedRepo })]
+						: []),
 			effect({ type: "persistResetTask", consent: event.consent }, "abort", failed),
 			effect({ type: "push", message: "taskUpdated", view: "current" }),
 			effect({ type: "notifyStatusChange", from: status, to: "todo" }),
@@ -595,7 +600,10 @@ function bootTransition(
 				? [effect({ type: "removeWorktree", allowDerivedPath: true }, "abort", teardownFailed)]
 				: state.facts.opsWorktree
 					? [effect({ type: "removeTaskWorkspace", allowDerivedPath: true }, "abort", teardownFailed)]
-					: []),
+					: state.facts.attachedRepoInFolder
+						// Boot recovery has no approval to show: only an already-removed worktree is settled.
+						? [effect({ type: "removeAttachedWorktree", approvedAttachedRepo: null })]
+						: []),
 			effect({ type: "persistTerminalTask", status: terminalStatus }, "abort"),
 			effect({ type: "push", message: "taskUpdated", view: "current" }),
 		],
@@ -674,10 +682,8 @@ export function transition(state: LifecycleState, event: LifecycleEvent): Transi
 					// touch the worktree until the task's terminal tree is confirmed gone.
 					effect({ type: "destroyTaskPty" }, "abort"),
 					effect({ type: "killDevServer" }),
-					// Hibernation exists to reclaim memory: a detached agent daemon
-					// (watcher, headless browser, MCP server) squatting the worktree
-					// defeats the entire point. The worktree itself survives.
-					effect({ type: "reapWorktreeProcesses" }),
+					// Only manual confirmation authorizes killing unrelated cwd holders.
+					...(event.inactivity ? [] : [effect({ type: "reapWorktreeProcesses" })]),
 					effect({ type: "releasePorts" }),
 					effect({ type: "persistRuntime", runtime, taskPatch: { hibernated: true } }, "abort"),
 					effect({ type: "push", message: "taskUpdated", view: "current" }),
@@ -736,7 +742,11 @@ export function transition(state: LifecycleState, event: LifecycleEvent): Transi
 			} else if (state.facts.opsWorktree) {
 				effects.push(effect({ type: "removeTaskWorkspace", allowDerivedPath: true }));
 			}
-			effects.push(effect({ type: "deleteTaskRecord" }, "abort"));
+			effects.push(
+				effect({ type: "deleteTaskRecord" }, "abort"),
+				// Without it a deleted task lingers in every list the deleting view does not own.
+				effect({ type: "push", message: "taskRemoved" }),
+			);
 			return { next: state, effects };
 		}
 		case "preparationStageChanged": {

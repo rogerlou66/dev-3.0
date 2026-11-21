@@ -5,7 +5,7 @@ import { confirmTaskCompletion } from "./confirmTaskCompletion";
 import { confirmTaskReset } from "./confirmTaskReset";
 import { playTaskCompletionSound } from "../task-sounds";
 import { isNeedsYouSoundStatus } from "../../shared/task-sound-statuses";
-import { ACTIVE_STATUSES, taskNeedsReset, type Task, type Project, type TaskStatus } from "../../shared/types";
+import { ACTIVE_STATUSES, isAttachedRepoInTaskFolder, taskNeedsReset, type Task, type Project, type TaskStatus } from "../../shared/types";
 
 /**
  * Starting a To Do card is a launch (agent + variant picker), never a bare column
@@ -196,9 +196,17 @@ export async function moveTaskToStatus({
 		return requestTaskLaunch({ task, project, targetStatus: newStatus, dispatch, t, onOpenTask });
 	}
 
+	// The repo whose unsaved-work check succeeded: the server removes a worktree in the task folder only if it is still this one.
+	let approvedAttachedRepo: string | null | undefined;
 	if (confirm && terminal && (task.worktreePath || alwaysConfirm)) {
-		const proceed = await confirmTaskCompletion(task, project, newStatus, t, onOpenTask, { alwaysConfirm, anchor });
+		let checkedAttachedRepo: string | null = null;
+		const proceed = await confirmTaskCompletion(task, project, newStatus, t, onOpenTask, {
+			alwaysConfirm,
+			anchor,
+			onAttachedRepoChecked: (repo) => { checkedAttachedRepo = repo; },
+		});
 		if (!proceed) return false;
+		if (isAttachedRepoInTaskFolder(task)) approvedAttachedRepo = checkedAttachedRepo;
 	}
 
 	// Optimistic update mirroring the server's end-state so the card doesn't
@@ -235,10 +243,10 @@ export async function moveTaskToStatus({
 	try {
 		let updated: Task;
 		try {
-			updated = await api.request.moveTask({ taskId: task.id, projectId: project.id, newStatus, clientPlayedSound, ...unblock });
+			updated = await api.request.moveTask({ taskId: task.id, projectId: project.id, newStatus, clientPlayedSound, approvedAttachedRepo, ...unblock });
 		} catch {
 			// Environment is likely broken (missing worktree, etc.) — force it through.
-			updated = await api.request.moveTask({ taskId: task.id, projectId: project.id, newStatus, force: true, clientPlayedSound, ...unblock });
+			updated = await api.request.moveTask({ taskId: task.id, projectId: project.id, newStatus, force: true, clientPlayedSound, approvedAttachedRepo, ...unblock });
 		}
 		dispatch({ type: "updateTask", task: updated });
 		onSuccess?.();
