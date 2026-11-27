@@ -63,7 +63,7 @@ const CASES: { [D in DestinationId]: Case<D> } = {
 		props: (spy) => ({ projectId: null, focus: { taskId: "t1", projectId: "p1" }, onOpenTask: spy("onOpenTask") }),
 	},
 	dashboard: {
-		data: { projects: [{ id: "p1", name: "dev-3.0" }], bellCounts: [["t1", 2]], digitsFollowSpaces: true },
+		data: { projects: [{ id: "p1", name: "dev-3.0" }], bellCounts: [["t1", 2]], digitsFollowSpaces: true, workspaceBoardRequest: 0, headerSlot: null },
 		props: (spy) => ({
 			projects: [{ id: "p1", name: "dev-3.0" } as Project],
 			dispatch: spy("dispatch"),

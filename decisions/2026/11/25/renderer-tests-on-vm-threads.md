@@ -1,3 +1,5 @@
+Superseded on 2026-11-27 by `decisions/2026/11/27/bound-renderer-vm-test-memory.md`: the renderer VM pool now has an explicit recycling bound; the pool and realm-guard architecture remain.
+
 # Renderer and backend tests run on vm pools, guarded by a realm snapshot
 
 ## Context

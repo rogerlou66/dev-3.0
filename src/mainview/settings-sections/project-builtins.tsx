@@ -266,7 +266,7 @@ function BuiltinBoardTab() {
 }
 
 function BuiltinProjectConfigTab() {
-	const { project, t, projectId, projectConfig, setProjectConfig, savingProject, githubStatus, envTextError, setEnvTextError, configFileOverride, aiReviewAgentId, setAiReviewAgentId, aiReviewConfigId, setAiReviewConfigId, aiReviewPrompt, setAiReviewPrompt, availableAgents, reviewModePrompt, setReviewModePrompt, coordinatorPrompt, setCoordinatorPrompt, inheritedReviewModePrompt, inheritedCoordinatorPrompt, handleToggleUseRepoConfig, handleSaveProjectConfig, githubAccounts, activeGitHubAccount, selectedGitHubValue, selectedGitHubMissing, projectDirty, discardProjectConfig } = useProjectSettingsContext();
+	const { project, t, projectId, projectConfig, setProjectConfig, savingProject, githubStatus, envTextError, setEnvTextError, configFileOverride, aiReviewAgentId, setAiReviewAgentId, aiReviewConfigId, setAiReviewConfigId, aiReviewPrompt, setAiReviewPrompt, availableAgents, reviewModePrompt, setReviewModePrompt, coordinatorPrompt, setCoordinatorPrompt, prReviewPrompt, setPrReviewPrompt, inheritedReviewModePrompt, inheritedCoordinatorPrompt, handleToggleUseRepoConfig, handleSaveProjectConfig, githubAccounts, activeGitHubAccount, selectedGitHubValue, selectedGitHubMissing, projectDirty, discardProjectConfig } = useProjectSettingsContext();
 	useSectionDirty({ dirty: projectDirty, saving: savingProject, blocked: envTextError, save: handleSaveProjectConfig, discard: discardProjectConfig });
 	return (
 		<>
@@ -438,7 +438,32 @@ function BuiltinProjectConfigTab() {
 						</div>
 					</div>
 
-					{/* Review toggle prompt (create-task popup) */}
+												{/* PR Review prompt (typed into the task's own session) */}
+							<div className="space-y-4">
+								<div>
+									<label htmlFor="project-pr-review-prompt" className="block text-fg text-sm font-semibold mb-1">
+										{t("projectSettings.prReviewPrompt")}
+									</label>
+									<p className="text-fg-3 text-sm">
+										{t("projectSettings.prReviewPromptDesc")}
+									</p>
+								</div>
+								<div className="pl-1">
+									<textarea
+										id="project-pr-review-prompt"
+										value={prReviewPrompt}
+										onChange={(e) => setPrReviewPrompt(e.target.value)}
+										rows={5}
+										placeholder={t("projectSettings.prReviewPromptPlaceholder")}
+										autoCapitalize="off"
+										autoCorrect="off"
+										spellCheck={false}
+										className="w-full px-4 py-3 bg-raised border border-edge rounded-xl text-fg text-sm font-mono placeholder-fg-muted outline-none focus:border-accent/40 transition-colors resize-y"
+									/>
+								</div>
+							</div>
+
+{/* Review toggle prompt (create-task popup) */}
 					<div className="space-y-4">
 						<div>
 							<span className="block text-fg text-sm font-semibold mb-1">

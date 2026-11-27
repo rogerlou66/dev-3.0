@@ -974,7 +974,7 @@ describe("GlobalHeader — project terminal button", () => {
 		expect(screen.queryByRole("menu")).not.toBeInTheDocument();
 		window.removeEventListener("menu:open-quick-shell", handler);
 
-		await user.click(screen.getByLabelText("Repo: terminal and files (\u2318`)"));
+		await user.click(screen.getByLabelText(projectTerminalLabel()));
 		expect(navigate).toHaveBeenCalledWith({
 			screen: "project-terminal",
 			projectId: "p1",
@@ -985,7 +985,7 @@ describe("GlobalHeader — project terminal button", () => {
 		const user = userEvent.setup();
 		const navigate = vi.fn();
 		renderHeader({ screen: "project-terminal", projectId: "p1" }, [project1, project2], navigate);
-		const btn = screen.getByLabelText("Repo: terminal and files (\u2318`)");
+		const btn = screen.getByLabelText(projectTerminalLabel());
 		expect(btn.className).toContain("text-accent");
 		await user.click(btn);
 		expect(navigate).toHaveBeenCalledWith({
@@ -1298,7 +1298,7 @@ describe("GlobalHeader — narrow viewport action sheet", () => {
 		renderHeader({ screen: "project", projectId: "p1" }, [project1, project2], navigate);
 		expect(screen.getByLabelText("More")).toBeInTheDocument();
 		// Inline simple-action buttons and the stateful widgets are gone (folded into the sheet).
-		expect(screen.queryByLabelText("Repo: terminal and files (⌘`)")).not.toBeInTheDocument();
+		expect(screen.queryByLabelText(projectTerminalLabel())).not.toBeInTheDocument();
 		expect(screen.queryByTestId("git-pull-button")).not.toBeInTheDocument();
 		expect(screen.queryByTitle("tmux Sessions")).not.toBeInTheDocument();
 

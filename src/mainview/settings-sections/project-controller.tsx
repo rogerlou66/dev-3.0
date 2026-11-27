@@ -216,6 +216,8 @@ export function useProjectSettingsController({
 	const initialReviewModePromptRef = useRef(project?.reviewModePrompt ?? "");
 	const [coordinatorPrompt, setCoordinatorPrompt] = useState(project?.coordinatorPrompt ?? "");
 	const initialCoordinatorPromptRef = useRef(project?.coordinatorPrompt ?? "");
+	const [prReviewPrompt, setPrReviewPrompt] = useState(project?.prReviewPrompt ?? "");
+	const initialPrReviewPromptRef = useRef(project?.prReviewPrompt ?? "");
 	const [globalCoordinatorPrompt, setGlobalCoordinatorPrompt] = useState<string | undefined>(undefined);
 	const [globalReviewModePrompt, setGlobalReviewModePrompt] = useState<string | undefined>(undefined);
 	const inheritedReviewModePrompt = resolvePresetPrompt(undefined, globalReviewModePrompt, DEFAULT_PR_REVIEW_PROMPT);
@@ -352,8 +354,9 @@ export function useProjectSettingsController({
 
 	const isReviewModePromptDirty = useCallback(
 		() => reviewModePrompt.trim() !== initialReviewModePromptRef.current.trim()
-			|| coordinatorPrompt.trim() !== initialCoordinatorPromptRef.current.trim(),
-		[reviewModePrompt, coordinatorPrompt],
+			|| coordinatorPrompt.trim() !== initialCoordinatorPromptRef.current.trim()
+			|| prReviewPrompt.trim() !== initialPrReviewPromptRef.current.trim(),
+		[reviewModePrompt, coordinatorPrompt, prReviewPrompt],
 	);
 
 	const isAiReviewDirty = useCallback(() => {
@@ -690,6 +693,7 @@ export function useProjectSettingsController({
 				...toSave,
 				reviewModePrompt: reviewModePrompt.trim() ? reviewModePrompt : "",
 				coordinatorPrompt: coordinatorPrompt.trim() ? coordinatorPrompt : "",
+				prReviewPrompt: prReviewPrompt.trim() ? prReviewPrompt : "",
 			});
 			dispatch({ type: "updateProject", project: updated });
 			loadedProjectConfig.current = toSave;
@@ -697,6 +701,7 @@ export function useProjectSettingsController({
 			initialAiReviewRef.current = { agentId: aiReviewAgentId, configId: aiReviewConfigId, prompt: aiReviewPrompt };
 			initialReviewModePromptRef.current = reviewModePrompt;
 			initialCoordinatorPromptRef.current = coordinatorPrompt;
+			initialPrReviewPromptRef.current = prReviewPrompt;
 		} catch (err) {
 			toast.error(t("projectSettings.failedSave", { error: String(err) }), { projectId });
 		}
@@ -761,6 +766,7 @@ export function useProjectSettingsController({
 		setAiReviewAgentId(initial.agentId);
 		setAiReviewConfigId(initial.configId);
 		setAiReviewPrompt(initial.prompt);
+		setPrReviewPrompt(initialPrReviewPromptRef.current);
 	}
 
 	function discardWorktreeConfig() {
@@ -840,6 +846,8 @@ export function useProjectSettingsController({
 		setReviewModePrompt,
 		initialReviewModePromptRef,
 		coordinatorPrompt,
+		prReviewPrompt,
+		setPrReviewPrompt,
 		setCoordinatorPrompt,
 		initialCoordinatorPromptRef,
 		globalCoordinatorPrompt,

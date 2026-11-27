@@ -742,7 +742,7 @@ describe("TaskImageViewer video review", () => {
 	beforeEach(() => {
 		(mockedApi.request.getSharedMediaUrl as ReturnType<typeof vi.fn>).mockResolvedValue({ url: "http://127.0.0.1:4242/shared-media/tok", path: "/shared-media/tok" });
 		for (const name of ["addReviewComment", "updateReviewComment", "deleteReviewComment", "markReviewCommentsSent", "reopenReviewComment", "sendAgentMessageNow"]) {
-			reviewApi()[name] = vi.fn().mockResolvedValue({ spilledPath: null });
+			reviewApi()[name] = vi.fn().mockResolvedValue({ status: "delivered", spilledPath: null });
 		}
 	});
 
