@@ -416,7 +416,7 @@ const settings = {
 	"settings.confirmBeforeQuit": "Confirmar antes de salir",
 	"settings.confirmBeforeQuitDesc": "Mostrar el diálogo de confirmación antes de cerrar dev-3.0.",
 	"settings.autoCleanupTaskHistory": "Limpiar archivos e historial antiguos",
-	"settings.autoCleanupTaskHistoryDesc": "Desactivado por defecto. Al activarlo, archiva y borra logs antiguos de la app, recorta el historial de notificaciones y mensajes de agentes y rota las copias de seguridad del estado. La limpieza diaria borra diffs, logs y worktrees sobrantes a los 14 días (60 para ramas sin fusionar, conservando la rama), imágenes y vídeos de 5 MB o más a los 60 días y ZIP de artefactos guardados a los 30. Conserva las tareas abiertas.",
+	"settings.autoCleanupTaskHistoryDesc": "Desactivado por defecto. Al activarlo, archiva y borra logs antiguos de la app, recorta el historial de mensajes y notificaciones y rota las copias de seguridad. Los archivos de tareas siguen la regla de 14 días (60 para ramas sin fusionar, conservando la rama). Las tareas cerradas conservan los 15 clips más recientes sin fijar de 15 MB o más, luego 3 a los 7 días y 1 a los 30; los medios grandes sin fijar caducan a los 60 días y los ZIP de artefactos a los 30. Las tareas abiertas y los medios conservados están protegidos.",
 	"settings.logRetention": "Historial de mensajes y notificaciones",
 	"settings.logRetentionDesc": "Cuánto tiempo conserva dev3 el registro de mensajes de los agentes y el de notificaciones. Los días más antiguos se eliminan.",
 	"settings.logRetentionOption_one": "{count} día",

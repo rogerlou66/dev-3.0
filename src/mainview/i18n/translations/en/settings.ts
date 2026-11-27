@@ -416,7 +416,7 @@ const settings = {
 	"settings.confirmBeforeQuit": "Confirm before quitting",
 	"settings.confirmBeforeQuitDesc": "Show the quit confirmation dialog before closing dev-3.0.",
 	"settings.autoCleanupTaskHistory": "Clean up old files and history",
-	"settings.autoCleanupTaskHistoryDesc": "Off by default. When enabled, automatically archive and delete old app logs, trim notification and agent-message history, and rotate state backups. Daily task cleanup removes diffs, logs and leftover worktrees after 14 days (60 days for unmerged branches, keeping the branch), images and videos of 5 MB or more after 60 days, and stored artifact ZIPs after 30. Open tasks are kept.",
+	"settings.autoCleanupTaskHistoryDesc": "Off by default. When enabled, archive and delete old app logs, trim message and notification history, and rotate backups. Task files follow the 14-day rule (60 days for unmerged branches, keeping the branch). Closed tasks keep the newest 15 unpinned clips of 15 MB or more, then 3 after 7 days and 1 after 30 days; unpinned large media expires after 60 days and stored artifact ZIPs after 30. Open tasks and kept media are protected.",
 	"settings.logRetention": "Message and notification history",
 	"settings.logRetentionDesc": "How long dev3 keeps the agent message log and the notification log. Older days are deleted.",
 	"settings.logRetentionOption_one": "{count} day",
