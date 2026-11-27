@@ -290,11 +290,11 @@ describe("FolderPickerHost file mode", () => {
 		const picked = openFilePicker({ initialPath: "/opt/homebrew/bin" });
 		await screen.findByTestId("folder-picker-backdrop");
 
-		expect(mockedApi.request.listDirectory).toHaveBeenCalledWith({
+		await waitFor(() => expect(mockedApi.request.listDirectory).toHaveBeenCalledWith({
 			path: "/opt/homebrew/bin",
 			includeFiles: true,
 			showHidden: true,
-		});
+		}));
 
 		await user.click(await screen.findByText("claude"));
 		await waitFor(() => expect(screen.getByText("Select")).not.toBeDisabled());
