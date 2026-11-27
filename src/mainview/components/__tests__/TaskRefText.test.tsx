@@ -51,23 +51,23 @@ describe("TaskRefText", () => {
 		fireEvent.click(screen.getByRole("button", { name: /<seq:9>/ }));
 		await waitFor(() => expect(opened).toHaveBeenCalled());
 		expect(resolveTaskPrRef).toHaveBeenCalledWith({ ref: "seq:9", contextProjectId: "p-1" });
-		expect((opened.mock.calls[0][0] as CustomEvent).detail).toEqual({ kind: "task", taskId: "t-9", projectId: "p-2" });
+		expect((opened.mock.calls[0][0] as CustomEvent).detail).toEqual({ taskId: "t-9", projectId: "p-2", archived: false });
 		window.removeEventListener("rpc:openTaskNavigation", opened as EventListener);
 	});
 
 	it("opens a task that is not running as its board card, not an empty task view (#2347)", async () => {
 		const opened = vi.fn();
-		window.addEventListener("rpc:openDeepLink", opened as EventListener);
+		window.addEventListener("rpc:openTaskNavigation", opened as EventListener);
 		for (const status of ["todo", "completed", "cancelled"] as const) {
 			opened.mockClear();
 			resolveTaskPrRef.mockResolvedValue({ kind: "task", taskId: "t-9", projectId: "p-2", projectName: "x", seq: 9, title: "T", status });
 			const { unmount } = wrap(<TaskRefText text="filed <seq:9>" contextProjectId="p-1" />);
 			fireEvent.click(screen.getByRole("button", { name: /<seq:9>/ }));
 			await waitFor(() => expect(opened).toHaveBeenCalled());
-			expect((opened.mock.calls[0][0] as CustomEvent).detail).toEqual({ kind: "task", taskId: "t-9", projectId: "p-2", archived: true });
+			expect((opened.mock.calls[0][0] as CustomEvent).detail).toEqual({ taskId: "t-9", projectId: "p-2", archived: true });
 			unmount();
 		}
-		window.removeEventListener("rpc:openDeepLink", opened as EventListener);
+		window.removeEventListener("rpc:openTaskNavigation", opened as EventListener);
 	});
 
 	it("opens a PR on GitHub", async () => {
@@ -146,7 +146,7 @@ describe("hover previews", () => {
 		const opened = vi.fn();
 		window.addEventListener("rpc:openTaskNavigation", opened as EventListener);
 		fireEvent.click(screen.getByTestId("task-ref-preview-open"));
-		expect((opened.mock.calls[0][0] as CustomEvent).detail).toEqual({ kind: "task", taskId: "t-9", projectId: "p-1" });
+		expect((opened.mock.calls[0][0] as CustomEvent).detail).toEqual({ taskId: "t-9", projectId: "p-1", archived: false });
 		window.removeEventListener("rpc:openTaskNavigation", opened as EventListener);
 	});
 
