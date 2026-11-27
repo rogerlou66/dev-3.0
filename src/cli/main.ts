@@ -44,15 +44,18 @@ import { handleShowArtifact } from "./commands/show-artifact";
 import { handleLive } from "./commands/live";
 import { handleArtifactTemplate } from "./commands/artifact-template";
 import { handleInlineHtml } from "./commands/inline-html";
+import { handleAgyStatusLine } from "./commands/agy-statusline";
 import { handleStatusLine } from "./commands/statusline";
+import { handleAgyHook } from "./commands/agy-hook";
 import { handleCodexHook } from "./commands/codex-hook";
 import { handleCopilotHook } from "./commands/copilot-hook";
-import { handleAntigravityHook } from "./commands/antigravity-hook";
 import { handleCursorUsage } from "./commands/cursor-usage";
 import { handleExtensionHook } from "./commands/extension-hook";
 import { handleClaudePrompt } from "./commands/claude-prompt";
 import { handleClaudePreTool } from "./commands/claude-pre-tool";
 import { handleClaudePostTool } from "./commands/claude-post-tool";
+import { handleClaudePermission } from "./commands/claude-permission";
+import { handleClaudePostToolFailed } from "./commands/claude-post-tool-failed";
 import { handleClaudeTurnEnded } from "./commands/claude-turn-ended";
 import { handleClaudeClaim } from "./commands/claude-claim";
 import { handleClaudeSessionStart, handleNoteRecent } from "./commands/recent-notes";
@@ -303,16 +306,36 @@ async function main(): Promise<void> {
 	if (command === "install-hooks") {
 		return await handleInstallHooks({ removeCursor: args.flags["remove-cursor"] === "true" });
 	}
+	if (command === "statusline" && subcommand === "agy") {
+		// Internal: Antigravity's statusLine (see commands/agy-statusline.ts). Prints
+		// nothing and always exits 0, so it can never disturb agy's own status line.
+		return await handleAgyStatusLine(
+			await Bun.stdin.text(),
+			{ noLimits: args.flags["no-limits"] === "true" },
+			socketPath || context?.socketPath || null,
+			context,
+		);
+	}
 	if (command === "statusline") {
 		// Internal: Claude Code statusLine wrapper (see commands/statusline.ts).
 		// Reads stdin, dumps rate limits, delegates to the user's original
 		// statusLine. Must work without the app running.
-		return await handleStatusLine();
+		return await handleStatusLine({ account: args.flags.account === "true" });
 	}
 	if (command === "hook" && subcommand === "codex") {
 		// Internal lifecycle adapter. It intentionally remains successful when
 		// the app is offline so a status-sync failure can never block Codex.
 		return await handleCodexHook(
+			await Bun.stdin.text(),
+			socketPath || context?.socketPath || null,
+			context,
+		);
+	}
+	if (command === "hook" && subcommand === "agy") {
+		// Internal lifecycle adapter. Answers SessionStart with the dev3 protocol and
+		// stays successful whatever happens, so agy is never blocked.
+		return await handleAgyHook(
+			rawArgs[2] ?? "",
 			await Bun.stdin.text(),
 			socketPath || context?.socketPath || null,
 			context,
@@ -339,9 +362,6 @@ async function main(): Promise<void> {
 			context,
 		);
 	}
-	if (command === "hook" && subcommand === "antigravity") {
-		return await handleAntigravityHook(args.flags.event, await Bun.stdin.text(), socketPath || context?.socketPath || null, context);
-	}
 	if (command === "hook" && subcommand === "claude-session-start") {
 		// Internal: Claude Code's SessionStart, answered with this task's recent
 		// notes as additionalContext. Always quiet and successful.
@@ -366,12 +386,20 @@ async function main(): Promise<void> {
 	if (command === "hook" && subcommand === "claude-pre-tool") {
 		return await handleClaudePreTool(await Bun.stdin.text(), socketPath || context?.socketPath || null, context);
 	}
+	if (command === "hook" && subcommand === "claude-permission") {
+		// A prompt is on screen: Has Questions, and nothing typed into that pane.
+		return await handleClaudePermission(await Bun.stdin.text(), socketPath || context?.socketPath || null, context);
+	}
 	if (command === "hook" && subcommand === "claude-post-tool") {
 		// Status move plus the hook mailbox, in one request per tool call.
 		return await handleClaudePostTool(await Bun.stdin.text(), socketPath || context?.socketPath || null, context);
 	}
+	if (command === "hook" && subcommand === "claude-post-tool-failed") {
+		// The failed call leaves the prompt ledger; nothing moves.
+		return await handleClaudePostToolFailed(await Bun.stdin.text(), socketPath || context?.socketPath || null, context);
+	}
 	if (command === "hook" && subcommand === "claude-turn-ended") {
-		return await handleClaudeTurnEnded(await Bun.stdin.text(), socketPath || context?.socketPath || null, context);
+		return await handleClaudeTurnEnded(await Bun.stdin.text(), socketPath || context?.socketPath || null, context, process.env, args.flags["stop-target"]);
 	}
 	if (command === "hook" && subcommand === "claude-claim") {
 		// Internal: Claude Code's PreToolUse on its edit tools in a shared folder.

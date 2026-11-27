@@ -9,6 +9,7 @@ import {
 	AGENT_MESSAGE_HOLD_IDLE_SECONDS,
 } from "../shared/agent-message-hold-timing";
 import {
+	AGY_SKILL_BODY,
 	ARTIFACT_AUTHORING_STEPS,
 	ARTIFACT_FORMAT_RULES,
 	CLAUDE_SKILL_BODY,
@@ -144,6 +145,26 @@ Then begin working. Do not move the task status on session start; the dev3 statu
 `;
 }
 
+/** The dev3 skill dev3 writes into an agy worktree's `.agents/skills/dev3/`. The bare `dev3`: a launcher's HOME makes `~/.dev3.0/bin` the wrong place, while PATH survives. */
+export function buildAgySkillContent(dialect: HookCliDialect = { cli: "dev3", posixShell: hookCliDialect().posixShell }): string {
+	return `---
+name: dev3
+description: "${COMPACT_SKILL_DESCRIPTION}"
+user-invocable: true
+---
+
+${AGY_SKILL_BODY}
+## On session start
+
+Run these two commands to learn about available CLI commands and your current task:
+
+- \`${dialect.cli} --help\` — learn all available CLI commands
+- \`${dialect.cli} current\` — see your current project, task, and status
+
+Then begin working. Do not move the task status on session start; the dev3 hooks loaded into this session already own that transition.
+`;
+}
+
 export function buildGenericSkillContent(dialect: HookCliDialect = hookCliDialect(), compact = false): string {
 	if (compact) return buildCompactSkillContent(dialect);
 	return `---
@@ -176,7 +197,6 @@ const OMP_SKILL_DIR = ".omp/agent/skills/dev3";
 const GENERIC_SKILL_DIRS = [
 	".cursor/skills/dev3",
 	".agents/skills/dev3",
-	".gemini/config/skills/dev3",
 	".opencode/skills/dev3",
 	".config/opencode/skills/dev3",
 ];
@@ -799,7 +819,7 @@ Where errors surface today — check all three, they do not overlap:
 - **Settings → Extensions** — the status chip and, for **Failed to load**, the error text under the row. The
   only place that always has a load failure.
 - **Browser console** (\`agent-browser console\`, not \`errors\`) — \`[extensions] <id> failed to load: …\` for a
-  load failure, and \`[board-views] view <id> crashed: …\` with a stack for a render crash.
+  load failure, and \`[slots] boardViews item <id> crashed: …\` with a stack for a render crash.
 - **The board** — a red notice when it shows Kanban instead of the picked view: "This board view failed to
   load…" for a render crash, "The <name> extension failed to load…" (with a **Manage views…** button) for a load
   failure.
@@ -816,8 +836,9 @@ There is no log file and no CLI for it yet.
 | **Failed to load**, a syntax or \`Failed to resolve module specifier\` error | Not a valid ES module, or an import other than \`react\` / \`react-dom\` / \`react/jsx-runtime\` / \`cordis\` | Bundle into one ESM file with those four external |
 | **Failed to load**, "registered an undeclared board view …"; the view vanished from the switcher, Kanban with "The <name> extension failed to load…" | Registered id ≠ \`<id>:<view id>\` from the manifest | Make them match; the saved view choice comes back once it loads |
 | **Failed to load**, "tried to register board view …, which another view already owns" | Id collides with a built-in or another extension | Use your own prefix |
-| **Failed to load**, "its plugin failed to start (see the console)" | \`apply\` threw | Read the console error above it |
-| Board shows Kanban with a red "This board view failed to load…" notice; Settings still says **Active** | The component threw while rendering; the choice of view is kept | \`[board-views] view … crashed:\` in the console has the stack |
+| **Failed to load**, "its plugin failed to start (see the console)" | \`apply\` threw while the extension loaded (a plugin injecting \`board\` starts later: next row) | The original error is not printed yet: wrap \`apply\`'s body in try/catch and \`console.error\` it |
+| **Active**, Kanban with no notice, the view missing from the switcher, nothing in the console | \`apply\` threw. With \`inject: ["board", ...]\` it runs only once a board opens, and that throw is not reported yet (known gap, tracked for the opening track) | Wrap \`apply\`'s body in try/catch and \`console.error\` it yourself while debugging |
+| Board shows Kanban with a red "This board view failed to load…" notice; Settings still says **Active** | The component threw while rendering; the choice of view is kept | \`[slots] boardViews item … crashed:\` in the console has the stack |
 | View missing from the switcher, status **Active** | Board is narrow and \`supportsNarrow\` is false, or the view is on another board type | Check \`formFactor\`, widen the window |
 | Status **Extensions off** | Kill switch off, or the app was launched with \`DEV3_EXTENSIONS=off\` | Turn on Settings → Extensions → "Third-party extensions" (desktop only) |
 | Rendered once, never updates | Not subscribed to \`board/changed\`, or cached \`tasks()\` | Use \`useBoard(ctx)\` and read in render |
@@ -1274,7 +1295,8 @@ Several agents at once is the normal case here. Variants (step 4) fan one brief 
 - **The same work, a different agent → hand the conversation over.** In the same **+ Agent** dialog, tick **Continue this task's conversation**: dev3 writes a retelling of the session so far — your prompts and the agent's replies verbatim, its tool calls reduced to what they did — next to the task's other files, and points the new agent at it. Start in Claude Code and finish in Codex, or the reverse, in the same worktree. It is a retelling, never a resume: agents cannot read each other's sessions, and the file says so on its first line. Offered only when the task has a parseable transcript; from a terminal the same text comes out of \`dev3 conversations handoff\`.
 - **Agents in different tasks can talk to each other.** \`dev3 message --task seq:N --subject "<about 6 words>" "text"\` types a message straight into another task's live agent. \`--subject\` is required (one line, 80 characters at most, rejected rather than shortened if longer): it is stored with the message and it is the line the agent-traffic view (\`⇧⌘M\`) shows for it, so say what happened (\`"<pr:1577> merged, main green"\`) and never who is speaking (\`"<seq:1722> -> Coordinator: ..."\` — the row already shows the pair). \`seq:N\` is the small number on its card. In prose, name a task \`<seq:N>\` (\`<seq:proj/N>\` on another project) and a PR \`<pr:N>\` — dev3 renders both as links. Sent from inside a worktree it arrives wrapped in a \`<dev3-ai-message>\` envelope carrying the sender's task, title, and the exact command that answers that one sending agent — so the receiving agent knows a colleague wrote it, not you, and can reply. When dev3 cannot prove which agent sent it (Windows, or \`dev3 message\` typed in a plain shell) the envelope says replies are unavailable instead, and the sender is told. Use it instead of relaying by hand: *"ask the agent on the API task to confirm the payload shape."* Without \`--agent\` it lands in the task's main agent, never a shell split and never whichever pane happens to be focused. To reach one agent of a task with several (an extra agent, the AI Review agent), \`dev3 pane list --task seq:N\` marks each agent pane with a handle and \`dev3 message --agent <handle>\` addresses that agent only — refused, never redirected, if it has exited or been replaced. A task on a different project needs \`--project <id>\` too: the command defaults to the sender's own board. A live variant group shares one seq, so \`seq:N\` alone is rejected as ambiguous there — add \`--variant <i>\` (the card's \`N-i\` suffix) instead of hunting for the UUID. Length is not your problem: a body too large to type into a terminal is written to a file automatically, and the envelope carries that path instead of the text — so send the whole thing rather than chopping it into parts. Every such message also raises a violet toast for the user naming both tasks and previewing the text, so cross-task traffic is visible work, not backchannel. Nothing is typed on arrival: the whole message waits for ~${AGENT_MESSAGE_HOLD_IDLE_SECONDS}s of quiet on that pane, waits ~${AGENT_MESSAGE_HOLD_HUMAN_IDLE_SECONDS}s if the user has been typing into that pane, and lands instantly when they press Enter — so a burst of messages from several peers lands as ONE turn instead of interrupting the receiver three times, nothing is ever mixed into a half-written human line, and a reply takes about ${AGENT_MESSAGE_HOLD_IDLE_SECONDS} seconds to start.
 - **A task an agent started already knows how to report back.** When a peer launches a task (\`dev3 task move --task seq:N --status in-progress\`, or \`dev3 task create --scratch --run\`), the child's first message tells it who started it, that its description is the brief, and — with no flag and no setup — to write progress and results as a file under its own task directory and message back only that path. Long bodies typed into a pane can lose their head; a path cannot. So a coordinator does **not** repeat that instruction by hand after every launch. Standing rules of its own go in a file it passes as \`--handoff-file <path>\`, appended under the default rather than replacing it.
-- **A message can also wait.** The same command with \`--in 30m\` / \`--at 14:00\` queues the text (the **Send later** button on the task's composer does it from the UI), and an agent can aim it at itself as a wake-up — *"check the deploy in an hour."*
+- **A message can also wait.** The same command with \`--in 30m\` / \`--at 14:00\` queues the text (the **Message agent** button on the task's composer does it from the UI), and an agent can aim it at itself as a wake-up — *"check the deploy in an hour."*
+- **A prompt you are not ready to send → draft it.** Write it in **Message agent** instead of the agent's input line: the text autosaves as the task's draft, so no peer message can submit it half-written. Pick **Not now** to keep it as a note (the default), **Now** to send it, or pick **When agent stops** and it goes out when the card next reaches **Your Review** (after AI Review, if one runs) — a question or permission prompt never sends it. The draft shows as a chip on the card and in the open task, with **Send now / Edit / Discard**.
 - **Start one task only after another finishes → Start after.** Open the To Do task's launch dialog, pick **Launch later… → After task**, choose the task to wait for and whether it must **Complete** or have its **PR merge**, then **Schedule** (right-click a To Do card → **Start after…** opens the dialog right there). The card shows "Starts after #N"; click it to **Start now** or **Remove start condition**. From a terminal: \`dev3 task create|update --start-after seq:<N> [--until merged]\`. Any variant of the awaited task counts; if it is cancelled or deleted, nothing starts and the card says why.
 - **Put tasks in an order without starting them → dependencies.** From a terminal: \`dev3 task update --task seq:<N> --depends-on seq:<A>,seq:<B>\` (or on \`task create\`; \`--no-depends-on\` removes). The card shows "Blocked by #A" until those are done; \`dev3 tasks list\` and \`task show\` say blocked or ready. Starting a blocked task only warns. Nothing starts by itself: that is Start after.
 
@@ -1294,7 +1316,7 @@ Reach for these when the *word*, not the process, is the confusion.
 Point, don't dig. Name where to look and stop — deep diagnosis is \`/diagnosing-bugs\`, not this skill.
 
 - Environment or setup acting up → \`dev3 doctor\` first.
-- Disk filling up → \`dev3 doctor --worktrees\`. Per project it shows what its worktree roots (\`~/.dev3.0/worktrees\`, \`<project>/.dev3/worktrees\`) hold and how much is reclaimable: orphaned folders whose task record is gone, worktrees whose teardown never finished, old diffs/logs. Report-only; \`--prune-orphans\` / \`--prune-older-than 30d\` delete. An unmerged \`dev3/task-*\` branch's folder is skipped by \`--prune-orphans\` and waits 60 days under \`--prune-older-than\` unless \`--force-unmerged\`. Large images/videos (≥ 5 MB) in \`shared-images\`/\`shared-artifacts\`/\`uploads\` and stored artifact ZIPs are listed too; \`--prune-media-older-than 60d\` / \`--prune-bundles-older-than 30d\` delete those no open task shows. dev3 itself runs \`--prune-older-than 14d\`, \`--prune-media-older-than 60d\` and \`--prune-bundles-older-than 30d\` once a day (off: Settings → System → "Clean up old task files"). \`--gzip-diffs\` compresses old plain diff snapshots in place; the daily run does that too.
+- Disk filling up → \`dev3 doctor --worktrees\`. Per project it shows what its worktree roots (\`~/.dev3.0/worktrees\`, \`<project>/.dev3/worktrees\`) hold and how much is reclaimable: orphaned folders whose task record is gone, worktrees whose teardown never finished, old diffs/logs. Report-only; \`--prune-orphans\` / \`--prune-older-than 30d\` delete. An unmerged \`dev3/task-*\` branch's folder is skipped by \`--prune-orphans\` and waits 60 days under \`--prune-older-than\` unless \`--force-unmerged\`. Large images/videos (≥ 15 MB) in \`shared-images\`/\`shared-artifacts\`/\`uploads\` and stored artifact ZIPs are listed too; \`--prune-media-older-than 60d\` / \`--prune-bundles-older-than 30d\` delete those no open task shows and nobody pinned; a closed task also keeps only its newest show-media clips (15, then 3 after a week, 1 after 30 days). dev3 itself runs \`--prune-older-than 14d\`, \`--prune-media-older-than 60d\` and \`--prune-bundles-older-than 30d\` once a day (off: Settings → System → "Clean up old task files"). \`--gzip-diffs\` compresses old plain diff snapshots in place; the daily run does that too.
 - The task's terminal died → **Resume Agent Session** restarts the agent with its conversation intact (\`--continue\`), picking up right where it stopped.
 - Spaces, settings, agent presets, projects or the model catalog came back empty → dev3 keeps hourly copies of each, plus a last-known-good copy that rotation never evicts. Restoring is manual and always starts with quitting the app: \`docs/state-backups.md\` has the exact steps and the table of what is and is not copied (credentials deliberately are not).
 - "Why does dev3 behave this way?" → the relevant record in \`decisions/\` usually explains it.
@@ -1670,7 +1692,6 @@ export function getGenericSkillContent(): string {
 const GENERIC_PROJECT_CONFIG_DIRS = [
 	".cursor/skills/dev3-project-config",
 	".agents/skills/dev3-project-config",
-	".gemini/config/skills/dev3-project-config",
 	".codex/skills/dev3-project-config",
 	".opencode/skills/dev3-project-config",
 	".config/opencode/skills/dev3-project-config",
@@ -1681,7 +1702,6 @@ const GENERIC_PROJECT_CONFIG_DIRS = [
 const GENERIC_TMUX_DIRS = [
 	".cursor/skills/dev3-tmux",
 	".agents/skills/dev3-tmux",
-	".gemini/config/skills/dev3-tmux",
 	".codex/skills/dev3-tmux",
 	".opencode/skills/dev3-tmux",
 	".config/opencode/skills/dev3-tmux",
@@ -1700,7 +1720,6 @@ const EXTENSIONS_SKILL_DIRS = [
 const BUG_HUNTER_SKILL_DIRS = [
 	".cursor/skills/dev3-bug-hunter",
 	".agents/skills/dev3-bug-hunter",
-	".gemini/config/skills/dev3-bug-hunter",
 	".codex/skills/dev3-bug-hunter",
 	".opencode/skills/dev3-bug-hunter",
 	".config/opencode/skills/dev3-bug-hunter",
@@ -1710,7 +1729,6 @@ const BUG_HUNTER_SKILL_DIRS = [
 const ASK_DEV3_SKILL_DIRS = [
 	".cursor/skills/ask-dev3",
 	".agents/skills/ask-dev3",
-	".gemini/config/skills/ask-dev3",
 	".codex/skills/ask-dev3",
 	".opencode/skills/ask-dev3",
 	".config/opencode/skills/ask-dev3",
@@ -1720,7 +1738,6 @@ const ASK_DEV3_SKILL_DIRS = [
 const COORDINATOR_SKILL_DIRS = [
 	".cursor/skills/dev3-coordinator",
 	".agents/skills/dev3-coordinator",
-	".gemini/config/skills/dev3-coordinator",
 	".codex/skills/dev3-coordinator",
 	".opencode/skills/dev3-coordinator",
 	".config/opencode/skills/dev3-coordinator",
@@ -1730,7 +1747,6 @@ const COORDINATOR_SKILL_DIRS = [
 const ARTIFACT_SKILL_DIRS = [
 	".cursor/skills/dev3-artifact",
 	".agents/skills/dev3-artifact",
-	".gemini/config/skills/dev3-artifact",
 	".codex/skills/dev3-artifact",
 	".opencode/skills/dev3-artifact",
 	".config/opencode/skills/dev3-artifact",
@@ -1740,7 +1756,6 @@ const ARTIFACT_SKILL_DIRS = [
 const SHARE_ARTIFACT_SKILL_DIRS = [
 	".cursor/skills/dev3-share-artifact",
 	".agents/skills/dev3-share-artifact",
-	".gemini/config/skills/dev3-share-artifact",
 	".codex/skills/dev3-share-artifact",
 	".opencode/skills/dev3-share-artifact",
 	".config/opencode/skills/dev3-share-artifact",

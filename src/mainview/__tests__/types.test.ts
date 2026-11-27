@@ -333,18 +333,14 @@ describe("DEFAULT_AGENTS", () => {
 		expect(claude!.baseCommand).toBe("claude");
 	});
 
-	it("includes Antigravity with native safe modes and no pinned model", () => {
-		const antigravity = DEFAULT_AGENTS.find((a) => a.id === "builtin-antigravity");
-		expect(antigravity).toBeDefined();
-		expect(antigravity!.baseCommand).toBe("agy");
-		expect(antigravity!.defaultConfigId).toBe("antigravity-bypass");
-		expect(antigravity!.configurations).toEqual([
-			{ id: "antigravity-bypass", name: "Bypass", permissionMode: "bypassPermissions", version: 1 },
-			{ id: "antigravity-default", name: "Default", version: 1 },
-			{ id: "antigravity-plan", name: "Plan", permissionMode: "plan", version: 1 },
-			{ id: "antigravity-accept-edits", name: "Accept Edits", permissionMode: "acceptEdits", version: 1 },
-			{ id: "antigravity-auto", name: "Auto", permissionMode: "auto", version: 1 },
-		]);
+	it("includes only upstream Antigravity presets with explicit model and effort", () => {
+		const antigravity = DEFAULT_AGENTS.find((agent) => agent.id === "builtin-agy");
+		expect(DEFAULT_AGENTS.some((agent) => agent.id === "builtin-antigravity")).toBe(false);
+		expect(antigravity?.baseCommand).toBe("agy");
+		expect(antigravity?.defaultConfigId).toBe("agy-auto-neon-high");
+		expect(antigravity?.configurations.find((config) => config.id === "agy-bypass-neon-high"))
+			.toMatchObject({ model: "gemini-4-neon", effort: "high", permissionMode: "bypassPermissions" });
+		expect(antigravity?.configurations.every((config) => config.id.startsWith("agy-") && config.model && config.effort)).toBe(true);
 	});
 
 	it("uses the pinned 1M Fable 5.2 model in Fable 5.2 presets", () => {

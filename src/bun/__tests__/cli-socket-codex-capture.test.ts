@@ -2,6 +2,7 @@ import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vites
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { AGY_WAIT_STALE_MS } from "../../shared/agy-statusline-state";
 import type { CliRequest, Project, Task } from "../../shared/types";
 import { guardFsPromises, type FsRootGuard } from "./helpers/fs-root-guard";
 
@@ -169,7 +170,7 @@ describe("cli-socket — Codex per-pane session capture (e2e, real data)", () =>
 			.toBe("codex resume 00000000-0000-4000-8000-0000c0de2704 -c check_for_update_on_startup=false");
 	});
 
-	it("adopts the lone null-paneId (main) pane when no stored paneId matches", async () => {
+	it("adopts the lone main pane, or follows a conversation resumed in a pane nobody recorded, when no stored paneId matches", async () => {
 		await import("../data");
 		const { handleRequest } = await import("../cli-socket-server");
 
@@ -187,6 +188,19 @@ describe("cli-socket — Codex per-pane session capture (e2e, real data)", () =>
 		const [main] = readPanes();
 		expect(main?.paneId).toBe("%7");
 		expect(main?.sessionId).toBe(MAIN);
+		{
+		await import("../data");
+		const { handleRequest } = await import("../cli-socket-server");
+
+		// Seq 1801, 2026-09-14: the entry still named the failed pane %5 while the
+		// same conversation ran on in %6 — every hook from %6 used to be ignored.
+		seed([makeTask({ sessionState: { panes: [{ ...codexPane("%5", CONV_X), accountId: "account-b" }] } })]);
+		rollout(CONV_X);
+
+		await handleRequest(agentHook({ projectId: "proj-1", taskId: "task-1", event: "UserPromptSubmit", sessionId: CONV_X, paneId: "%6" }));
+
+		expect(readPanes()).toEqual([expect.objectContaining({ paneId: "%6", sessionId: CONV_X, accountId: "account-b" })]);
+		}
 	});
 
 	it("a Codex started by hand in the shell left behind never takes over a parked conversation", async () => {
@@ -232,92 +246,276 @@ describe("cli-socket — Codex per-pane session capture (e2e, real data)", () =>
 		expect(readPanes()[0]?.sessionId).toBe(STEADY);
 	});
 
-	it("captures an omp session the same way, and resume targets it with --resume", async () => {
+	it("captures omp, agy and pi sessions the same way, and resume targets each with its own flag", async () => {
 		await import("../data");
 		const { handleRequest } = await import("../cli-socket-server");
 		const { buildResumeCommand } = await import("../agents");
 
-		seed([makeTask({
-			sessionState: { panes: [{ ...codexPane("%3", null), agentCmd: "omp" }] },
-		})]);
-
-		const resp = await handleRequest(agentHook({
-			projectId: "proj-1",
-			taskId: "task-1",
-			harness: "omp",
-			event: "SessionStart",
-			sessionId: "00000000-0000-4000-8000-0000c0de4bba",
-			paneId: "%3",
-		}));
-		expect(resp.ok).toBe(true);
-
-		const [pane] = readPanes();
-		expect(pane?.sessionId).toBe("00000000-0000-4000-8000-0000c0de4bba");
-		expect(buildResumeCommand("omp", pane!.sessionId ?? undefined))
-			.toBe("omp --resume 00000000-0000-4000-8000-0000c0de4bba");
+		for (const [harness, sessionId, resume] of [
+			["omp", "00000000-0000-4000-8000-0000c0de4bba", "omp --resume 00000000-0000-4000-8000-0000c0de4bba"],
+			["agy", "c0ffee00-1111-4222-8333-444455556666", "agy --conversation c0ffee00-1111-4222-8333-444455556666"],
+			["pi", "0199aaaa-bbbb-7ccc-8ddd-eeeeffff0001", "pi --session-id 0199aaaa-bbbb-7ccc-8ddd-eeeeffff0001"],
+		] as const) {
+			seed([makeTask({ sessionState: { panes: [{ ...codexPane("%3", null), agentCmd: harness }] } })]);
+			const resp = await handleRequest(agentHook({ projectId: "proj-1", taskId: "task-1", harness, event: "SessionStart", sessionId, paneId: "%3" }));
+			expect(resp.ok, harness).toBe(true);
+			const [pane] = readPanes();
+			expect(pane?.sessionId, harness).toBe(sessionId);
+			expect(buildResumeCommand(harness, pane!.sessionId ?? undefined)).toBe(resume);
+		}
+		expect(buildResumeCommand("agy", undefined)).toBe("agy --continue");
 	});
 
-	it("accepts a plain pi report as pi and resume targets the session with --session-id", async () => {
+	it("records agy conversations reported by the statusLine without moving the task, each pane its own (native pane ids included)", async () => {
 		await import("../data");
 		const { handleRequest } = await import("../cli-socket-server");
-		const { buildResumeCommand } = await import("../agents");
-
-		seed([makeTask({
-			sessionState: { panes: [{ ...codexPane("%3", null), agentCmd: "pi" }] },
-		})]);
-
-		const resp = await handleRequest(agentHook({
-			projectId: "proj-1",
-			taskId: "task-1",
-			harness: "pi",
-			event: "SessionStart",
-			sessionId: "0199aaaa-bbbb-7ccc-8ddd-eeeeffff0001",
-			paneId: "%3",
-		}));
-		expect(resp.ok).toBe(true);
-
-		const [pane] = readPanes();
-		expect(pane?.sessionId).toBe("0199aaaa-bbbb-7ccc-8ddd-eeeeffff0001");
-		expect(buildResumeCommand("pi", pane!.sessionId ?? undefined))
-			.toBe("pi --session-id 0199aaaa-bbbb-7ccc-8ddd-eeeeffff0001");
-	});
-
-	it("captures the main agy conversation and ignores a subagent's hooks entirely", async () => {
-		await import("../data");
-		const { handleRequest } = await import("../cli-socket-server");
-		const { buildResumeCommand } = await import("../agents");
 		const { moveTask } = await import("../rpc-handlers");
-
-		seed([makeTask({ sessionState: { panes: [{ ...codexPane("%5", null), agentCmd: "agy" }] } })]);
-		const hook = (event: string, sessionId: string) => handleRequest(agentHook({
-			projectId: "proj-1", taskId: "task-1", harness: "agy", event, sessionId, agentPid: 41_001, paneId: "%5",
-		}));
-
-		await hook("SessionStart", MAIN);
-		await hook("UserPromptSubmit", MAIN);
 		vi.mocked(moveTask).mockClear();
-		const subagentStart = await hook("SessionStart", CONV_X);
-		const subagentStop = await hook("Stop", CONV_X);
 
-		expect(subagentStart.data).toEqual({ ignoredSubagent: true });
-		expect(subagentStop.data).toEqual({ ignoredSubagent: true });
+		seed([makeTask({
+			status: "review-by-user",
+			sessionState: { panes: [{ ...codexPane("%3", null), agentCmd: "agy" }] },
+		})]);
+
+		const resp = await handleRequest(agentHook({
+			projectId: "proj-1",
+			taskId: "task-1",
+			harness: "agy",
+			event: "SessionStart",
+			captureOnly: true,
+			sessionId: "c0ffee00-1111-4222-8333-444455556666",
+			paneId: "%3",
+		}));
+		expect(resp.ok).toBe(true);
+		expect(readPanes()[0]?.sessionId).toBe("c0ffee00-1111-4222-8333-444455556666");
 		expect(moveTask).not.toHaveBeenCalled();
-		const [pane] = readPanes();
-		expect(pane?.sessionId).toBe(MAIN);
-		expect(buildResumeCommand("agy", pane!.sessionId ?? undefined)).toBe(`agy --conversation ${MAIN}`);
-	});
-
-	it("records no agy conversation when the report names no agy process", async () => {
+		{
 		await import("../data");
 		const { handleRequest } = await import("../cli-socket-server");
+		const agyPane = (paneId: string) => ({ ...codexPane(paneId, null), agentCmd: "agy" });
+		seed([makeTask({ sessionState: { panes: [agyPane("native-1"), agyPane("native-2")] } })]);
 
-		seed([makeTask({ sessionState: { panes: [{ ...codexPane("%5", null), agentCmd: "agy" }] } })]);
-		await handleRequest(agentHook({ projectId: "proj-1", taskId: "task-1", harness: "agy", event: "SessionStart", sessionId: MAIN, paneId: "%5" }));
+		for (const [paneId, sessionId] of [["native-2", "conv-two"], ["native-1", "conv-one"]]) {
+			const resp = await handleRequest(agentHook({
+				projectId: "proj-1", taskId: "task-1", harness: "agy", event: "SessionStart", captureOnly: true, sessionId, paneId,
+			}));
+			expect(resp.ok).toBe(true);
+		}
+		expect(readPanes().map((pane) => [pane.paneId, pane.sessionId])).toEqual([["native-1", "conv-one"], ["native-2", "conv-two"]]);
+		}
+	});
 
+	it("captures through the validated harness and refuses a conversation id that is not a plain token", async () => {
+		await import("../data");
+		const { handleRequest } = await import("../cli-socket-server");
+		seed([makeTask({ sessionState: { panes: [{ ...codexPane("%3", null), agentCmd: "agy" }] } })]);
+
+		for (const sessionId of ["a b;c", "$(touch x)", "x/../y"]) {
+			await handleRequest(agentHook({ projectId: "proj-1", taskId: "task-1", harness: "agy", event: "SessionStart", captureOnly: true, sessionId, paneId: "%3" }));
+			await handleRequest(agentHook({ projectId: "proj-1", taskId: "task-1", harness: "agy", event: "SessionStart", sessionId, paneId: "%3" }));
+		}
 		expect(readPanes()[0]?.sessionId).toBeNull();
 	});
 
-	it("places a Codex id without a paneId on a task's only pane (native session without a pane suffix)", async () => {
+	describe("agy tool-wait reports from the statusLine", () => {
+		/** A move that lands in the store, so the next report sees the card where the last one left it. */
+		async function setup(status: Task["status"] = "in-progress") {
+			await import("../data");
+			const { handleRequest } = await import("../cli-socket-server");
+			const { moveTask } = await import("../rpc-handlers");
+			const tasksFile = join(dev3Home, "data", PROJECT_SLUG, "tasks.json");
+			vi.mocked(moveTask).mockReset();
+			vi.mocked(moveTask).mockImplementation((async (args: { newStatus: Task["status"] }) => {
+				const [task] = JSON.parse(readFileSync(tasksFile, "utf8")) as Task[];
+				const moved = { ...task!, status: args.newStatus };
+				writeFileSync(tasksFile, JSON.stringify([moved]));
+				return moved;
+			}) as never);
+			const agyPane = (paneId: string) => ({ ...codexPane(paneId, null), agentCmd: "agy" });
+			seed([makeTask({ status, sessionState: { panes: [agyPane("%1"), agyPane("%2")] } })]);
+			const report = (event: string, sessionId: string, paneId: string) =>
+				handleRequest(agentHook({ projectId: "proj-1", taskId: "task-1", harness: "agy", event, sessionId, paneId }));
+			const moves = () => vi.mocked(moveTask).mock.calls.map((call) => (call[0] as { newStatus: string }).newStatus);
+			return { report, moves, moveTask: vi.mocked(moveTask) };
+		}
+
+		it("keeps the card parked until the LAST pane's wait ends", async () => {
+			const { report, moves } = await setup();
+			await report("PermissionRequest", "conv-1", "%1");
+			await report("PermissionRequest", "conv-2", "%2");
+			await report("PostToolUse", "conv-1", "%1");
+			expect(moves()).toEqual(["user-questions"]);
+			await report("PostToolUse", "conv-2", "%2");
+			expect(moves()).toEqual(["user-questions", "in-progress"]);
+		});
+
+		it("two panes taking turns: a finished wait is not left behind, so the card does not end in Has Questions", async () => {
+			const { report, moves } = await setup();
+			const status = () => (JSON.parse(readFileSync(join(dev3Home, "data", PROJECT_SLUG, "tasks.json"), "utf8")) as Task[])[0]!.status;
+			await report("PermissionRequest", "conv-a", "%1"); // A waits
+			await report("UserPromptSubmit", "conv-b", "%2"); // B starts a turn while A still waits: the card stays parked
+			expect(status()).toBe("user-questions");
+			await report("PostToolUse", "conv-a", "%1"); // A approved: the last wait ended
+			expect(status()).toBe("in-progress");
+			await report("PermissionRequest", "conv-b", "%2"); // B waits
+			expect(status()).toBe("user-questions");
+			await report("PostToolUse", "conv-b", "%2"); // B approved
+			expect(status()).toBe("in-progress");
+			await report("Stop", "conv-a", "%1");
+			await report("Stop", "conv-b", "%2");
+			expect(status()).not.toBe("user-questions");
+			expect(moves()).toEqual(["user-questions", "in-progress", "user-questions", "in-progress", expect.stringMatching(/review-by-/)]);
+		});
+
+		it("a wait-ended report that changes nothing still forgets the wait, so it cannot hold a later card", async () => {
+			const { report, moves } = await setup();
+			const tasksFile = join(dev3Home, "data", PROJECT_SLUG, "tasks.json");
+			await report("PermissionRequest", "conv-a", "%1");
+			// the user moves the card by hand before A's approval is reported
+			const [task] = JSON.parse(readFileSync(tasksFile, "utf8")) as Task[];
+			writeFileSync(tasksFile, JSON.stringify([{ ...task!, status: "in-progress" }]));
+			await report("PostToolUse", "conv-a", "%1");
+			await report("PermissionRequest", "conv-b", "%2");
+			await report("PostToolUse", "conv-b", "%2");
+			expect(moves()).toEqual(["user-questions", "user-questions", "in-progress"]);
+		});
+
+		it("another pane's wait keeps the card parked through this pane's next prompt, until the last wait ends", async () => {
+			const { report, moves } = await setup();
+			await report("PermissionRequest", "conv-a", "%1");
+			await report("PermissionRequest", "conv-b", "%2");
+			await report("PostToolUse", "conv-a", "%1");
+			await report("UserPromptSubmit", "conv-a", "%1");
+			expect(moves()).toEqual(["user-questions"]);
+			await report("PostToolUse", "conv-b", "%2");
+			expect(moves()).toEqual(["user-questions", "in-progress"]);
+		});
+
+		describe("a pane that stops reporting", () => {
+			beforeEach(() => {
+				vi.useFakeTimers({ toFake: ["Date"] });
+				vi.setSystemTime(new Date("2026-11-20T10:00:00Z"));
+			});
+			afterEach(() => {
+				vi.useRealTimers();
+			});
+			const later = (ms: number) => vi.setSystemTime(Date.now() + ms);
+			let handleRequestFor: (params: Record<string, unknown>) => Promise<unknown>;
+			const heartbeat = (sessionId: string, paneId: string) =>
+				handleRequestFor({ projectId: "proj-1", taskId: "task-1", harness: "agy", event: "PermissionRequest", heartbeat: true, sessionId, paneId });
+
+			it("stops holding the card after two minutes of silence", async () => {
+				const { report, moves } = await setup();
+				const { handleRequest } = await import("../cli-socket-server");
+				handleRequestFor = (params) => handleRequest(agentHook(params));
+				await report("PermissionRequest", "conv-dead", "%1");
+				await report("PermissionRequest", "conv-b", "%2");
+				later(121_000);
+				await report("PostToolUse", "conv-b", "%2");
+				expect(moves()).toEqual(["user-questions", "in-progress"]);
+			});
+
+			it("a heartbeat that finds its wait expired brings the card back to Has Questions", async () => {
+				const { report, moves } = await setup();
+				const { handleRequest } = await import("../cli-socket-server");
+				handleRequestFor = (params) => handleRequest(agentHook(params));
+				await report("PermissionRequest", "conv-a", "%1");
+				later(AGY_WAIT_STALE_MS + 1);
+				await report("UserPromptSubmit", "conv-b", "%2");
+				expect(moves()).toEqual(["user-questions", "in-progress"]);
+
+				await heartbeat("conv-a", "%1");
+				expect(moves()).toEqual(["user-questions", "in-progress", "user-questions"]);
+			});
+
+			it("keeps holding while that pane's heartbeat keeps arriving", async () => {
+				const { report, moves } = await setup();
+				const { handleRequest } = await import("../cli-socket-server");
+				handleRequestFor = (params) => handleRequest(agentHook(params));
+				await report("PermissionRequest", "conv-a", "%1");
+				await report("PermissionRequest", "conv-b", "%2");
+				for (let i = 0; i < 4; i++) {
+					later(30_000);
+					await heartbeat("conv-a", "%1");
+				}
+				await report("PostToolUse", "conv-b", "%2");
+				expect(moves()).toEqual(["user-questions"]);
+				await report("PostToolUse", "conv-a", "%1");
+				expect(moves()).toEqual(["user-questions", "in-progress"]);
+			});
+		});
+
+		it("a replacement agent in the same pane ends the old conversation's wait, even before the old exit reports", async () => {
+			const { report, moves } = await setup();
+			const { noteAgentLaunched } = await import("../agent-session-receipts");
+			const { handleRequest } = await import("../cli-socket-server");
+			const { agyPendingSessionsOf } = await import("../agy-session-state");
+			noteAgentLaunched("task-1", "launch-old", { startReceipts: false });
+			await report("PermissionRequest", "conv-old", "%1");
+
+			noteAgentLaunched("task-1", "launch-new", { startReceipts: false });
+			await report("SessionStart", "conv-new", "%1");
+			expect([...agyPendingSessionsOf("task-1")]).toEqual([]);
+
+			await handleRequest({ id: "x", method: "agent.exited", params: { projectId: "proj-1", taskId: "task-1", sessionId: "launch-old", paneId: "%1", exitCode: 0 } });
+			await report("UserPromptSubmit", "conv-new", "%1");
+			expect(moves()).toEqual(["user-questions", "in-progress"]);
+		});
+
+		it("a pane's new conversation leaves the other panes' waits alone", async () => {
+			const { report } = await setup();
+			const { agyPendingSessionsOf } = await import("../agy-session-state");
+			await report("PermissionRequest", "conv-a", "%1");
+			await report("PermissionRequest", "conv-b", "%2");
+			await report("SessionStart", "conv-a2", "%1");
+			expect([...agyPendingSessionsOf("task-1")]).toEqual(["conv-b"]);
+		});
+
+		it("a late exit of an earlier launch leaves the current launch's waits and state alone", async () => {
+			const { report, moves } = await setup();
+			const { noteAgentLaunched } = await import("../agent-session-receipts");
+			const { handleRequest } = await import("../cli-socket-server");
+			const { agyPendingSessionsOf } = await import("../agy-session-state");
+			noteAgentLaunched("task-1", "launch-old", { startReceipts: false });
+			noteAgentLaunched("task-1", "launch-current", { startReceipts: false });
+			await report("PermissionRequest", "conv-1", "%1");
+			const exit = (sessionId: string) => handleRequest({ id: "x", method: "agent.exited", params: { projectId: "proj-1", taskId: "task-1", sessionId, paneId: "%1", exitCode: 0 } });
+
+			await exit("launch-old");
+			expect([...agyPendingSessionsOf("task-1")]).toEqual(["conv-1"]);
+
+			// the launch the task answers to ends: its own wait goes, nothing else
+			await exit("launch-current");
+			expect([...agyPendingSessionsOf("task-1")]).toEqual([]);
+			expect(moves()).toEqual(["user-questions"]);
+		});
+
+		it("a restarted agy's SessionStart leaves a parked card where it is, whether or not the old lane was remembered", async () => {
+			for (const forget of [false, true]) {
+				const { report, moves } = await setup();
+				await report("PermissionRequest", "conv-1", "%1");
+				if (forget) (await import("../agy-session-state")).forgetAgyTask("task-1", join(tempHome, "agy-state"));
+				await report("SessionStart", "conv-1", "%1");
+				expect(moves()).toEqual(["user-questions"]);
+			}
+		});
+
+		it("ignores a late wait-ended report: the card was never parked by that wait", async () => {
+			const { report, moveTask } = await setup("review-by-user");
+			await report("PostToolUse", "conv-1", "%1");
+			expect(moveTask).not.toHaveBeenCalled();
+		});
+
+		it("ignores a wait-ended report once the turn ended (Stop forgets the wait)", async () => {
+			const { report, moves } = await setup();
+			await report("PermissionRequest", "conv-1", "%1");
+			await report("Stop", "conv-1", "%1");
+			await report("PostToolUse", "conv-1", "%1");
+			expect(moves()).toEqual(["user-questions"]);
+		});
+	});
+
+	it("places a paneId-less Codex id only on a task's only pane (native session without a pane suffix), never among several, and never for Copilot", async () => {
 		await import("../data");
 		const { handleRequest } = await import("../cli-socket-server");
 
@@ -326,9 +524,7 @@ describe("cli-socket — Codex per-pane session capture (e2e, real data)", () =>
 		await handleRequest(agentHook({ projectId: "proj-1", taskId: "task-1", event: "UserPromptSubmit", sessionId: MAIN }));
 
 		expect(readPanes()).toEqual([expect.objectContaining({ paneId: null, sessionId: MAIN })]);
-	});
-
-	it("leaves a paneId-less hook alone when the task has several panes", async () => {
+		{
 		await import("../data");
 		const { handleRequest } = await import("../cli-socket-server");
 		const { buildResumeCommand } = await import("../agents");
@@ -340,9 +536,8 @@ describe("cli-socket — Codex per-pane session capture (e2e, real data)", () =>
 		expect(readPanes().map((pane) => pane.sessionId)).toEqual([null, null]);
 		// Nothing captured means nothing to resume by id — never `--last` (#1847).
 		expect(buildResumeCommand("codex", undefined)).toBeNull();
-	});
-
-	it("keeps Copilot's rule: without a paneId nothing is placed", async () => {
+		}
+		{
 		await import("../data");
 		const { handleRequest } = await import("../cli-socket-server");
 
@@ -350,23 +545,10 @@ describe("cli-socket — Codex per-pane session capture (e2e, real data)", () =>
 		await handleRequest(agentHook({ projectId: "proj-1", taskId: "task-1", harness: "copilot", event: "UserPromptSubmit", sessionId: MAIN }));
 
 		expect(readPanes()[0]?.sessionId).toBeNull();
+		}
 	});
 
-	it.each([
-		["a subagent thread", { thread_source: "subagent" }],
-		["a codex exec run", { source: "exec" }],
-	])("never records %s as the pane's conversation", async (_label, payload) => {
-		await import("../data");
-		const { handleRequest } = await import("../cli-socket-server");
-
-		seed([makeTask({ sessionState: { panes: [codexPane("%1", null)] } })]);
-		rollout(MAIN, payload);
-		await handleRequest(agentHook({ projectId: "proj-1", taskId: "task-1", event: "SessionStart", sessionId: MAIN, paneId: "%1" }));
-
-		expect(readPanes()[0]?.sessionId).toBeNull();
-	});
-
-	it("skips an id whose rollout is not written yet, and binds it on a later hook", async () => {
+	it("binds an id only once its rollout exists, and never a subagent thread or codex exec run", async () => {
 		await import("../data");
 		const { handleRequest } = await import("../cli-socket-server");
 
@@ -378,23 +560,21 @@ describe("cli-socket — Codex per-pane session capture (e2e, real data)", () =>
 		rollout(MAIN);
 		await handleRequest({ ...hook, params: { ...hook.params, event: "UserPromptSubmit" } });
 		expect(readPanes()[0]?.sessionId).toBe(MAIN);
-	});
-
-	it("follows a conversation resumed in a pane nobody recorded instead of leaving it on the dead one", async () => {
+		{
 		await import("../data");
 		const { handleRequest } = await import("../cli-socket-server");
 
-		// Seq 1801, 2026-09-14: the entry still named the failed pane %5 while the
-		// same conversation ran on in %6 — every hook from %6 used to be ignored.
-		seed([makeTask({ sessionState: { panes: [{ ...codexPane("%5", CONV_X), accountId: "account-b" }] } })]);
-		rollout(CONV_X);
-
-		await handleRequest(agentHook({ projectId: "proj-1", taskId: "task-1", event: "UserPromptSubmit", sessionId: CONV_X, paneId: "%6" }));
-
-		expect(readPanes()).toEqual([expect.objectContaining({ paneId: "%6", sessionId: CONV_X, accountId: "account-b" })]);
+		for (const payload of [{ thread_source: "subagent" }, { source: "exec" }]) {
+			rmSync(join(tempHome, ".codex"), { recursive: true, force: true });
+			seed([makeTask({ sessionState: { panes: [codexPane("%1", null)] } })]);
+			rollout(MAIN, payload);
+			await handleRequest(agentHook({ projectId: "proj-1", taskId: "task-1", event: "SessionStart", sessionId: MAIN, paneId: "%1" }));
+			expect(readPanes()[0]?.sessionId, JSON.stringify(payload)).toBeNull();
+		}
+		}
 	});
 
-	it("recreates the main entry for the task's own agent after reconciliation removed every entry", async () => {
+	it("recreates the main entry only for the task's own agent after reconciliation removed every entry", async () => {
 		await import("../data");
 		const { handleRequest } = await import("../cli-socket-server");
 		const { buildResumeCommand } = await import("../agents");
@@ -410,20 +590,17 @@ describe("cli-socket — Codex per-pane session capture (e2e, real data)", () =>
 		// No account is guessed: resume finds the store that holds the conversation.
 		expect(panes[0]?.accountId).toBeUndefined();
 		expect(buildResumeCommand(panes[0]!.agentCmd, panes[0]!.sessionId ?? undefined)).toBe("codex resume 00000000-0000-4000-8000-0000c0de1083 -c check_for_update_on_startup=false");
-	});
-
-	it.each([
-		["another agent's task", { agentId: "builtin-claude", configId: null }],
-		["a task without an agent", { agentId: null, configId: null }],
-	])("does not invent a main entry on %s", async (_label, agent) => {
+		{
 		await import("../data");
 		const { handleRequest } = await import("../cli-socket-server");
 
-		seed([makeTask({ ...agent, sessionState: { panes: [] } })]);
-		rollout(CONV_X);
-		await handleRequest(agentHook({ projectId: "proj-1", taskId: "task-1", event: "UserPromptSubmit", sessionId: CONV_X, paneId: "%6" }));
-
-		expect(readPanes()).toEqual([]);
+		for (const agent of [{ agentId: "builtin-claude", configId: null }, { agentId: null, configId: null }]) {
+			seed([makeTask({ ...agent, sessionState: { panes: [] } })]);
+			rollout(CONV_X);
+			await handleRequest(agentHook({ projectId: "proj-1", taskId: "task-1", event: "UserPromptSubmit", sessionId: CONV_X, paneId: "%6" }));
+			expect(readPanes(), String(agent.agentId)).toEqual([]);
+		}
+		}
 	});
 
 	it("skips an unknown pane when the stored entries leave it ambiguous", async () => {

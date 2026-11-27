@@ -134,6 +134,16 @@ describe("dev3 pr create — happy path", () => {
 		expect(stdoutOutput).not.toContain("dev3 pr watch");
 	});
 
+	it("keeps a successful task PR watch opt-in and leaves its body unchanged", async () => {
+		const { deps: d, calls } = deps();
+		const watchUntilMerged = vi.fn(async () => true);
+		Object.assign(d, { watchUntilMerged });
+		await handlePr("create", args({ title: "T", description: "Only my text" }), ctx(), d);
+		expect(watchUntilMerged).not.toHaveBeenCalled();
+		expect(ran(calls, "gh", ["pr", "create"])?.args).toEqual(["pr", "create", "--title", "T", "--body", "Only my text"]);
+		expect(stdoutOutput).toContain("dev3 pr watch");
+	});
+
 	it("on an Operations task succeeds and prints a short info line instead of the watch hint", async () => {
 		mockReadProject.mockReturnValue({ id: "proj-1", name: "Operations", path: "", kind: "virtual" } as never);
 		const { deps: d } = deps();
@@ -602,6 +612,7 @@ describe("dev3 pr create — refusals", () => {
 
 		expect(ran(calls, "gh", ["pr", "create"])).toBeUndefined();
 		expect(stderrOutput).toContain("non-fast-forward");
+		expect(calls.filter((call) => call.command === "git" && call.args[0] === "push").map((call) => call.args[2])).toEqual(["origin"]);
 	});
 
 	it("surfaces what gh said when creation fails", async () => {

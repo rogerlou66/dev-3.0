@@ -6,14 +6,15 @@ import type { ImportConversationsResult, ImportableConversationView } from "../c
 import type { HandoffPreview, SpawnAgentResult } from "../conversation-handoff-model";
 import type { TaskConversationView } from "../task-conversation-model";
 import type { AgentRateLimitsReport } from "../rate-limits";
+import type { LibraryReport } from "../library";
 import type { AutoAccountPreview } from "../account-routing";
-import type { AccountLoginState, AgentAccount, AgentAccountKind, AgentAccountsState, ClaudeSlotModels, PinnedClaudeLogin, ProjectClaudeLogin } from "../agent-accounts";
+import type { AccountLoginState, AgentAccount, AgentAccountKind, AgentAccountsState, ClaudePickLaunches, ClaudeSlotModels, PinnedClaudeLogin, ProjectClaudeLogin } from "../agent-accounts";
 import type { TerminalBackendIdentity } from "../terminal-backend-identity";
 import type { TaskPaneState, TaskPaneAction, TmuxCloseWindowResult } from "../task-panes";
 import type { TaskPrRefPreview, TaskPrRefResolution } from "../task-refs";
 import type { ReviewComment, ReviewReplyAuthor } from "../review";
 import type { LiveChange } from "../live-artifact";
-import type { AgentPromptDelivery } from "../agent-prompt-delivery";
+import type { AgentPromptDelivery, SentAgentMessage } from "../agent-prompt-delivery";
 import type { SecretRequest } from "../secret-request";
 import type { AgentMessageLogPage } from "../agent-message-log";
 import type { NotificationLogPage } from "../notification-log";
@@ -41,7 +42,7 @@ import type { ExtensionInspection, ExtensionsOverview, InstalledExtension } from
 import type { Epic, EpicMember, EpicsFile } from "./epics";
 import type { AgentCancellationRequest, AgentCompletionRequest, AgentLaunchChoice, AgentLaunchRequest, LaunchAfterUntil, LaunchVariant, PendingMergeOffer, TaskDialogSubject } from "./agent-launch";
 import type { ScheduledMessageTarget } from "./scheduled-messages";
-import type { LiveArtifact, SharedArtifact, SharedImage } from "./shared-media";
+import type { LiveArtifact, SharedArtifact, SharedImage, SharedMediaDeleteSummary } from "./shared-media";
 import type { ScriptPlacement, ScriptRunner, ScriptSource, WorktreeScripts } from "./package-scripts";
 import type { NativeTaskAgent, TaskSessionState } from "./task-lifecycle";
 import type { Automation, AutomationDraft } from "./automations";
@@ -59,7 +60,15 @@ import type { AgentUsageReport, ProductivityStats } from "./usage-stats";
 export interface TaskNavigationTarget {
 	taskId: string;
 	projectId: string;
+	archived?: boolean;
 }
+
+/** Renderer translation keys a host-raised toast may carry; the English `message` stays its fallback. */
+export type CliToastMessageKey =
+	| "kanban.launchAccountRemoved"
+	| "kanban.launchAwsProfileMissing"
+	| "kanban.awsProfilesChangedFromCli"
+	| "kanban.handoffHeldBehindPrompt";
 
 export type RendererLogLevel = "debug" | "info" | "warn" | "error";
 
@@ -91,6 +100,14 @@ export interface CliResponse {
 }
 
 // ---- RPC schema ----
+
+/** agents.json could not be read: its presets were restored from the last-known-good
+ *  copy, or (no usable copy) built-in defaults are being served. `backupFile` is the
+ *  basename of the copy of the unreadable bytes, next to agents.json. */
+export interface AgentsStoreNotice {
+	kind: "recovered" | "unreadable";
+	backupFile: string | null;
+}
 
 export type AppRPCSchema = {
 	bun: RPCSchema<{
@@ -135,6 +152,10 @@ export type AppRPCSchema = {
 			};
 			reorderMixedOrder: {
 				params: { ids: string[] };
+				response: SpacesFile;
+			};
+			setDigitSlots: {
+				params: { slots: (string | null)[] };
 				response: SpacesFile;
 			};
 			reorderSpaceProjects: {
@@ -495,6 +516,11 @@ export type AppRPCSchema = {
 				params: void;
 				response: CodingAgent[];
 			};
+			/** The pending agents.json storage notice, for a renderer that mounted after it was pushed. */
+			getAgentsStoreNotice: {
+				params: void;
+				response: AgentsStoreNotice | null;
+			};
 			saveAgents: {
 				params: { agents: CodingAgent[] };
 				response: void;
@@ -541,6 +567,11 @@ export type AppRPCSchema = {
 			getProductivityStats: {
 				params: void;
 				response: ProductivityStats;
+			};
+			/** Every artifact and shown media record across all projects and task statuses (the Library screen). */
+			getLibrary: {
+				params: void;
+				response: LibraryReport;
 			};
 			getAgentUsage: {
 				/** `since` (ISO) skips transcripts last written before that local day. */
@@ -593,6 +624,11 @@ export type AppRPCSchema = {
 			getProjectClaudeLogin: {
 				params: { projectId: string };
 				response: ProjectClaudeLogin;
+			};
+			/** Where each launch-picker row (no pick, each account) runs a Claude session. */
+			getClaudePickLaunches: {
+				params: { projectId: string; taskId?: string; resume?: boolean };
+				response: ClaudePickLaunches;
 			};
 			/** Every login some project pins via `CLAUDE_CONFIG_DIR`, one per directory. */
 			listPinnedClaudeLogins: {
@@ -1246,6 +1282,21 @@ export type AppRPCSchema = {
 				params: { taskId: string; projectId: string; kind: "images" | "artifacts"; itemIds: string[] };
 				response: Task;
 			};
+			/** Pins (keeps) or unpins one shared item: a pinned item is never removed by automatic cleanup. */
+			setSharedMediaPinned: {
+				params: { taskId: string; projectId: string; mediaId: string; pinned: boolean };
+				response: Task;
+			};
+			/** Read-only: what deleting these clips would remove and free. `skipRefused` reports refused clips instead of throwing. */
+			previewSharedMediaDelete: {
+				params: { taskId: string; projectId: string; mediaIds: string[]; skipRefused?: boolean };
+				response: SharedMediaDeleteSummary;
+			};
+			/** Deletes stored show-media clip files, tombstoning their records. */
+			deleteSharedMedia: {
+				params: { taskId: string; projectId: string; mediaIds: string[]; skipRefused?: boolean };
+				response: { task: Task; summary: SharedMediaDeleteSummary };
+			};
 			toggleTaskWatch: {
 				params: { taskId: string; projectId: string; watched: boolean };
 				response: Task;
@@ -1342,9 +1393,30 @@ export type AppRPCSchema = {
 				params: { taskId: string; projectId: string; messageId: string };
 				response: Task;
 			};
+			/** Per task, how many `dev3 message`s wait behind an open agent prompt (#2342). */
+			getHeldAgentMessageCounts: {
+				params: Record<string, never>;
+				response: Record<string, number>;
+			};
+			/** The user sees no prompt: deliver the task's prompt-held messages now. */
+			sendHeldAgentMessagesNow: {
+				params: { taskId: string };
+				response: { released: number };
+			};
 			/** Deliver a pending scheduled message immediately and remove it. */
 			sendScheduledMessageNow: {
 				params: { taskId: string; projectId: string; messageId: string };
+				response: Task;
+			};
+			/** Save the task's message draft; blank `text` clears it. */
+			saveMessageDraft: {
+				/** `expectedUpdatedAt`: the draft version the caller read; a mismatch never re-arms, and `strict` refuses. */
+				params: { taskId: string; projectId: string; text: string; sendOnStop?: boolean; expectedUpdatedAt?: string | null; strict?: boolean };
+				response: Task;
+			};
+			/** Send the saved message draft to the live agent now and clear it. */
+			sendMessageDraft: {
+				params: { taskId: string; projectId: string };
 				response: Task;
 			};
 			/**
@@ -1356,7 +1428,7 @@ export type AppRPCSchema = {
 			 */
 			sendAgentMessageNow: {
 				params: { taskId: string; projectId: string; text: string };
-				response: { spilledPath: string | null; status: AgentPromptDelivery["status"] };
+				response: SentAgentMessage;
 			};
 			/**
 			 * An artifact message: text a human submitted from inside an artifact,
@@ -1367,7 +1439,7 @@ export type AppRPCSchema = {
 			 */
 			sendArtifactMessageToAgent: {
 				params: { taskId: string; text: string; artifactTitle: string; version: number; versionCount: number };
-				response: { spilledPath: string | null };
+				response: SentAgentMessage;
 			};
 			/** Review comments (`Task.review`): one RPC per mutation so an agent resolving through the CLI never races a whole-array write. */
 			addReviewComment: {
@@ -1598,7 +1670,8 @@ export type AppRPCSchema = {
 				response: void;
 			};
 			openInApp: {
-				params: { appName: string; path: string };
+				/** `appId` must name a default or user-configured app; anything else is refused. */
+				params: { appId: string; path: string };
 				response: void;
 			};
 			/**
@@ -1782,7 +1855,7 @@ export type AppRPCSchema = {
 				response: PRInfo[];
 			};
 			setTmuxTheme: {
-				params: { theme: "dark" | "light"; preference?: "dark" | "light" | "system"; appearancePreset?: "default" | "cmux" | "clarity" };
+				params: { theme: "dark" | "light"; preference?: "dark" | "light" | "beige" | "system" | "clarity" | "cmux"; appearancePreset?: "default" | "cmux" | "clarity"; beigeTone?: { depth: number; warmth: number } };
 				response: void;
 			};
 			/**
@@ -2199,12 +2272,14 @@ export type AppRPCSchema = {
 			 * paths became strict no longer exists. Once per agent and path per host run.
 			 */
 			staleAgentPath: { agentId: string; agentName: string; path: string; command: string };
+			/** agents.json was unreadable; see AgentsStoreNotice. Also served by getAgentsStoreNotice. */
+			agentsStoreNotice: AgentsStoreNotice;
 			cliToast: {
 				taskId: string | null;
 				projectId: string | null;
 				message: string;
 				/** Renderer translation key for `message`, which stays the English fallback. */
-				messageKey?: "kanban.launchAccountRemoved";
+				messageKey?: CliToastMessageKey;
 				level: "info" | "success" | "error";
 				/** Optional in-app toast lifetime in milliseconds; omitted uses the default. */
 				durationMs?: number;
@@ -2256,6 +2331,8 @@ export type AppRPCSchema = {
 			 * every accumulated reason instead of adding one.
 			 */
 			cliAttention: { taskId: string; reason: string; kind?: "questions"; clear?: boolean };
+			/** A task's count of messages waiting behind an open agent prompt changed; 0 clears it. */
+			heldAgentMessages: { taskId: string; count: number };
 			/**
 			 * CLI-shared images (`dev3 show-image`). Carries the task's shared images
 			 * so the renderer can raise the attention badge and open the lightbox
@@ -2333,6 +2410,8 @@ export type AppRPCSchema = {
 				checks: PRCheckInfo[];
 				prTitle: string | null;
 				isDraft: boolean | null;
+				authorLogin?: string | null;
+				lastCommitAt?: string | null;
 			};
 			/** An automation changed (CRUD, a run fired, nextRunAt advanced) — refresh the Automations panel. */
 			automationsUpdated: { projectId: string };

@@ -20,14 +20,22 @@ vi.mock("../../rpc", () => ({
 	isElectrobun: false,
 }));
 
+// Stub analytics so opening the inline diff doesn't fire a real GA network hit.
+vi.mock("../../analytics", () => ({
+	trackDiffView: vi.fn(),
+	trackEvent: vi.fn(),
+	trackPageView: vi.fn(),
+	agentNameFromId: vi.fn(() => "unknown"),
+}));
+
 // Tracks TaskTerminal mount lifecycle so the `key={taskId}` regression
 // test below can assert that a fresh instance is mounted per task.
 const mountLog: string[] = [];
 const unmountLog: string[] = [];
 
-vi.mock("../TaskInfoPanel", () => ({
-	default: ({ onOpenInlineDiff, isFullPage }: { isFullPage?: boolean; onOpenInlineDiff?: (request: { mode: "branch"; compareLabel: string; focusFile?: string }) => void }) => (
-		<button data-full-page={String(Boolean(isFullPage))} onClick={() => onOpenInlineDiff?.({ mode: "branch", compareLabel: "origin/main" })}>
+vi.mock("../TaskHeader", () => ({
+	default: ({ onOpenInlineDiff }: { onOpenInlineDiff?: (request: { mode: "branch"; compareLabel: string; focusFile?: string }) => void }) => (
+		<button onClick={() => onOpenInlineDiff?.({ mode: "branch", compareLabel: "origin/main" })}>
 			Open Inline Diff
 		</button>
 	),
@@ -111,7 +119,7 @@ describe("TaskWorkspaceView", () => {
 	// project's tasks were never loaded into currentProjectTasks (quick-shell
 	// scratch op, toast / notification click into another project). Before the
 	// fix the view never fetched them, so `task` stayed undefined and the header
-	// chrome (TaskInfoPanel) silently disappeared. It must load its project's
+	// chrome (TaskHeader) silently disappeared. It must load its project's
 	// tasks on mount and hydrate the store so the chrome renders.
 	it("loads its project's tasks on mount and hydrates the store", async () => {
 		const dispatch = vi.fn();
@@ -217,29 +225,8 @@ describe("TaskWorkspaceView", () => {
 		const { rerender } = renderWorkspace(<TaskWorkspaceView {...props} />);
 		expect(document.querySelector('[data-help-id="terminal.task"]')).not.toBeNull();
 
-		rerender(<TaskWorkspaceView {...props} presentation="immersive" />);
+		rerender(<TaskWorkspaceView {...props} immersive />);
 		expect(document.querySelector('[data-help-id="terminal.task"]')).toBeNull();
-	});
-
-	it("keeps overlay presentation local and enters immersive without showing inspector chrome", () => {
-		const props = {
-			projectId: "p1", taskId: "t1", tasks: [task], projects: [project],
-			route: TASK_ROUTE, navigate: vi.fn(), dispatch: vi.fn(), loadTasks: false,
-		};
-		const { rerender } = renderWorkspace(<TaskWorkspaceView {...props} presentation="overlay" />);
-		expect(screen.getByRole("button", { name: "Open Inline Diff" })).toHaveAttribute("data-full-page", "false");
-		expect(getTasksMock).not.toHaveBeenCalled();
-		expect(mountLog).toEqual(["t1"]);
-
-		rerender(<TaskWorkspaceView {...props} presentation="immersive" skipCopyModeReset />);
-		expect(screen.queryByRole("button", { name: "Open Inline Diff" })).not.toBeInTheDocument();
-		expect(document.querySelector('[data-help-id="terminal.task"]')).toBeNull();
-		expect(screen.getByTestId("terminal-view")).toHaveTextContent("terminal:t1");
-		expect(unmountLog).toEqual([]);
-
-		rerender(<TaskWorkspaceView {...props} presentation="full-page" />);
-		expect(screen.getByRole("button", { name: "Open Inline Diff" })).toHaveAttribute("data-full-page", "true");
-		expect(mountLog).toEqual(["t1"]);
 	});
 
 	it("does not reset tmux copy mode when entering immersive fullscreen", () => {
@@ -331,7 +318,11 @@ describe("TaskWorkspaceView", () => {
 		expect(document.activeElement).toBe(screen.getByTestId("terminal-view"));
 	});
 
-	it("has no resizable split when no artifact is docked", () => {
+	// Artifacts are a popup hosted by App, never a pane sibling. The workspace
+	// therefore has no drag-resizable split at all — the resize path that could
+	// wedge the UI does not exist to be reached.
+	// decisions/2026/09/05/artifact-popup-replaces-resizable-panel.md
+	it("has no resizable split beside the terminal", () => {
 		renderWorkspace(
 			<TaskWorkspaceView
 				projectId="p1"
@@ -345,25 +336,6 @@ describe("TaskWorkspaceView", () => {
 		);
 		expect(screen.getByTestId("terminal-view")).toBeInTheDocument();
 		expect(screen.queryAllByRole("separator")).toHaveLength(0);
-	});
-
-	it("keeps the artifact dock through overlay immersion without remounting the terminal", () => {
-		const props = {
-			projectId: "p1", taskId: "t1", tasks: [task], projects: [project],
-			navigate: vi.fn(), dispatch: vi.fn(), loadTasks: false, dockArtifact: true,
-		};
-		const { rerender } = renderWorkspace(<TaskWorkspaceView {...props} presentation="overlay" />);
-		expect(screen.getByTestId("artifact-dock")).toBeInTheDocument();
-		expect(screen.getAllByRole("separator")).toHaveLength(1);
-		rerender(<TaskWorkspaceView {...props} presentation="immersive" skipCopyModeReset />);
-		expect(screen.getByTestId("artifact-dock")).toBeInTheDocument();
-		expect(screen.queryByRole("button", { name: "Open Inline Diff" })).not.toBeInTheDocument();
-		expect(mountLog).toEqual(["t1"]);
-		expect(unmountLog).toEqual([]);
-		rerender(<TaskWorkspaceView {...props} presentation="overlay" dockArtifact={false} />);
-		expect(screen.queryByTestId("artifact-dock")).not.toBeInTheDocument();
-		expect(screen.queryAllByRole("separator")).toHaveLength(0);
-		expect(unmountLog).toEqual([]);
 	});
 
 	// Regression test for the `key={taskId}` prop on TaskTerminal in

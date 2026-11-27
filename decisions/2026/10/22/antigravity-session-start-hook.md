@@ -1,5 +1,7 @@
 # Antigravity: protocol, notes and exact resume through `SessionStart`
 
+Superseded on 2026-11-27 by `decisions/2026/11/27/global-board-and-upstream-project-integration.md`: the fork uses the upstream agy adapter.
+
 ## Context
 
 Antigravity (`agy`) tasks got the dev3 protocol only if the model chose to open the

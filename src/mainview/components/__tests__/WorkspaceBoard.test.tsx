@@ -17,7 +17,7 @@ vi.mock("../../rpc", () => ({
 	} },
 }));
 
-vi.mock("../TaskCard", () => ({
+vi.mock("../WorkspaceTaskCard", () => ({
 	default: ({ task, project, onOpenWorkspaceTask, onDragStart, ports, devServer, resourceUsage, prInfo }: { task: Task; project: Project; onOpenWorkspaceTask?: (task: Task, project: Project, trigger: HTMLElement) => void; onDragStart?: (id: string) => void; ports?: PortInfo[]; devServer?: DevServerSummary; resourceUsage?: ResourceUsage; prInfo?: TaskPRBadgeInfo }) => (
 		<button
 			draggable

@@ -87,14 +87,18 @@ describe("automatic hibernation", () => {
 		expect(scheduler.getSuggestion()?.tasks).toHaveLength(1);
 	});
 
-	it.each([null, NaN, 0])("never treats an unreadable output time (%s) as idle", async value => {
-		await scheduler.tick();
-		now += 10 * MINUTE;
-		output = value;
-		await scheduler.tick();
-		output = now - MINUTE;
-		await scheduler.tick();
-		expect(deps.hibernate).not.toHaveBeenCalled();
+	it("never treats an unreadable output time as idle", async () => {
+		for (const value of [null, NaN, 0]) {
+			scheduler = new AutoHibernateScheduler(deps);
+			output = now - MINUTE;
+			await scheduler.tick();
+			now += 10 * MINUTE;
+			output = value;
+			await scheduler.tick();
+			output = now - MINUTE;
+			await scheduler.tick();
+			expect(deps.hibernate, String(value)).not.toHaveBeenCalled();
+		}
 	});
 
 	it("clears an existing suggestion when the policy is disabled", async () => {

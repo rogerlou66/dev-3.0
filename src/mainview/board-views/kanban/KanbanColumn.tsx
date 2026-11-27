@@ -6,7 +6,7 @@ import { useStatusColors, useStatusColorsInk } from "../../hooks/useStatusColors
 import TipCard from "../../components/TipCard";
 import HelpSpot from "../../components/HelpSpot";
 import { statusHelpTopicId } from "../../help";
-import type { Tip } from "../../tips";
+import type { Tip } from "../../tips/registry";
 import type { BoardTaskCardProps } from "../board-service";
 
 const COLUMN_TASK_LIMIT = 15;

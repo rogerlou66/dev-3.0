@@ -1,6 +1,7 @@
+import { installTerminalImeInputBridge, syncTerminalImeAnchor } from "../terminal-ime";
 import type { ComponentProps } from "react";
 import { render, act, fireEvent, waitFor, cleanup } from "@testing-library/react";
-import TerminalView, { type TerminalHandle, TERMINAL_SYNC_GATE_TIMEOUT_MS, buildResizeDance, buildCursorMoveSequence, clearStaleSelectionOnWrite, installTerminalImeInputBridge, normalizePastedText, syncTerminalImeAnchor } from "../TerminalView";
+import TerminalView, { type TerminalHandle, TERMINAL_SYNC_GATE_TIMEOUT_MS, buildResizeDance, buildCursorMoveSequence, clearStaleSelectionOnWrite, normalizePastedText } from "../TerminalView";
 import { I18nProvider } from "../i18n";
 import { api } from "../rpc";
 import { Terminal } from "ghostty-web";

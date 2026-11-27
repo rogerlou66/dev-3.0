@@ -44,7 +44,7 @@ describe("TaskRefText", () => {
 	});
 
 	it("opens a task on its own board, resolving a bare ref on the text's project", async () => {
-		resolveTaskPrRef.mockResolvedValue({ kind: "task", taskId: "t-9", projectId: "p-2", projectName: "x", seq: 9, title: "T", status: "todo" });
+		resolveTaskPrRef.mockResolvedValue({ kind: "task", taskId: "t-9", projectId: "p-2", projectName: "x", seq: 9, title: "T", status: "in-progress" });
 		const opened = vi.fn();
 		window.addEventListener("rpc:openTaskNavigation", opened as EventListener);
 		wrap(<TaskRefText text="see <seq:9>" contextProjectId="p-1" />);
@@ -53,6 +53,21 @@ describe("TaskRefText", () => {
 		expect(resolveTaskPrRef).toHaveBeenCalledWith({ ref: "seq:9", contextProjectId: "p-1" });
 		expect((opened.mock.calls[0][0] as CustomEvent).detail).toEqual({ kind: "task", taskId: "t-9", projectId: "p-2" });
 		window.removeEventListener("rpc:openTaskNavigation", opened as EventListener);
+	});
+
+	it("opens a task that is not running as its board card, not an empty task view (#2347)", async () => {
+		const opened = vi.fn();
+		window.addEventListener("rpc:openDeepLink", opened as EventListener);
+		for (const status of ["todo", "completed", "cancelled"] as const) {
+			opened.mockClear();
+			resolveTaskPrRef.mockResolvedValue({ kind: "task", taskId: "t-9", projectId: "p-2", projectName: "x", seq: 9, title: "T", status });
+			const { unmount } = wrap(<TaskRefText text="filed <seq:9>" contextProjectId="p-1" />);
+			fireEvent.click(screen.getByRole("button", { name: /<seq:9>/ }));
+			await waitFor(() => expect(opened).toHaveBeenCalled());
+			expect((opened.mock.calls[0][0] as CustomEvent).detail).toEqual({ kind: "task", taskId: "t-9", projectId: "p-2", archived: true });
+			unmount();
+		}
+		window.removeEventListener("rpc:openDeepLink", opened as EventListener);
 	});
 
 	it("opens a PR on GitHub", async () => {
@@ -182,5 +197,33 @@ describe("PrRefSummary", () => {
 		expect(open.getAttribute("href")).toBe("https://github.com/o/r/pull/2191");
 		expect(open.getAttribute("target")).toBe("_blank");
 		expect(open.getAttribute("rel")).toContain("noopener");
+	});
+	it("names the author and the last commit's age, with the exact time on hover", async () => {
+		const { PrRefSummary } = await import("../TaskRefPreviewCard");
+		const lastCommitAt = new Date(Date.now() - 2 * 3_600_000 - 60_000).toISOString();
+		wrap(<PrRefSummary preview={{
+			kind: "pr",
+			target: { kind: "pr", number: 9, projectId: "p-1", projectName: "x", url: "https://github.com/o/r/pull/9" },
+			badge: { number: 9, url: "https://github.com/o/r/pull/9", prTitle: "Fork fix", authorLogin: "outside-dev", lastCommitAt },
+		}} />);
+		const author = screen.getByTestId("pr-byline-author");
+		expect(author.textContent).toBe("outside-dev");
+		expect(author.getAttribute("href")).toBe("https://github.com/outside-dev");
+		expect(author.getAttribute("target")).toBe("_blank");
+		expect(author.closest("[data-testid=pr-byline]")).toBeNull();
+		const commit = screen.getByTestId("pr-byline-commit");
+		expect(commit.textContent).toBe("last commit 2 hours ago");
+		expect(commit.getAttribute("datetime")).toBe(lastCommitAt);
+		expect(commit.getAttribute("title")).toMatch(/^Last commit /);
+	});
+
+	it("drops the byline when GitHub sent neither field (an older cache)", async () => {
+		const { PrRefSummary } = await import("../TaskRefPreviewCard");
+		wrap(<PrRefSummary preview={{
+			kind: "pr",
+			target: { kind: "pr", number: 9, projectId: "p-1", projectName: "x", url: "https://github.com/o/r/pull/9" },
+			badge: { number: 9, url: "https://github.com/o/r/pull/9", prTitle: "Old cache" },
+		}} />);
+		expect(screen.queryByTestId("pr-byline")).toBeNull();
 	});
 });

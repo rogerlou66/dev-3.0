@@ -4,9 +4,10 @@ import type { Project, Task } from "../../shared/types";
 import { routeSpaceId, type AppAction, type Route } from "../state";
 import type { NavigationGuard } from "../navigation-guard";
 import { api } from "../rpc";
-import TaskInfoPanel from "./TaskInfoPanel";
+import TaskHeader from "./TaskHeader";
 import TaskWorkspacePane from "./TaskWorkspacePane";
 import { createUnresolvedCommentsDiffRequest, useTaskInlineDiffState } from "./task-inline-diff";
+
 
 interface TaskWorkspaceViewProps {
 	projectId: string;
@@ -18,9 +19,7 @@ interface TaskWorkspaceViewProps {
 	navigate: (route: Route) => void;
 	dispatch: Dispatch<AppAction>;
 	navigationGuardRef?: MutableRefObject<NavigationGuard | null>;
-	presentation?: "full-page" | "overlay" | "immersive";
-	/** An artifact of the open task should use the docked panel. */
-	dockArtifact?: boolean;
+	immersive?: boolean;
 	isTerminalFullscreen?: boolean;
 	onToggleTerminalFullscreen?: () => void;
 	skipCopyModeReset?: boolean;
@@ -37,15 +36,13 @@ function TaskWorkspaceView({
 	navigate,
 	dispatch,
 	navigationGuardRef,
-	presentation = "full-page",
-	dockArtifact,
+	immersive = false,
 	isTerminalFullscreen,
 	onToggleTerminalFullscreen,
 	skipCopyModeReset,
 	openUnresolvedComments,
 	loadTasks = true,
 }: TaskWorkspaceViewProps) {
-	const immersive = presentation === "immersive";
 	const task = tasks.find((item) => item.id === taskId);
 	const project = projects.find((item) => item.id === projectId);
 	const inlineDiff = useTaskInlineDiffState(route ?? taskId, dispatch);
@@ -55,7 +52,7 @@ function TaskWorkspaceView({
 	// were never loaded into `currentProjectTasks` — e.g. quick-shell jumps
 	// straight to a fresh scratch op in the built-in Operations board, or a
 	// toast / notification click opens a task in a different project. Without the
-	// matching task object the header chrome (TaskInfoPanel: task id, Watch,
+	// matching task object the header chrome (TaskHeader: task id, Watch,
 	// status, tmux controls) silently vanishes and only the bare terminal shows.
 	// Load the project's tasks on mount, mirroring ProjectView, so the chrome
 	// always renders regardless of the entry point.
@@ -75,6 +72,7 @@ function TaskWorkspaceView({
 		};
 	}, [projectId, dispatch, loadTasks]);
 
+
 	useEffect(() => {
 		if (!openUnresolvedComments) {
 			unresolvedRouteKeyRef.current = null;
@@ -90,13 +88,13 @@ function TaskWorkspaceView({
 	return (
 		<div className="flex-1 min-h-0 flex flex-col">
 			{!immersive && task && project && (
-				<TaskInfoPanel
+				<TaskHeader
 					task={task}
 					project={project}
 					dispatch={dispatch}
 					navigate={navigate}
 					tasks={tasks}
-					isFullPage={presentation === "full-page"}
+					isFullPage
 					isTerminalFullscreen={isTerminalFullscreen}
 					onToggleTerminalFullscreen={onToggleTerminalFullscreen}
 					onOpenInlineDiff={inlineDiff.open}
@@ -115,7 +113,6 @@ function TaskWorkspaceView({
 					inlineDiffRequest={inlineDiff.request}
 					onCloseInlineDiff={inlineDiff.close}
 					navigationGuardRef={navigationGuardRef}
-					dockArtifact={dockArtifact}
 					skipCopyModeReset={skipCopyModeReset}
 				/>
 			</div>

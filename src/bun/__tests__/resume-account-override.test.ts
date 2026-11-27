@@ -27,7 +27,7 @@ vi.mock("../agent-transcripts", () => ({
 		panes.map((p) => ({ sessionId: p.sessionId, substituted: false, startFresh: false, verified: true }))),
 	claudeConfigDirHasSession: vi.fn(() => true),
 }));
-vi.mock("../codex-task-selection", () => ({ chooseTaskCodexConversations: vi.fn(async () => new Map()) }));
+vi.mock("../codex-task-selection", () => ({ chooseTaskCodexConversations: vi.fn(async () => new Map()), claimCodexChoices: vi.fn(async () => undefined) }));
 vi.mock("../repo-config", () => ({ resolveProjectEnv: vi.fn(async () => ({})) }));
 vi.mock("../ops-worktree", () => ({ resolveLaunchProject: vi.fn(async (p: Project) => p), rootProjectFor: vi.fn((p: Project) => p) }));
 vi.mock("../tmux", () => ({ DEFAULT_TMUX_SOCKET: "dev3", taskSessionName: (id: string) => `dev3-${id}`, tmux: {} }));
@@ -63,7 +63,8 @@ import { chooseTaskCodexConversations } from "../codex-task-selection";
 import { launchTaskPty } from "../rpc-handlers/tmux-pty/task-launch";
 import { getPushMessage } from "../rpc-handlers/shared-pure";
 import { findTaskAcrossProjects, wakeIfHibernated } from "../rpc-handlers/tmux-pty/task-state";
-import { resumeTaskSession } from "../rpc-handlers/tmux-pty/resume";
+import { claudeResumePickTarget, resumeTaskSession } from "../rpc-handlers/tmux-pty/resume";
+import { log } from "../rpc-handlers/shared-pure";
 import { resolveResumableSessionIds } from "../agent-transcripts";
 import { taskTerminalBackendIdentity } from "../task-terminal-backend";
 
@@ -125,6 +126,21 @@ describe("resume clears the agent-exited mark", () => {
 	});
 });
 
+describe("resume of a foreign-code task", () => {
+	const launchOptions = async (extra: Partial<Task>) => {
+		vi.mocked(agents.resolveCommandForAgent).mockClear();
+		arrange([codexPane, { ...claudePane, main: false, sessionId: "s-extra" }], extra);
+		vi.mocked(chooseTaskCodexConversations).mockResolvedValue(new Map([[0, { sessionId: "s-codex", codexHome: "/codex-home" }]]) as never);
+		await resumeTaskSession("t1");
+		return vi.mocked(agents.resolveCommandForAgent).mock.calls[0][3];
+	};
+
+	it("tells the launch so, and leaves it out for an ordinary task", async () => {
+		expect(await launchOptions({ foreignCode: true })).toMatchObject({ foreignCode: true });
+		expect(await launchOptions({})).not.toHaveProperty("foreignCode");
+	});
+});
+
 describe("resume with an account override", () => {
 	it("keeps every pane's saved account when no override is given", async () => {
 		arrange([claudePane]);
@@ -160,45 +176,33 @@ describe("resume with an account override", () => {
 		expect(vi.mocked(data.updateTask).mock.calls.some((call) => "accountId" in call[2])).toBe(false);
 	});
 
-	it("refuses, before waking anything, an account that cannot see the conversation", async () => {
+	it("refuses, before waking anything, an account that cannot see the conversation — keeping its folder out of the message", async () => {
 		arrange([claudePane]);
 		vi.mocked(claudeConfigDirHasSession).mockReturnValue(false);
-		await expect(resumeTaskSession("t1", { accountId: "acct-split" })).rejects.toMatchObject({ reason: "account-cannot-see-conversation" });
+		const err = await resumeTaskSession("t1", { accountId: "acct-split" }).catch((e: Error) => e);
+		expect(err).toMatchObject({ reason: "account-cannot-see-conversation" });
+		// The refusal reaches toasts and other agents.
+		expect((err as Error).message).not.toContain("/accounts/acct-split");
 		expect(claudeConfigDirHasSession).toHaveBeenCalledWith("/accounts/acct-split", "s-claude");
 		expect(wakeIfHibernated).not.toHaveBeenCalled();
 		expect(launchTaskPty).not.toHaveBeenCalled();
 	});
 
-	it("accepts the project folder's own login when the conversation lives in that folder", async () => {
+	it("accepts the project folder's own login when the conversation lives there, for a saved id or a --continue pane", async () => {
 		arrange([{ ...claudePane, accountId: undefined }]);
 		vi.mocked(claudeConfigDirHasSession).mockReturnValue(false);
 		vi.mocked(agents.claudeLaunchKeepsProjectFolder).mockReturnValue(true);
 		await resumeTaskSession("t1", { accountId: "acct-project-login" });
 		expect(agents.claudeLaunchKeepsProjectFolder).toHaveBeenCalledWith("acct-project-login", expect.objectContaining({ resume: true, sessionId: "s-claude", worktreePath: "/wt" }));
 		expect(launchedAccount()).toBe("acct-project-login");
-	});
 
-	it("still refuses --continue onto the project login for a pane that ran on another account", async () => {
-		arrange([{ ...claudePane, sessionId: null }]);
-		vi.mocked(resolveResumableSessionIds).mockReturnValueOnce([{ sessionId: null, substituted: false, startFresh: false, verified: false }]);
-		vi.mocked(agents.claudeLaunchKeepsProjectFolder).mockReturnValue(true);
-		await expect(resumeTaskSession("t1", { accountId: "acct-project-login" })).rejects.toMatchObject({ reason: "account-cannot-see-conversation" });
-	});
-
-	it("lets --continue onto the project login through for a pane that ran in the project folder", async () => {
+		vi.mocked(launchTaskPty).mockClear();
 		arrange([{ ...claudePane, sessionId: null, accountId: undefined }]);
 		vi.mocked(resolveResumableSessionIds).mockReturnValueOnce([{ sessionId: null, substituted: false, startFresh: false, verified: false }]);
 		vi.mocked(agents.claudeLaunchKeepsProjectFolder).mockReturnValue(true);
 		await resumeTaskSession("t1", { accountId: "acct-project-login" });
 		expect(agents.claudeLaunchKeepsProjectFolder).toHaveBeenCalledWith("acct-project-login", expect.objectContaining({ resume: true, sessionId: undefined }));
 		expect(launchedAccount()).toBe("acct-project-login");
-	});
-
-	it("keeps the account's folder out of the refusal, which reaches toasts and other agents", async () => {
-		arrange([claudePane]);
-		vi.mocked(claudeConfigDirHasSession).mockReturnValue(false);
-		const err = await resumeTaskSession("t1", { accountId: "acct-split" }).catch((e: Error) => e);
-		expect((err as Error).message).not.toContain("/accounts/acct-split");
 	});
 
 	it("treats a re-pick of the pane's own account as no switch", async () => {
@@ -209,27 +213,29 @@ describe("resume with an account override", () => {
 		expect(data.updateTask).not.toHaveBeenCalledWith(project, task.id, { accountId: "acct-old" });
 	});
 
-	it.each([
-		["Auto", "auto", [claudePane]],
-		["a Codex-only task", "acct-new", [codexPane]],
-	] as const)("refuses %s as a resume account", async (_label, accountId, panes) => {
-		arrange([...panes]);
-		await expect(resumeTaskSession("t1", { accountId })).rejects.toMatchObject({ reason: "account-invalid" });
+	it("refuses Auto, a Codex-only task, and an account that cannot launch (with its own reason) as a resume account", async () => {
+		const invalid: Array<[string, PaneSessionEntry[]]> = [["auto", [claudePane]], ["acct-new", [codexPane]]];
+		for (const [accountId, panes] of invalid) {
+			arrange([...panes]);
+			await expect(resumeTaskSession("t1", { accountId }), accountId).rejects.toMatchObject({ reason: "account-invalid" });
+		}
 		expect(launchTaskPty).not.toHaveBeenCalled();
-	});
 
-	it("refuses an account that cannot launch, with its own reason", async () => {
 		arrange([claudePane]);
 		vi.mocked(getActiveClaudeConfigDir).mockRejectedValueOnce(new Error("Unknown Claude account: nope"));
 		await expect(resumeTaskSession("t1", { accountId: "nope" })).rejects.toMatchObject({ reason: "account-invalid", message: "Unknown Claude account: nope" });
 		expect(wakeIfHibernated).not.toHaveBeenCalled();
 	});
 
-	it("refuses a Claude pane with no conversation id: --continue would open the other account's latest", async () => {
+	it("refuses a Claude pane with no conversation id: --continue would open the other account's latest, even onto the project login", async () => {
 		arrange([{ ...claudePane, sessionId: null }]);
 		vi.mocked(resolveResumableSessionIds).mockReturnValueOnce([{ sessionId: null, substituted: false, startFresh: false, verified: false }]);
 		await expect(resumeTaskSession("t1", { accountId: "acct-new" })).rejects.toMatchObject({ reason: "account-cannot-see-conversation" });
 		expect(launchTaskPty).not.toHaveBeenCalled();
+
+		vi.mocked(resolveResumableSessionIds).mockReturnValueOnce([{ sessionId: null, substituted: false, startFresh: false, verified: false }]);
+		vi.mocked(agents.claudeLaunchKeepsProjectFolder).mockReturnValue(true);
+		await expect(resumeTaskSession("t1", { accountId: "acct-project-login" })).rejects.toMatchObject({ reason: "account-cannot-see-conversation" });
 	});
 
 	it("judges only the main pane on the native backend, which relaunches nothing else", async () => {
@@ -249,5 +255,28 @@ describe("resume with an account override", () => {
 		await expect(resumeTaskSession("t1", { accountId: "acct-new" })).rejects.toThrow("already running");
 		release();
 		await first;
+	});
+});
+
+describe("claudeResumePickTarget", () => {
+	it("names the conversation the resume heals to, not the stale saved one, and logs nothing", () => {
+		vi.mocked(resolveResumableSessionIds).mockReturnValueOnce([
+			{ sessionId: "s-codex", substituted: false, startFresh: false, verified: true },
+			{ sessionId: "s-newest", substituted: true, startFresh: false, verified: true },
+		] as never);
+		const task = arrange([codexPane, { ...claudePane, main: false, sessionId: "s-stale" }]);
+		expect(claudeResumePickTarget(task)).toEqual({ sessionId: "s-newest", agentLatest: false, savedAccountId: "acct-old" });
+		expect(log.warn).not.toHaveBeenCalled();
+
+		// A pane the harness resumes with --continue, and the account it ran on.
+		vi.mocked(resolveResumableSessionIds).mockReturnValueOnce([{ sessionId: null, substituted: false, startFresh: false, verified: false }] as never);
+		const latest = arrange([{ ...claudePane, sessionId: null, accountId: undefined }]);
+		expect(claudeResumePickTarget(latest)).toEqual({ sessionId: null, agentLatest: true, savedAccountId: undefined });
+	});
+
+	it("names no conversation for a pane that starts over, and is null when no saved pane runs Claude", () => {
+		vi.mocked(resolveResumableSessionIds).mockReturnValueOnce([{ sessionId: null, substituted: false, startFresh: true, verified: false }] as never);
+		expect(claudeResumePickTarget(arrange([claudePane]))).toEqual({ sessionId: null, agentLatest: false, savedAccountId: "acct-old" });
+		expect(claudeResumePickTarget(arrange([codexPane]))).toBeNull();
 	});
 });

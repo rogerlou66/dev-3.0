@@ -1,5 +1,5 @@
-import { presetForcesDark } from "../shared/appearance-preset";
-import { bootstrapAppearancePreset, getAppearancePreset } from "./appearance-preset";
+import { themeAppearancePreset } from "../shared/appearance-preset";
+import { bootstrapAppearancePreset, syncAppearanceSettings } from "./appearance-preset";
 import "./random-uuid-polyfill";
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
@@ -13,20 +13,23 @@ import { MobileProvider, detectMobile } from "./hooks/useMobile";
 import { debugLog } from "./debug-log";
 import { api, isElectrobun } from "./rpc";
 import { initAutoFullscreen } from "./fullscreen";
-import { initKeyboardLock } from "./keyboard-lock";
+import { initKeyboardLock, isKeyboardLockSupported } from "./keyboard-lock";
+import { initTabCloseGuard } from "./tab-close-guard";
 import { bootstrapZoom } from "./zoom";
 import { bootstrapScrollSpeed } from "./scroll-speed";
 import { bootstrapTerminalFont } from "./terminal-font";
 import { startViewportDiagnostics } from "./viewport-diagnostics";
 import { startRendererHeartbeat } from "./renderer-heartbeat";
-import { getInitialThemeState, getWindowInjectedThemeState } from "./theme-bootstrap";
+import { applyThemeToDocument, getInitialThemeState, getWindowInjectedThemeState } from "./theme-bootstrap";
 import { initThemeColorSync } from "./theme-color";
 import { initStreamerMode } from "./streamer-mode";
 import { buildChannelTitlePrefix } from "../shared/update-channel";
 import RootErrorBoundary from "./components/RootErrorBoundary";
 import MobilePortraitGate from "./components/MobilePortraitGate";
 import { recordError, recordRejection } from "./diagnostics";
-import { startBoardPlugins } from "./board-views/plugins";
+import { startPlugins } from "./plugins/runtime";
+import { BUILTIN_PLUGINS } from "./builtin-plugins";
+import { TaskMarkersProvider } from "./task-markers/TaskMarkers";
 
 // ── Global crash handlers (renderer) ──
 // Catch unhandled errors that would otherwise silently kill the page. Besides
@@ -78,15 +81,15 @@ function applySavedTheme(persist = false) {
 		...injectedThemeState,
 	});
 	injectedThemeState = {};
-	const effectiveTheme = presetForcesDark(getAppearancePreset()) ? "dark" : resolved;
-	document.documentElement.dataset.theme = effectiveTheme;
+	applyThemeToDocument(preference, resolved);
 	localStorage.setItem("dev3-theme", preference);
-	if (persist) api.request.setTmuxTheme({ theme: effectiveTheme, preference }).catch(() => {});
+	if (persist) api.request.setTmuxTheme({ theme: resolved, preference, appearancePreset: themeAppearancePreset(preference) }).catch(() => {});
 }
 
 bootstrapTerminalFont();
 bootstrapAppearancePreset();
 applySavedTheme();
+api.request.getGlobalSettings().then(syncAppearanceSettings).catch(() => {});
 systemThemeMq.addEventListener("change", () => applySavedTheme(true));
 initThemeColorSync();
 
@@ -96,15 +99,23 @@ bootstrapZoom();
 // Apply saved streamer mode (privacy masking) before React mounts
 initStreamerMode();
 
-// Mobile remote mode: enter fullscreen on the first tap after load (browser
-// chrome wastes a big share of a phone screen). Desktop/Electrobun only get
-// the fullscreenchange subscription for the menu toggle. See fullscreen.ts.
-initAutoFullscreen({ mobile: !isElectrobun && detectMobile() });
+// Remote mode: enter fullscreen on the first tap after load — on a phone for the
+// screen space, on a desktop Chromium so Keyboard Lock can hand ⌘W / Ctrl+W to
+// the page (setting `remoteAutoFullscreen`). The Electrobun shell only gets the
+// fullscreenchange subscription for the menu toggle. See fullscreen.ts.
+initAutoFullscreen({
+	mobile: !isElectrobun && detectMobile(),
+	desktop: !isElectrobun && isKeyboardLockSupported(),
+});
 
 // Browser remote mode: while fullscreen, ask the browser for its own combos
 // (⌘W, ⌘T, ⌘1–9, zoom) so the desktop keymap works verbatim. Chromium-only and
 // a pure upgrade — everything still works without it. See keyboard-lock.ts.
 initKeyboardLock();
+
+// Browser remote mode: a stray ⌘W / Ctrl+W asks before closing the tab
+// (the browser's own beforeunload prompt). See tab-close-guard.ts.
+initTabCloseGuard();
 
 // Load saved terminal scroll speed into cache before terminals mount
 bootstrapScrollSpeed();
@@ -152,8 +163,8 @@ async function bootstrap() {
 		document.title = "dev-3.0";
 	}
 
-	// The board-view runtime (Cordis root + built-in views) is up before the first board renders.
-	startBoardPlugins();
+	// The plugin runtime (Cordis root + every built-in plugin, see builtin-plugins.ts) is up before the first render.
+	startPlugins(BUILTIN_PLUGINS);
 
 	debugLog("boot", "[main] Rendering React app...");
 	// RootErrorBoundary wraps the providers (not just <App/>) so a crash in
@@ -165,7 +176,9 @@ async function bootstrap() {
 				<MobileProvider>
 					<I18nProvider>
 						<MobilePortraitGate>
-							<App />
+							<TaskMarkersProvider>
+								<App />
+							</TaskMarkersProvider>
 						</MobilePortraitGate>
 					</I18nProvider>
 				</MobileProvider>

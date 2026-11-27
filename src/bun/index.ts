@@ -1,4 +1,3 @@
-import { presetForcesDark } from "../shared/appearance-preset";
 import { stopAgentMessageLogWatches } from "./agent-message-log-watch";
 import { probeDevServer, resolveMainViewUrl } from "./main-view-url";
 import { startBoardCopy, stopBoardCopy } from "./board-copy";
@@ -20,7 +19,7 @@ import { startRendererWatchdog } from "./renderer-watchdog";
 import { applyArtifactFreezeRecovery, markArtifactFreezeRecovered, recordArtifactFreezeEvidence } from "./artifact-freeze-recovery";
 import { getLocalVersion } from "./app-version";
 import { loadSettings, loadSettingsSync } from "./settings";
-import { applySavedTmuxPanePreferences, writeTmuxConfigs } from "./tmux/config";
+import { applySavedTmuxPanePreferences, writeTmuxConfigs, tmuxThemeFor } from "./tmux/config";
 import { setCurrentUiTheme } from "./theme-state";
 import { shouldAutoOpenDevTools } from "./devtools-auto-open";
 import { installSignalQuitConfirmation, isQuitConfirmed, markQuitConfirmed, markQuitDialogPending } from "./quit-manager";
@@ -600,9 +599,9 @@ setFocusMode(loadSettingsSync().focusMode === true);
 const initialAppearance = loadSettingsSync();
 applySavedTmuxPanePreferences(initialAppearance);
 writeTmuxConfigs();
-const initialUiTheme = presetForcesDark(initialAppearance.appearancePreset) ? "dark" : initialAppearance.resolvedTheme ?? "dark";
+const initialUiTheme = initialAppearance.resolvedTheme ?? "dark";
 setCurrentUiTheme(initialUiTheme);
-await (await import("./pty-server")).applyTmuxTheme(initialUiTheme, { appearancePreset: initialAppearance.appearancePreset });
+await (await import("./pty-server")).applyTmuxTheme(tmuxThemeFor(initialAppearance.theme, initialUiTheme), { appearancePreset: initialAppearance.appearancePreset });
 
 // `exposedPortsChanged` rides its own hook because port-tunnels lives below
 // rpc-handlers — same broadcast target as above.

@@ -23,6 +23,8 @@ function renderSection(settings: Partial<GlobalSettings> = {}) {
 				caffeinateAvailable
 				onRemoteTunnelChange={onRemoteTunnelChange}
 				onRemotePortChange={onRemotePortChange}
+				onRemoteConfirmTabCloseToggle={vi.fn()}
+				onRemoteAutoFullscreenToggle={vi.fn()}
 				onStaticAccessCodeChange={onStaticAccessCodeChange}
 				onPreventSleepToggle={vi.fn()}
 				onResourceLevelsChange={onResourceLevelsChange}

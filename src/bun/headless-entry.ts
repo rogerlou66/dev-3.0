@@ -1,4 +1,3 @@
-import { presetForcesDark } from "../shared/appearance-preset";
 import { stopAgentMessageLogWatches } from "./agent-message-log-watch";
 import { startBoardCopy, stopBoardCopy } from "./board-copy";
 import { startAutoHibernate, stopAutoHibernate } from "./auto-hibernate";
@@ -30,7 +29,7 @@ import { dirname, resolve } from "node:path";
 import { handlers, setPushMessage, getPushMessage, setAppForeground, handleBellAutoStatus, startMergeDetectionPoller, startPRDetectionPoller, handlePaneExited, setFocusMode } from "./rpc-handlers";
 import { createLogger, getLogPath } from "./logger";
 import { DEV3_HOME } from "./paths";
-import { applySavedTmuxPanePreferences, writeTmuxConfigs } from "./tmux/config";
+import { applySavedTmuxPanePreferences, writeTmuxConfigs, tmuxThemeFor } from "./tmux/config";
 import { setCurrentUiTheme } from "./theme-state";
 import { ensureDev3CliSymlink } from "./cli-self-install";
 import { managedCliWriteAllowed } from "./managed-cli-guard";
@@ -213,7 +212,7 @@ log.info("CLI socket server ready", { path: cliSocketPath });
 }
 
 // ── PTY / port scanner / resource monitor (dynamic import so PATH is patched first) ──
-const { setOnPtyDied, setOnBell, setOnPaneExited, setOnOsc52Copy, getActiveSessionIds, getPtyPort } = await import("./pty-server");
+const { setOnPtyDied, setOnBell, setOnPaneExited, setOnOsc52Copy, getActiveSessionIds, getPtyPort, registerBackpressureProbe } = await import("./pty-server");
 const { setNativeDevServerProbe, setNativePaneRecordsReader, startPortScanPoller, stopPortScanPoller } = await import("./port-scanner");
 const { startResourceMonitor, stopResourceMonitor } = await import("./resource-monitor");
 const { startRateLimitMonitor, stopRateLimitMonitor } = await import("./rate-limit-monitor");
@@ -243,9 +242,9 @@ const startupSettings = await loadSettings();
 setFocusMode(startupSettings.focusMode === true);
 applySavedTmuxPanePreferences(startupSettings);
 writeTmuxConfigs();
-const initialUiTheme = presetForcesDark(startupSettings.appearancePreset) ? "dark" : startupSettings.resolvedTheme ?? "dark";
+const initialUiTheme = startupSettings.resolvedTheme ?? "dark";
 setCurrentUiTheme(initialUiTheme);
-await (await import("./pty-server")).applyTmuxTheme(initialUiTheme, { appearancePreset: startupSettings.appearancePreset });
+await (await import("./pty-server")).applyTmuxTheme(tmuxThemeFor(startupSettings.theme, initialUiTheme), { appearancePreset: startupSettings.appearancePreset });
 
 // Port-tunnels module needs the same broadcast hook for `exposedPortsChanged`
 // events so connected browsers see new public URLs appear in real time.
@@ -269,6 +268,7 @@ await startRemoteAccessServer({
 		return await handler(params);
 	},
 	getPtyPort,
+	registerBackpressureProbe,
 	onLastRpcClientGone: () => setAppForeground(false),
 	onQrTokenConsumed: () => {
 		getPushMessage()?.("qrTokenConsumed", {});

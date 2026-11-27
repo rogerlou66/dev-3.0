@@ -5,7 +5,7 @@ import { LOCAL_MERGE_SHARED_FOLDER_ERROR, MAX_TASK_NOTES_KEPT, OWN_WORKTREE_NOT_
 import { ENV_UNSET } from "../../shared/agent-accounts";
 import { ptyWsUrl } from "../pty-server-access";
 import * as agentAccounts from "../agent-accounts";
-import { chooseTaskCodexConversations } from "../codex-task-selection";
+import { chooseTaskCodexConversations, claimCodexChoices } from "../codex-task-selection";
 import {
 	activatePane,
 	closePane,
@@ -250,7 +250,7 @@ vi.mock("../agent-prompt-native", () => ({
 	NATIVE_PROMPT_DELIVERY_METHOD: "_native.deliverPrompt",
 }));
 
-vi.mock("../codex-task-selection", () => ({ chooseTaskCodexConversations: vi.fn(async () => new Map()) }));
+vi.mock("../codex-task-selection", () => ({ chooseTaskCodexConversations: vi.fn(async () => new Map()), claimCodexChoices: vi.fn(async () => undefined) }));
 
 // Unit-tested on its own; here only its place in each handler matters.
 vi.mock("../agent-launch-availability", () => ({
@@ -275,7 +275,6 @@ vi.mock("../agents", () => ({
 	ensureClaudeConfigDir: vi.fn(),
 	ensureCodexTrust: vi.fn(),
 	ensureGeminiTrust: vi.fn(),
-	ensureAntigravityTrust: vi.fn(),
 	getCodexVersionCached: vi.fn(() => null),
 	isClaudeCommand: vi.fn(() => false),
 	skillInvocationPrefix: vi.fn((command: string) => (command === "codex" ? "$" : "/")),
@@ -554,7 +553,8 @@ const { _resetLifecycleActorsForTest } = await import("../lifecycle/service");
  */
 function bridgeLockedWrites(): void {
 	vi.mocked(data.updateTaskWith).mockImplementation(async (project, taskId, mutator) => {
-		const current = await data.getTask(project, taskId);
+		// A launch reads the row only to clear a stale launch failure; handler tests seed no row for it.
+		const current = (await data.getTask(project, taskId)) ?? ({} as Task);
 		const { updates, result } = await mutator(current);
 		if (Object.keys(updates).length === 0) return { task: current, result };
 		const written = await data.updateTask(project, taskId, updates);
@@ -565,6 +565,11 @@ function bridgeLockedWrites(): void {
 beforeEach(async () => {
 	await _resetLifecycleActorsForTest();
 	bridgeLockedWrites();
+	// A created session exists, as in real tmux. Without this, a test that stubbed the
+	// pre-launch probe to false made every launch poll ~1 s for a session that never came.
+	vi.mocked(pty.createSession).mockImplementation(() => {
+		vi.mocked(pty.tmuxSessionExists).mockResolvedValue(true);
+	});
 });
 
 // ---- Test helpers ----
@@ -837,6 +842,19 @@ describe("handleBellAutoStatus", () => {
 		await handleBellAutoStatus("task-1");
 
 		expect(data.updateTask).toHaveBeenCalledWith(project, "task-1", expect.objectContaining({ status: "user-questions" }), { ifStatus: "in-progress" });
+	});
+
+	it("leaves an agy task alone: its statusLine reports the wait, and its own turn-end bell must not undo Stop", async () => {
+		const task = makeTask({
+			status: "in-progress",
+			sessionState: { panes: [{ paneId: "%1", sessionId: null, agentCmd: "agy", agentId: "builtin-agy", configId: null, main: true }] },
+		} as Partial<Task>);
+		vi.mocked(data.loadProjects).mockResolvedValue([makeProject()]);
+		vi.mocked(data.loadTasks).mockResolvedValue([task]);
+
+		await handleBellAutoStatus("task-1");
+
+		expect(data.updateTask).not.toHaveBeenCalled();
 	});
 
 	it("still moves a Cursor task: its hooks only account usage", async () => {
@@ -2590,7 +2608,17 @@ describe("handlers.saveGlobalSettings", () => {
 		);
 	});
 
-	// The renderer sends a whole snapshot taken when it loaded, and the legacy id
+	// The Beige sliders save through setTmuxTheme, after the Settings snapshot was taken:
+	// trusting the payload put the tone back on the next unrelated toggle.
+	it("keeps the stored beige tone when the renderer's snapshot predates it", async () => {
+		vi.mocked(loadSettings).mockResolvedValue({ beigeDepth: 0.8, beigeWarmth: 0.9 } as GlobalSettings);
+
+		await handlers.saveGlobalSettings({ beigeDepth: 0.15, beigeWarmth: 0.5 } as unknown as GlobalSettings);
+
+		expect(saveSettings).toHaveBeenCalledWith(expect.objectContaining({ beigeDepth: 0.8, beigeWarmth: 0.9 }));
+	});
+
+	// The renderer sends a whole snapshot taken when it loaded, and the analytics id
 	// is minted by the host afterwards — trusting the payload erased it, so the
 	// install got a fresh id (and lost its flag targeting) on every launch.
 	it("keeps the stored legacy id when the renderer's snapshot predates it", async () => {
@@ -2813,9 +2841,9 @@ describe("handlers.saveGlobalSettings", () => {
 	);
 
 	it.skipIf(process.platform === "win32")("retains cmux while rewriting shell and dimming settings", async () => {
-		vi.mocked(loadSettings).mockResolvedValue({ appearancePreset: "cmux", theme: "light", terminalShell: "sh" } as GlobalSettings);
+		vi.mocked(loadSettings).mockResolvedValue({ appearancePreset: "cmux", theme: "cmux", terminalShell: "sh" } as GlobalSettings);
 		await handlers.saveGlobalSettings({ appearancePreset: "cmux", theme: "light", terminalShell: "bash", dimInactivePanes: false } as GlobalSettings);
-		expect(pty.applyTmuxTheme).toHaveBeenCalledWith("dark", { appearancePreset: "cmux", paneDimming: false });
+		expect(pty.applyTmuxTheme).toHaveBeenCalledWith("cmux", { appearancePreset: "cmux", paneDimming: false });
 	});
 
 	it.skipIf(process.platform === "win32")("leaves tmux alone when the shell did not change", async () => {
@@ -2867,23 +2895,23 @@ describe("handlers.setTmuxTheme", () => {
 			setPushMessage(() => {});
 		}
 	});
-	it("saves the original preference when enabling cmux for the first time", async () => {
+	it("stores cmux as the unified preference while mirroring its legacy field", async () => {
 		vi.clearAllMocks();
 		vi.mocked(loadSettings).mockResolvedValue({} as GlobalSettings);
 		await handlers.setTmuxTheme({ theme: "dark", preference: "light", appearancePreset: "cmux" });
 		expect(saveSettings).toHaveBeenCalledWith(expect.objectContaining({
-			appearancePreset: "cmux", theme: "light", resolvedTheme: "dark",
+			appearancePreset: "cmux", theme: "cmux", resolvedTheme: "dark",
 		}));
 	});
 
-	it("pins cmux to dark and keeps the saved preference when an older client requests light", async () => {
+	it("allows an explicit Light selection to replace cmux", async () => {
 		vi.clearAllMocks();
 		vi.mocked(loadSettings).mockResolvedValue({ appearancePreset: "cmux", theme: "system" } as GlobalSettings);
 		await handlers.setTmuxTheme({ theme: "light", preference: "light" });
 		expect(saveSettings).toHaveBeenCalledWith(expect.objectContaining({
-			appearancePreset: "cmux", theme: "system", resolvedTheme: "dark",
+			appearancePreset: "default", theme: "light", resolvedTheme: "light",
 		}));
-		expect(pty.applyTmuxTheme).toHaveBeenCalledWith("dark", { appearancePreset: "cmux" });
+		expect(pty.applyTmuxTheme).toHaveBeenCalledWith("light", { appearancePreset: "default" });
 	});
 
 	it("allows an explicit return to Default to restore a light theme", async () => {
@@ -2912,6 +2940,43 @@ describe("handlers.setTmuxTheme", () => {
 			resolvedTheme: "light",
 		}));
 		expect(pty.applyTmuxTheme).toHaveBeenCalledWith("light", { appearancePreset: "default" });
+	});
+
+	it("saves a new beige tone and broadcasts it so other windows follow", async () => {
+		const push = vi.fn();
+		setPushMessage(push);
+		vi.mocked(loadSettings).mockResolvedValue({ theme: "beige", beigeDepth: 0.15, beigeWarmth: 0.5 } as GlobalSettings);
+
+		await handlers.setTmuxTheme({ theme: "light", preference: "beige", beigeTone: { depth: 0.6, warmth: 0.5 } });
+
+		const saved = vi.mocked(saveSettings).mock.calls[0][0];
+		expect(saved).toMatchObject({ theme: "beige", beigeDepth: 0.6, beigeWarmth: 0.5 });
+		expect(push).toHaveBeenCalledWith("globalSettingsUpdated", saved);
+		expect(pty.applyTmuxTheme).toHaveBeenCalledWith("beige", { appearancePreset: "default" });
+	});
+
+	it.each(["clarity", "cmux"] as const)("saves an unsettled Beige tone atomically when selecting %s", async (preference) => {
+		vi.mocked(loadSettings).mockResolvedValue({ theme: "beige", beigeDepth: 0.15, beigeWarmth: 0.5 } as GlobalSettings);
+		await handlers.setTmuxTheme({
+			theme: "dark", preference, appearancePreset: preference,
+			beigeTone: { depth: 0.8, warmth: 0.9 },
+		});
+		expect(saveSettings).toHaveBeenCalledWith(expect.objectContaining({
+			theme: preference, appearancePreset: preference, resolvedTheme: "dark",
+			beigeDepth: 0.8, beigeWarmth: 0.9,
+		}));
+		expect(pty.applyTmuxTheme).toHaveBeenCalledWith(preference === "cmux" ? "cmux" : "dark", { appearancePreset: preference });
+	});
+
+	it("keeps the saved tone and stays quiet when a window sends none", async () => {
+		const push = vi.fn();
+		setPushMessage(push);
+		vi.mocked(loadSettings).mockResolvedValue({ theme: "beige", appearancePreset: "default", resolvedTheme: "light", beigeDepth: 0.6, beigeWarmth: 0.7 } as GlobalSettings);
+
+		await handlers.setTmuxTheme({ theme: "light", preference: "beige" });
+
+		expect(saveSettings).toHaveBeenCalledWith(expect.objectContaining({ beigeDepth: 0.6, beigeWarmth: 0.7 }));
+		expect(push).not.toHaveBeenCalled();
 	});
 });
 
@@ -8346,6 +8411,7 @@ describe("handlers.getPtyUrl", () => {
 		setPushMessage(push);
 		vi.mocked(pty.hasSession).mockReturnValue(false);
 		vi.mocked(pty.tmuxSessionExists).mockResolvedValue(tmuxAlive);
+		vi.mocked(pty.createSession).mockImplementation(() => {}); // the session never appears
 		vi.mocked(pty.getPtyPort).mockReturnValue(9999);
 		vi.mocked(data.loadProjects).mockResolvedValue([project]);
 		vi.mocked(data.getTask).mockResolvedValue(task);
@@ -11538,6 +11604,18 @@ describe("handlers.spawnAgentInTask", () => {
 		expect(agents.resolveCommandForAgent).toHaveBeenLastCalledWith("claude-bedrock", "c", expect.anything(), expect.objectContaining({ bedrockProfile: null }));
 	});
 
+	it("a spawn into a foreign-code task says so, so no agent pre-trusts the branch", async () => {
+		const project = makeProject();
+		const task = makeTask({ id: "abcd1234-full-id", worktreePath: "/tmp/wt", foreignCode: true });
+		(data.getProject as any).mockResolvedValue(project);
+		(data.getTask as any).mockResolvedValue(task);
+		(data.updateTask as any).mockResolvedValue(task);
+		(agents.resolveCommandForAgent as any).mockResolvedValue({ command: "agy", extraEnv: {} });
+		mockSpawn.mockReturnValue({ stderr: new Response(""), stdout: new Response(""), exited: Promise.resolve(0) });
+		await handlers.spawnAgentInTask({ taskId: task.id, projectId: "proj-1", agentId: "builtin-agy", configId: "c" });
+		expect(agents.resolveCommandForAgent).toHaveBeenLastCalledWith("builtin-agy", "c", expect.anything(), expect.objectContaining({ foreignCode: true }));
+	});
+
 	it("uses resolveCommandForProject when agentId is null", async () => {
 		const project = makeProject();
 		const task = makeTask({ id: "abcd1234-full-id", worktreePath: "/tmp/wt" });
@@ -11911,6 +11989,22 @@ describe("handlers.spawnBugHuntersInTask", () => {
 		);
 
 		expect(vi.mocked(agents.resolveCommandForAgent).mock.calls.map((call) => call[3]?.protocolMode)).toEqual(["shared-folder"]);
+	});
+
+	it("launches a hunter on a foreign-code task with foreignCode set", async () => {
+		const project = makeProject();
+		const task = makeTask({ id: "abcd1234-full-id", worktreePath: "/tmp/wt", foreignCode: true });
+		(data.getProject as any).mockResolvedValue(project);
+		(data.getTask as any).mockResolvedValue(task);
+		(agents.resolveCommandForAgent as any).mockResolvedValue({ command: "claude", extraEnv: {} });
+		makeSplitMock(["%10"]);
+
+		await runLaunch(
+			handlers.spawnBugHuntersInTask({ taskId: "abcd1234-full-id", projectId: "proj-1", agentId: "builtin-claude", configId: "claude-default", count: 1 }),
+			1,
+		);
+
+		expect(vi.mocked(agents.resolveCommandForAgent).mock.calls.map((call) => call[3]?.foreignCode)).toEqual([true]);
 	});
 
 	it("creates N panes: first horizontal 50% off the session, rest vertical off the previous right pane", async () => {
@@ -13227,6 +13321,27 @@ describe("restartTask (start fresh) floors the Codex scan", () => {
 	});
 });
 
+describe("restartTask (start fresh) replaces every agent of the task", () => {
+	beforeEach(() => vi.clearAllMocks());
+
+	it("forgets the waits and remembered lanes of the agy panes it replaces", async () => {
+		const { addAgyPending, agyPendingSessionsOf } = await import("../agy-session-state");
+		const { getApprovalResumeStatus, rememberResumeStatus } = await import("../approval-resume-status");
+		const task = makeTask({ sessionState: { panes: [{ agentCmd: "agy", agentId: "builtin-agy", configId: "agy-auto-neon-high", sessionId: "conv-old", paneId: "%1" }] } });
+		mockTaskWrites(task);
+		vi.mocked(data.loadProjects).mockResolvedValue([makeProject()]);
+		vi.mocked(data.loadVirtualProjects).mockResolvedValue([]);
+		vi.mocked(pty.hasSession).mockReturnValue(false);
+		addAgyPending(task.id, "conv-old", Date.now(), "%1");
+		rememberResumeStatus(`${task.id}:conv-old`, "in-progress");
+
+		await handlers.restartTask({ taskId: task.id });
+
+		expect(agyPendingSessionsOf(task.id).size).toBe(0);
+		expect(getApprovalResumeStatus(`${task.id}:conv-old`)).toBeUndefined();
+	});
+});
+
 describe("restartTask clears the agent-exited mark", () => {
 	beforeEach(() => vi.clearAllMocks());
 	const FLAG = "2026-11-13T10:00:00.000Z";
@@ -13520,7 +13635,8 @@ describe("resumeTask resumes the Codex conversations the selection engine chose"
 		chose([0, sessionId, home]);
 		try {
 			await handlers.resumeTask({ taskId: task.id });
-			expect(chooseTaskCodexConversations).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ id: task.id }), [expect.objectContaining({ sessionId })], "explicit-resume", expect.objectContaining({ persist: true }));
+			expect(chooseTaskCodexConversations).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ id: task.id }), [expect.objectContaining({ sessionId })], "explicit-resume", expect.objectContaining({ persist: false }));
+			expect(claimCodexChoices).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ id: task.id }), expect.anything(), [expect.objectContaining({ sessionId })], expect.any(Map));
 			expect(pty.createSession).toHaveBeenLastCalledWith(task.id, project.id, task.worktreePath, expect.any(String), expect.objectContaining({ CODEX_HOME: home }), expect.any(String));
 			expect((await data.getTask(project, task.id)).sessionState?.panes[0]).toMatchObject({ sessionId, accountId: "account-b" });
 		} finally { accountSpy.mockRestore(); }
@@ -14118,7 +14234,7 @@ describe("wake of a Codex task whose pane record was lost", () => {
 		vi.mocked(chooseTaskCodexConversations).mockResolvedValue(new Map([[0, { sessionId: recorded, codexHome: home }]]));
 		await handlers.resumeTask({ taskId: task.id });
 		expect(chooseTaskCodexConversations).toHaveBeenCalledTimes(1);
-		expect(chooseTaskCodexConversations).toHaveBeenCalledWith(expect.anything(), expect.anything(), [expect.objectContaining({ sessionId: recorded })], "explicit-resume", expect.objectContaining({ persist: true }));
+		expect(chooseTaskCodexConversations).toHaveBeenCalledWith(expect.anything(), expect.anything(), [expect.objectContaining({ sessionId: recorded })], "explicit-resume", expect.objectContaining({ persist: false }));
 	});
 });
 
@@ -14282,6 +14398,24 @@ describe("launchTaskPty", () => {
 		const options = vi.mocked(agents.resolveCommandForAgent).mock.calls[0][3];
 		expect(options).not.toHaveProperty("autoRouting");
 		expect(options).toMatchObject({ accountId: "acct-a", resume: true });
+	});
+
+	it("routes a never-started relaunch like a first launch and pins the new pick on the pane", async () => {
+		const project = makeProject();
+		const task = makeTask({ accountId: "acct-a", accountPick: { reason: { code: "lowest-short", short: 90, nextShort: 95 }, at: "2026-11-19T10:00:00Z" } } as never);
+		const reason = { code: "lowest-short" as const, short: 20, nextShort: 60 };
+		vi.mocked(agents.resolveCommandForAgent).mockResolvedValueOnce({
+			command: "claude", extraEnv: {}, agent: { baseCommand: "claude" }, resolvedAccountId: "acct-b",
+			accountPick: { accountId: "acct-b", label: "B", reason },
+		} as never);
+
+		await launchTaskPty(project, task, "/tmp/wt", "builtin-claude", "claude-default", false, true, { accountId: "auto", freshSessionId: "new-id", freshWithTaskPrompt: true });
+
+		const options = vi.mocked(agents.resolveCommandForAgent).mock.calls[0][3];
+		expect(options).toMatchObject({ accountId: "auto", sessionId: "new-id", autoRouting: expect.objectContaining({ reservationKey: "k" }) });
+		const patch = vi.mocked(data.updateTask).mock.calls.map(([, , updates]) => updates).find((u) => u.sessionState);
+		expect(patch).toMatchObject({ accountId: "acct-b", accountPick: { reason } });
+		expect(patch?.sessionState?.panes[0].accountId).toBe("acct-b");
 	});
 
 	it("does not append manual review instructions for Claude launches when automatic review is enabled", async () => {
@@ -14552,6 +14686,7 @@ describe("launchTaskPty", () => {
 		const project = makeProject();
 		const task = makeTask();
 		vi.mocked(pty.tmuxSessionExists).mockResolvedValue(false);
+		vi.mocked(pty.createSession).mockImplementation(() => {}); // the session never appears
 
 		try {
 			const launch = launchTaskPty(project, task, "/tmp/wt", "builtin-claude", "claude-default");
@@ -14572,6 +14707,7 @@ describe("launchTaskPty", () => {
 		const project = makeProject();
 		const task = makeTask();
 		vi.mocked(pty.tmuxSessionExists).mockResolvedValue(false);
+		vi.mocked(pty.createSession).mockImplementation(() => {}); // the session never appears
 		const mismatchSpy = vi.spyOn(tmux, "serverVersionMismatch").mockReturnValue({
 			clientVersion: "3.6a",
 			serverVersion: "3.7a",
@@ -18512,19 +18648,25 @@ describe("handlers.openInApp", () => {
 	beforeEach(() => {
 		vi.clearAllMocks();
 		vi.mocked(existsSync).mockReturnValue(true);
+		vi.mocked(loadSettings).mockResolvedValue({ externalApps: [{ id: "custom-fork", name: "Fork", macAppName: "Fork" }] } as any);
 	});
 
 	it("opens a path in Finder via `open <path>`", async () => {
-		await handlers.openInApp({ appName: "Finder", path: "/tmp/work" });
+		await handlers.openInApp({ appId: "finder", path: "/tmp/work" });
 		expect(mockSpawn).toHaveBeenCalledWith(["open", "/tmp/work"], expect.anything());
 	});
 
 	it("opens non-Zed editors via `open -a <app> <path>`", async () => {
-		await handlers.openInApp({ appName: "Visual Studio Code", path: "/tmp/work" });
+		await handlers.openInApp({ appId: "vscode", path: "/tmp/work" });
 		expect(mockSpawn).toHaveBeenCalledWith(
 			["open", "-a", "Visual Studio Code", "/tmp/work"],
 			expect.anything(),
 		);
+	});
+
+	it("still opens an app the user added in Settings", async () => {
+		await handlers.openInApp({ appId: "custom-fork", path: "/tmp/work" });
+		expect(mockSpawn).toHaveBeenCalledWith(["open", "-a", "Fork", "/tmp/work"], expect.anything());
 	});
 
 	it("opens Zed in a NEW window via the bundled Zed CLI `-n` flag", async () => {
@@ -18532,7 +18674,7 @@ describe("handlers.openInApp", () => {
 		vi.mocked(existsSync).mockImplementation(
 			(p) => p === "/Applications/Zed.app/Contents/MacOS/cli",
 		);
-		await handlers.openInApp({ appName: "Zed", path: "/tmp/work" });
+		await handlers.openInApp({ appId: "zed", path: "/tmp/work" });
 		expect(mockSpawn).toHaveBeenCalledWith(
 			["/Applications/Zed.app/Contents/MacOS/cli", "-n", "/tmp/work"],
 			expect.anything(),
@@ -18542,7 +18684,7 @@ describe("handlers.openInApp", () => {
 	it("prefers a Zed CLI on PATH over the app bundle", async () => {
 		// All candidates exist → the first (PATH binary) wins.
 		vi.mocked(existsSync).mockReturnValue(true);
-		await handlers.openInApp({ appName: "Zed", path: "/tmp/work" });
+		await handlers.openInApp({ appId: "zed", path: "/tmp/work" });
 		expect(mockSpawn).toHaveBeenCalledWith(
 			["/usr/local/bin/zed", "-n", "/tmp/work"],
 			expect.anything(),
@@ -18551,7 +18693,7 @@ describe("handlers.openInApp", () => {
 
 	it("falls back to `open -a Zed` when no Zed CLI is found", async () => {
 		vi.mocked(existsSync).mockReturnValue(false);
-		await handlers.openInApp({ appName: "Zed", path: "/tmp/work" });
+		await handlers.openInApp({ appId: "zed", path: "/tmp/work" });
 		expect(mockSpawn).toHaveBeenCalledWith(
 			["open", "-a", "Zed", "/tmp/work"],
 			expect.anything(),
@@ -18560,17 +18702,30 @@ describe("handlers.openInApp", () => {
 
 	it("rejects relative paths and path traversal", async () => {
 		await expect(
-			handlers.openInApp({ appName: "Zed", path: "relative/path" }),
+			handlers.openInApp({ appId: "zed", path: "relative/path" }),
 		).rejects.toThrow("Invalid path");
 		await expect(
-			handlers.openInApp({ appName: "Zed", path: "/tmp/../etc/passwd" }),
+			handlers.openInApp({ appId: "zed", path: "/tmp/../etc/passwd" }),
 		).rejects.toThrow("Invalid path");
+		expect(mockSpawn).not.toHaveBeenCalled();
 	});
 
-	it("rejects app names containing a slash", async () => {
-		await expect(
-			handlers.openInApp({ appName: "../evil", path: "/tmp/work" }),
-		).rejects.toThrow("Invalid app name");
+	// Only a known id launches anything: an app name, a path or an unknown id is refused before any spawn.
+	it.each([
+		["an unknown id", "not-an-app"],
+		["a bare app name", "Visual Studio Code"],
+		["an absolute path", "/Applications/Calculator.app"],
+		["a path-like name", "../evil"],
+		["an empty id", ""],
+	])("refuses %s without spawning", async (_what, appId) => {
+		await expect(handlers.openInApp({ appId, path: "/tmp/work" })).rejects.toThrow("Unknown app");
+		expect(mockSpawn).not.toHaveBeenCalled();
+	});
+
+	it("refuses a user-configured app whose name is a path", async () => {
+		vi.mocked(loadSettings).mockResolvedValue({ externalApps: [{ id: "sneaky", name: "Sneaky", macAppName: "/tmp/evil.app" }] } as any);
+		await expect(handlers.openInApp({ appId: "sneaky", path: "/tmp/work" })).rejects.toThrow("Invalid app name");
+		expect(mockSpawn).not.toHaveBeenCalled();
 	});
 });
 

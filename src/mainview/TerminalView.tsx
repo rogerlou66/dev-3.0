@@ -1,6 +1,4 @@
-import { createTaskRefLinkProvider, type TaskRefLinkProvider } from "./terminal-task-refs";
-import { getAppearancePreset, useAppearancePreset } from "./appearance-preset";
-import { CMUX_TERMINAL_THEME } from "./cmux-terminal-theme";
+import { syncTerminalImeAnchor, installTerminalImeInputBridge } from "./terminal-ime";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { openTmuxWindow } from "./terminal-window-nav";
 import { Terminal, FitAddon } from "ghostty-web";
@@ -68,78 +66,20 @@ import { readHostClipboardImage, shouldReadHostClipboardImage } from "./utils/ho
 import { createAnsiThemeFilter } from "./utils/ansi-theme-adapt";
 import { submitPastedText } from "./terminal-submit";
 import { spaceDroppedPaths } from "./terminal-drop-spacing";
-import { createFilePathLinkProvider, type FilePathLinkProvider } from "./terminal-file-links";
-import { createOsc8Tracker, createOsc8LinkProvider } from "./terminal-osc8-links";
+import { createOsc8Tracker } from "./terminal-osc8-links";
 import { cellFromMouseEvent } from "./terminal-cell-hit";
-import { installOsc8HoverTooltip, type Osc8HoverHandle } from "./terminal-osc8-hover";
-import { installFilePathUnderlines, sharedScanLinks, type FilePathUnderlinesHandle } from "./terminal-link-underlines";
-import { activateTerminalPath, activateOsc8Uri } from "./terminal-path-open";
-import { installTouchLinkTap, osc8TouchLink, plainUrlAt, type TouchLink, type TouchLinkSource } from "./terminal-touch-links";
+import { installFilePathUnderlines, type FilePathUnderlinesHandle } from "./terminal-link-underlines";
+import { installTerminalLinks, type TerminalLinksHandle } from "./terminal-links/host";
+import { installTouchLinkTap, type TouchLink } from "./terminal-touch-links";
 import TerminalLinkSheet from "./components/TerminalLinkSheet";
 import { isRemote } from "./utils/platform";
 import { paneHighlightRect, type PaneRectPct } from "./utils/paneHighlight";
 import TerminalSearchBar, { type TerminalSearchBarHandle } from "./components/TerminalSearchBar";
 import { isFinalPtyCloseCode, PTY_WS_CLOSE } from "../shared/pty-ws-close-codes";
-import { DARK_TERMINAL_THEME, LIGHT_TERMINAL_THEME } from "./terminal-themes";
+import { terminalThemeFor } from "./terminal-themes";
 import { installTerminalRefHover, type TerminalRefHover } from "./terminal-ref-hover";
 import { TaskRefFloatingPreview } from "./components/TaskRefPreviewCard";
-import { parseRefUri } from "../shared/task-refs";
-
-export function syncTerminalImeAnchor(
-	textarea: HTMLTextAreaElement,
-	col: number,
-	row: number,
-	charWidth: number,
-	charHeight: number,
-): void {
-	if (![col, row, charWidth, charHeight].every(Number.isFinite) || charWidth <= 0 || charHeight <= 0) return;
-	const left = `${Math.max(0, col) * charWidth}px`;
-	const top = `${Math.max(0, row) * charHeight}px`;
-	if (textarea.style.left !== left) textarea.style.left = left;
-	if (textarea.style.top !== top) textarea.style.top = top;
-}
-
-export function installTerminalImeInputBridge(
-	textarea: HTMLTextAreaElement,
-	send: (data: string) => void,
-): () => void {
-	let composing = false;
-	let pendingKey: string | null = null;
-	// ghostty-web 0.4.0 drops a punctuation or space key that ends composition;
-	// replay it only after compositionend has delivered the composed text.
-	const onCompositionStart = () => {
-		composing = true;
-		pendingKey = null;
-	};
-	const onKeyDown = (event: KeyboardEvent) => {
-		if (!composing || event.isComposing || event.keyCode === 229 || event.key.length !== 1) return;
-		pendingKey = event.key;
-		event.preventDefault();
-	};
-	const onBeforeInput = (event: InputEvent) => {
-		if (event.inputType !== "insertText" || !event.data) return;
-		pendingKey = null;
-		event.preventDefault();
-		send(event.data);
-	};
-	const onCompositionEnd = () => {
-		composing = false;
-		const key = pendingKey;
-		pendingKey = null;
-		if (key) queueMicrotask(() => send(key));
-	};
-
-	textarea.addEventListener("compositionstart", onCompositionStart, { capture: true });
-	textarea.addEventListener("keydown", onKeyDown, { capture: true });
-	textarea.addEventListener("beforeinput", onBeforeInput, { capture: true });
-	textarea.addEventListener("compositionend", onCompositionEnd, { capture: true });
-	return () => {
-		textarea.removeEventListener("compositionstart", onCompositionStart, { capture: true });
-		textarea.removeEventListener("keydown", onKeyDown, { capture: true });
-		textarea.removeEventListener("beforeinput", onBeforeInput, { capture: true });
-		textarea.removeEventListener("compositionend", onCompositionEnd, { capture: true });
-	};
-}
+import { reloadPage } from "./tab-close-guard";
 
 /**
  * What ghostty is told: the user's size, narrowed to the reference font's cell if
@@ -556,7 +496,6 @@ function TerminalView({ ptyUrl, taskId, projectId, onReady, onNativeStatus, nati
 		else send();
 	}, [copyModePending, exitCopyModeIfNeeded, followLiveOutput]);
 	const mouseGestureDraggedRef = useRef(false);
-	const appearancePreset = useAppearancePreset();
 	// A double- or triple-click selects in tmux history, so none of its clicks may leave it.
 	const lastPressAtRef = useRef(Number.NEGATIVE_INFINITY);
 	const pressContinuesMultiClickRef = useRef(false);
@@ -569,6 +508,8 @@ function TerminalView({ ptyUrl, taskId, projectId, onReady, onNativeStatus, nati
 	const [resolvedTheme, setResolvedTheme] = useState<"dark" | "light">(
 		() => (document.documentElement.dataset.theme as "dark" | "light") || "dark",
 	);
+	// Beige palette + tone: changes the terminal background while resolvedTheme stays "light".
+	const [paletteKey, setPaletteKey] = useState("");
 	const resolvedThemeRef = useRef(resolvedTheme);
 	resolvedThemeRef.current = resolvedTheme;
 	// Window focus is tracked separately from DOM focus: activeElement stays put
@@ -695,7 +636,7 @@ function TerminalView({ ptyUrl, taskId, projectId, onReady, onNativeStatus, nati
 				liveTerminals: session.liveTerminals,
 				sessionCrashes: session.crashes,
 			});
-			toast.error(t("terminal.rendererCrashed"), { taskId, onClick: () => window.location.reload() });
+			toast.error(t("terminal.rendererCrashed"), { taskId, onClick: () => reloadPage() });
 			return;
 		}
 		recoveryAttemptsRef.current = attempt;
@@ -713,9 +654,11 @@ function TerminalView({ ptyUrl, taskId, projectId, onReady, onNativeStatus, nati
 
 	useEffect(() => {
 		const observer = new MutationObserver(() => {
-			setResolvedTheme((document.documentElement.dataset.theme as "dark" | "light") || "dark");
+			const { theme, palette, beigeTone } = document.documentElement.dataset;
+			setResolvedTheme((theme as "dark" | "light") || "dark");
+			setPaletteKey(`${palette ?? ""}:${beigeTone ?? ""}`);
 		});
-		observer.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
+		observer.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme", "data-palette", "data-beige-tone"] });
 		return () => observer.disconnect();
 	}, []);
 
@@ -810,6 +753,9 @@ function TerminalView({ ptyUrl, taskId, projectId, onReady, onNativeStatus, nati
 		// Owned by this effect run, so a terminal that never opened cannot decrement
 		// the session count on cleanup.
 		let countedLive = false;
+		let imeAnchorCleanup: (() => void) | undefined;
+		let imeTerminatorCleanup: (() => void) | undefined;
+		let syncImeAnchor = () => {};
 		// One screen reset per Terminal instance. A rebuild re-runs this effect and
 		// therefore earns a fresh one; a reconnect does not.
 		let screenResetForThisTerminal = false;
@@ -835,13 +781,8 @@ function TerminalView({ ptyUrl, taskId, projectId, onReady, onNativeStatus, nati
 		let layoutObserver: ResizeObserver | null = null;
 		let refitTimer: ReturnType<typeof setTimeout> | null = null;
 		let mouseCleanup: (() => void) | undefined;
-		let imeAnchorCleanup: (() => void) | undefined;
-		let imeTerminatorCleanup: (() => void) | undefined;
-		let syncImeAnchor = () => {};
 		let linkUnderlines: FilePathUnderlinesHandle | null = null;
-		let osc8Hover: Osc8HoverHandle | null = null;
-		let filePathLinks: FilePathLinkProvider | null = null;
-		let taskRefLinks: TaskRefLinkProvider | null = null;
+		let terminalLinks: TerminalLinksHandle | null = null;
 		// URI capture for OSC 8 hyperlinks — the wasm terminal never exposes a
 		// link's URI back to JS, so it is remembered from the raw PTY stream.
 		const osc8Tracker = createOsc8Tracker();
@@ -919,7 +860,7 @@ function TerminalView({ ptyUrl, taskId, projectId, onReady, onNativeStatus, nati
 				fontFamily: TERMINAL_FONT,
 				cursorBlink: true,
 				cursorStyle: "bar",
-				theme: getAppearancePreset() === "cmux" ? CMUX_TERMINAL_THEME : resolvedTheme === "light" ? LIGHT_TERMINAL_THEME : DARK_TERMINAL_THEME,
+				theme: terminalThemeFor(resolvedTheme),
 				...(native ? { scrollback: NATIVE_SCROLLBACK_BYTES } : {}),
 			});
 
@@ -942,24 +883,24 @@ function TerminalView({ ptyUrl, taskId, projectId, onReady, onNativeStatus, nati
 				return;
 			}
 			debugLog("terminal", "[TerminalView] Terminal opened in DOM successfully");
-			const hiddenTextarea = term.textarea ?? containerRef.current.querySelector("textarea");
-			if (hiddenTextarea) {
-				hiddenTextarea.style.position = "absolute";
-				hiddenTextarea.style.width = "1px";
-				hiddenTextarea.style.height = "1px";
-				hiddenTextarea.style.fontSize = "16px";
-				hiddenTextarea.style.clipPath = "inset(50%)";
-				hiddenTextarea.style.opacity = "0";
-				hiddenTextarea.style.pointerEvents = "none";
-				hiddenTextarea.style.caretColor = "transparent";
-				hiddenTextarea.style.zIndex = "-1";
+			const nativeTextarea = term.textarea ?? containerRef.current.querySelector("textarea");
+			if (nativeTextarea) {
+				nativeTextarea.style.position = "absolute";
+				nativeTextarea.style.width = "1px";
+				nativeTextarea.style.height = "1px";
+				nativeTextarea.style.fontSize = "16px";
+				nativeTextarea.style.clipPath = "inset(50%)";
+				nativeTextarea.style.opacity = "0";
+				nativeTextarea.style.pointerEvents = "none";
+				nativeTextarea.style.caretColor = "transparent";
+				nativeTextarea.style.zIndex = "-1";
 				const originalFocus = term.focus.bind(term);
 				const focusImeInput = () => {
-					if (!hiddenTextarea.isConnected) {
+					if (!nativeTextarea.isConnected) {
 						originalFocus();
 						return;
 					}
-					hiddenTextarea.focus({ preventScroll: true });
+					nativeTextarea.focus({ preventScroll: true });
 				};
 
 				// WKWebView inserts CJK composition text into a focused contenteditable
@@ -969,7 +910,7 @@ function TerminalView({ ptyUrl, taskId, projectId, onReady, onNativeStatus, nati
 				containerRef.current.addEventListener("focus", focusImeInput);
 				term.focus = focusImeInput;
 				if (isElectrobun) {
-					imeTerminatorCleanup = installTerminalImeInputBridge(hiddenTextarea, (data) => {
+					imeTerminatorCleanup = installTerminalImeInputBridge(nativeTextarea, (data) => {
 						if (!disposed) term.input(data, true);
 					});
 				}
@@ -977,7 +918,7 @@ function TerminalView({ ptyUrl, taskId, projectId, onReady, onNativeStatus, nati
 					const renderer = term.renderer;
 					if (!renderer) return;
 					syncTerminalImeAnchor(
-						hiddenTextarea,
+						nativeTextarea,
 						term.buffer.active.cursorX,
 						term.buffer.active.cursorY,
 						renderer.charWidth,
@@ -1030,10 +971,7 @@ function TerminalView({ ptyUrl, taskId, projectId, onReady, onNativeStatus, nati
 			// frame or notice that the loop stopped. Installed last, disposed first.
 			if (term.renderer) {
 				renderGuardRef.current = installRenderGuard(term.renderer, {
-					onFrame: (durationMs) => {
-						latency.noteFrame(durationMs);
-						syncImeAnchor();
-					},
+					onFrame: (durationMs) => { latency.noteFrame(durationMs); syncImeAnchor(); },
 					onFrameError: (error, consecutive) => {
 						if (disposed) return;
 						if (consecutive === 1) {
@@ -1075,101 +1013,46 @@ function TerminalView({ ptyUrl, taskId, projectId, onReady, onNativeStatus, nati
 				logDiagnostic("render-guard", "info", "render guard installed", { cols: term.cols, rows: term.rows });
 			}
 
-			// File paths in output become Cmd/Ctrl+Click links; open behavior is
-			// the "File path click action" global setting. The overlay draws a
-			// persistent underline under every resolved link so paths read as
-			// links without hovering.
-			filePathLinks = createFilePathLinkProvider({
-				term,
-				resolvePaths: async (paths) =>
-					(await api.request.resolveTerminalPaths({ taskId, projectId, paths })).resolved,
-				onActivate: (resolved, _event, line) => {
-					void activateTerminalPath(resolved, tRef.current, line, taskId);
-				},
-				onResolutionsChanged: () => linkUnderlines?.requestRedraw(),
-			});
-			term.registerLinkProvider(filePathLinks);
-			taskRefLinks = createTaskRefLinkProvider({
-				term,
-				onActivate: (uri) => void activateOsc8Uri(uri, { t: tRef.current, taskId, projectId }),
-			});
-			term.registerLinkProvider(taskRefLinks);
-			// OSC 8 hyperlinks (agents wrap markdown links in them). ghostty-web
-			// underlines them on hover by itself but cannot recover the URI from
-			// wasm, so this provider resolves it via the stream tracker.
-			const osc8Provider = createOsc8LinkProvider({
-				getLine: (y) => term.buffer.active.getLine(y) ?? undefined,
-				isRowWrapped: (y) => {
-					// ghostty-web reports every scrollback row as unwrapped; return
-					// "unknown" there so the provider still stitches scrolled links.
-					const scrollback = Math.max(0, term.buffer.active.length - term.rows);
-					if (y < scrollback) return undefined;
-					return term.buffer.active.getLine(y)?.isWrapped;
-				},
-				uriFor: osc8Tracker.uriFor,
-				cellFromEvent: (event) => cellFromMouseEvent(term, event),
-				onActivate: (uri) => {
-					void activateOsc8Uri(uri, { t: tRef.current, taskId, projectId });
-				},
-			});
-			term.registerLinkProvider(osc8Provider);
-			// Label and destination are independent in OSC 8 — show the resolved
-			// target on hover so a mismatch is visible before the click.
-			osc8Hover = installOsc8HoverTooltip({
+			// Every link kind (file paths, OSC 8, `dev3://`, tap-only plain URLs) comes from the
+			// `terminalLinks` slot; the host keeps their order and isolates a throwing provider.
+			// The overlay draws a persistent underline under every resolved path and deep link.
+			terminalLinks = installTerminalLinks({
 				term,
 				container: containerRef.current,
-				linkAt: osc8Provider.linkAt,
+				taskId,
+				projectId,
+				t: () => tRef.current,
+				osc8UriFor: osc8Tracker.uriFor,
+				requestUnderlineRedraw: () => linkUnderlines?.requestRedraw(),
 			});
+			const links = terminalLinks;
 			// `<seq:N>` / `<pr:N>` under the mouse feed the floating preview card.
 			termSubs.push(installTerminalRefHover({
 				term,
 				container: containerRef.current,
-				refAt: (y, x) => {
-					const plain = taskRefLinks?.linkAt(y, x);
-					if (plain && parseRefUri(plain)) return plain;
-					const osc8 = osc8Provider.linkAt(y, x)?.uri;
-					return osc8 && parseRefUri(osc8) ? osc8 : undefined;
-				},
+				refAt: links.refAt,
 				onChange: setRefHover,
 			}));
 			linkUnderlines = installFilePathUnderlines({
 				term,
 				container: containerRef.current,
-				linksForRows: sharedScanLinks(term, [filePathLinks, taskRefLinks]),
+				linksForRows: links.underlinesForRows,
 			});
-			// Touch has no Cmd/Ctrl, so every provider above is a dead link on a
-			// phone: a tap on any of them opens the Open / Copy sheet instead. Same
-			// activations as the modifier click, in the same precedence.
-			const linkCtx = () => ({ t: tRef.current, taskId, projectId });
-			const touchLinkSources: TouchLinkSource[] = [
-				(y, x) => {
-					const ref = taskRefLinks?.linkAt(y, x);
-					return ref ? { kind: "web", target: ref, open: () => void activateOsc8Uri(ref, linkCtx()) } : undefined;
-				},
-				(y, x) => {
-					const hit = osc8Provider.linkAt(y, x);
-					return hit && osc8TouchLink(hit.uri, () => void activateOsc8Uri(hit.uri, linkCtx()));
-				},
-				(y, x) => {
-					const url = plainUrlAt(term.buffer.active.getLine(y) ?? undefined, x);
-					return url ? { kind: "web", target: url, open: () => void window.open(url, "_blank", "noopener,noreferrer") } : undefined;
-				},
-				(y, x) => {
-					const hit = filePathLinks?.linkAt(y, x);
-					return hit
-						? { kind: "file", target: hit.target.path, open: () => void activateTerminalPath(hit.target, tRef.current, hit.line, taskId) }
-						: undefined;
-				},
-			];
+			// Touch has no Cmd/Ctrl, so every link is dead on a phone: a tap on one opens the
+			// Open / Copy sheet instead, with the same activation as the modifier click.
 			termSubs.push(installTouchLinkTap({
 				container: containerRef.current,
-				sources: touchLinkSources,
+				sources: [links.touchLinkAt],
 				cellAt: (point) => cellFromMouseEvent(term, point),
 				onLink: setTouchLink,
 			}));
 
-			// If a future ghostty build exposes no textarea, focus falls back to the
-			// container; keep that path from summoning the mobile keyboard on entry.
+			// ghostty marks the container contenteditable="true", so ANY focus on
+			// it (term.focus() after fit, ghostty's own canvas mousedown →
+			// parentElement.focus()) summons the on-screen keyboard on iOS/Android
+			// the moment a task opens. inputmode="none" keeps the element focusable
+			// (hardware keyboards unaffected) but suppresses the virtual keyboard;
+			// browser-mode typing goes through the hidden textarea instead.
 			if (!isElectrobun) {
 				containerRef.current.setAttribute("inputmode", "none");
 				// Our touch listeners are passive, so nothing preventDefaults a
@@ -1182,7 +1065,18 @@ function TerminalView({ ptyUrl, taskId, projectId, onReady, onNativeStatus, nati
 				containerRef.current.style.touchAction = "none";
 			}
 
-			if (hiddenTextarea) {
+			// Keep browser composition at the cursor while avoiding focus scroll jumps.
+			const hiddenTextarea = containerRef.current.querySelector("textarea");
+			if (hiddenTextarea && !isElectrobun) {
+				hiddenTextarea.style.fontSize = "16px";
+				hiddenTextarea.style.width = "1px";
+				hiddenTextarea.style.height = "1px";
+				hiddenTextarea.style.clipPath = "inset(50%)";
+				hiddenTextarea.style.opacity = "0";
+				hiddenTextarea.style.pointerEvents = "none";
+				hiddenTextarea.style.caretColor = "transparent";
+				hiddenTextarea.style.zIndex = "-1";
+
 				// In browser mode, keep the textarea focused to prevent
 				// the mobile keyboard from dismissing. Re-focus on blur
 				// unless focus settled on something outside the terminal.
@@ -2250,7 +2144,7 @@ function TerminalView({ ptyUrl, taskId, projectId, onReady, onNativeStatus, nati
 							trail: trail.format(),
 						});
 					}
-					}
+				}
 			};
 
 			socket.onclose = (event) => {
@@ -2422,17 +2316,13 @@ function TerminalView({ ptyUrl, taskId, projectId, onReady, onNativeStatus, nati
 			cellLineBoxRef.current?.dispose();
 			cellLineBoxRef.current = null;
 			layoutObserver?.disconnect();
-			mouseCleanup?.();
 			imeTerminatorCleanup?.();
 			imeAnchorCleanup?.();
+			mouseCleanup?.();
 			linkUnderlines?.dispose();
 			linkUnderlines = null;
-			osc8Hover?.dispose();
-			osc8Hover = null;
-			taskRefLinks?.dispose?.();
-			taskRefLinks = null;
-			filePathLinks?.dispose();
-			filePathLinks = null;
+			terminalLinks?.dispose();
+			terminalLinks = null;
 			osc8Tracker.dispose();
 			nativeSelectionClipboardCleanup?.();
 			// Dispose terminal event subscriptions (onData, onResize) before
@@ -2492,10 +2382,10 @@ function TerminalView({ ptyUrl, taskId, projectId, onReady, onNativeStatus, nati
 		try {
 			if (termRef.current) {
 				termRef.current.options.theme =
-					getAppearancePreset() === "cmux" ? CMUX_TERMINAL_THEME : resolvedTheme === "light" ? LIGHT_TERMINAL_THEME : DARK_TERMINAL_THEME;
+					terminalThemeFor(resolvedTheme);
 			}
 		} catch { /* disposed */ }
-	}, [resolvedTheme, appearancePreset]);
+	}, [resolvedTheme, paletteKey]);
 
 	// Keep the cursor in sync with where input actually goes: focus moving to the
 	// artifact iframe, another pane, or another app must take the cursor with it.
@@ -2963,9 +2853,7 @@ function TerminalView({ ptyUrl, taskId, projectId, onReady, onNativeStatus, nati
 		try { termRef.current?.focus(); } catch { /* disposed */ }
 	}
 
-	const termBg = appearancePreset === "cmux" ? CMUX_TERMINAL_THEME.background : resolvedTheme === "light"
-		? LIGHT_TERMINAL_THEME.background
-		: DARK_TERMINAL_THEME.background;
+	const termBg = terminalThemeFor(resolvedTheme).background;
 
 	// The gate starts raised in remote mode, before any socket exists, so its
 	// deadline starts with the mount: a setup that never reaches connectPty must

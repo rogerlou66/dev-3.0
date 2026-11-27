@@ -79,6 +79,7 @@ export interface Osc8ActivateContext {
  * new-window intercept forwards nothing but http(s) anyway.
  */
 export async function activateOsc8Uri(uri: string, ctx: Osc8ActivateContext): Promise<void> {
+	if (/^dev3:/i.test(uri.trim())) return;
 	if (parseRefUri(uri)) {
 		await activateTaskPrRef(uri, { t: ctx.t, taskId: ctx.taskId, contextProjectId: ctx.projectId });
 		return;

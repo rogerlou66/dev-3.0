@@ -1,3 +1,4 @@
+import { upstreamAntigravityReferences } from "../shared/antigravity-references";
 import { automaticCleanupEnabled } from "./auto-cleanup-policy";
 import { mkdir, readFile, readdir, stat, unlink, writeFile } from "node:fs/promises";
 import { storesInProject } from "../shared/project-storage";
@@ -313,7 +314,7 @@ export async function backupProjectsHourly(now: Date = new Date()): Promise<void
 /** Load active (non-deleted) projects. */
 export async function loadProjects(): Promise<Project[]> {
 	const all = await rawLoadAllProjects();
-	return all.filter((p) => !p.deleted);
+	return all.filter((p) => !p.deleted).map(upstreamAntigravityReferences);
 }
 
 export async function saveProjects(projects: Project[]): Promise<void> {
@@ -364,7 +365,7 @@ async function rawSaveVirtualProjects(projects: Project[]): Promise<void> {
 /** Load active (non-deleted) virtual projects. */
 export async function loadVirtualProjects(): Promise<Project[]> {
 	const all = await rawLoadAllVirtualProjects();
-	return all.filter((p) => !p.deleted);
+	return all.filter((p) => !p.deleted).map(upstreamAntigravityReferences);
 }
 
 export async function saveVirtualProjects(projects: Project[]): Promise<void> {
@@ -643,7 +644,7 @@ export async function getProject(projectId: string): Promise<Project> {
 		project = virtuals.find((p) => p.id === projectId);
 	}
 	if (!project) throw new Error(`Project not found: ${projectId}`);
-	return project;
+	return upstreamAntigravityReferences(project);
 }
 
 // ---- Tasks (raw internal helpers — no locking) ----
@@ -822,7 +823,7 @@ async function writeHourlyTasksBackup(project: Project, filePath: string): Promi
 // ---- Tasks (public API — all mutators use file lock) ----
 
 export async function loadTasks(project: Project): Promise<Task[]> {
-	return rawLoadTasks(project);
+	return (await rawLoadTasks(project)).map(upstreamAntigravityReferences);
 }
 
 export async function saveTasks(
@@ -1085,7 +1086,8 @@ export async function updateTask(
 export async function updateTaskWith<T>(
 	project: Project,
 	taskId: string,
-	mutator: (task: Task) => Promise<{ updates: Partial<Task>; result: T }> | { updates: Partial<Task>; result: T },
+	/** Gets the target and the project's whole task list, both read under the lock. */
+	mutator: (task: Task, tasks?: readonly Task[]) => Promise<{ updates: Partial<Task>; result: T }> | { updates: Partial<Task>; result: T },
 	options?: {
 		ifStatus?: string;
 		ifStatusNot?: string;
@@ -1096,7 +1098,7 @@ export async function updateTaskWith<T>(
 		const tasks = await rawLoadTasks(project, { strict: true, persistMigrations: true });
 		const idx = tasks.findIndex((t) => t.id === taskId);
 		if (idx === -1) throw new Error(`Task not found: ${taskId}`);
-		const { updates, result } = await mutator(tasks[idx]);
+		const { updates, result } = await mutator(tasks[idx], tasks);
 		const { task, changed } = applyTaskUpdate(tasks, idx, updates, options);
 		if (changed) await rawSaveTasks(project, tasks);
 		return { task, result };
@@ -1223,7 +1225,7 @@ export async function getTask(
 	const tasks = await rawLoadTasks(project);
 	const task = tasks.find((t) => t.id === taskId);
 	if (!task) throw new Error(`Task not found: ${taskId}`);
-	return task;
+	return upstreamAntigravityReferences(task);
 }
 
 /**

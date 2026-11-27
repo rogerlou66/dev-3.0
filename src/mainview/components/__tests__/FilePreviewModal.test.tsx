@@ -6,6 +6,7 @@ import { I18nProvider } from "../../i18n";
 import { installImmediateIntersectionObserver } from "../../test-utils/immediate-intersection";
 import type { FilePreviewResult } from "../../../shared/types";
 import { FIRST_FRAME_TIME } from "../../utils/video-first-frame";
+import { installFileViewerBuiltins } from "../../file-viewers/__tests__/install-builtins";
 
 const readFilePreview = vi.fn<(params: { path: string }) => Promise<FilePreviewResult>>();
 const openTerminalPath = vi.hoisted(() => vi.fn());
@@ -67,6 +68,8 @@ vi.mock("../../utils/clipboard-write", () => ({ writeClipboardText }));
 import { api } from "../../rpc";
 
 installImmediateIntersectionObserver();
+// The bodies come from the fileViewers slot, as in the app.
+beforeEach(installFileViewerBuiltins);
 
 function renderModal(path = "/wt/docs/guide.md", line?: number, onClose = vi.fn()) {
 	return {
@@ -569,6 +572,32 @@ describe("FilePreviewModal review comments", () => {
 		const { text } = reviewApi().sendAgentMessageNow.mock.calls[0][0] as { text: string };
 		expect(text).toContain("<comment>Rename these</comment>");
 		await waitFor(() => expect(reviewApi().markReviewCommentsSent).toHaveBeenCalledTimes(1));
+	});
+
+	// Held behind the agent's open prompt: the host's toast says it waits, so no "sent" toast.
+	it("claims no success for a comment held behind the agent's prompt", async () => {
+		const user = userEvent.setup();
+		reviewApi().sendAgentMessageNow.mockResolvedValue({ spilledPath: null, status: "held", reason: "behind-prompt" });
+		toast.success.mockClear();
+		toast.error.mockClear();
+		render(
+			<I18nProvider>
+				<FilePreviewModal path="/wt/src/a.ts" taskId="t1" projectId="p1" task={{ id: "t1" }} onClose={vi.fn()} />
+			</I18nProvider>,
+		);
+		await waitFor(() => expect(screen.getByTestId("file-preview-code")).toHaveAttribute("data-syntax", "true"));
+
+		selectLines(screen.getByText("two"), screen.getByText("three"), "two\nthree");
+		fireEvent.mouseUp(screen.getByText("two").closest("[data-preview-line]")!.parentElement!.parentElement as HTMLElement);
+		await user.click(await screen.findByTestId("file-preview-comment-selection"));
+		await screen.findByTestId("file-review-composer");
+		await user.type(screen.getByPlaceholderText("Leave a comment on this line..."), "Rename these");
+		await user.keyboard("{Control>}{Enter}{/Control}");
+
+		await waitFor(() => expect(reviewApi().sendAgentMessageNow).toHaveBeenCalledTimes(1));
+		expect(reviewApi().markReviewCommentsSent).not.toHaveBeenCalled();
+		expect(toast.success).not.toHaveBeenCalled();
+		expect(toast.error).not.toHaveBeenCalled();
 	});
 
 	it("shows no selection button without a project", async () => {

@@ -43,7 +43,8 @@ import { deferHeldAgentMessagesForTask, flushHeldAgentMessagesForTask } from "./
 import { recordTaskActivity } from "./task-activity";
 import { scanHumanTerminalInput } from "../shared/human-terminal-input";
 import { ptyOutputRecorder } from "./freeze-diagnostics/pty-output";
-import { forgetSession, noteBytesIn, noteFlush, noteQueued } from "./pty-throughput";
+import { forgetSession, noteBytesIn, noteFlush, noteQueued, noteWindow } from "./pty-throughput";
+import { batchWindowMs, isBackedUp } from "./pty-backpressure";
 import { PTY_WS_CLOSE } from "../shared/pty-ws-close-codes";
 import { nativeTaskSessionId, type TerminalLaunchSpec } from "./task-terminal-backend";
 import {
@@ -54,6 +55,7 @@ import {
 	projectTerminalSessionName,
 	activeTmuxConfigPath,
 	setActiveTmuxTheme,
+	type TmuxTheme,
 	TMUX_PANE_DIMMING_OPTION,
 	TMUX_PANE_TITLES_OPTION,
 	parseWindowLayout,
@@ -76,7 +78,7 @@ const log = createLogger("pty");
  * explicit toggles that override the server-wide choice; without one the server
  * keeps whatever the last toggle — from this or another dev3 instance — set.
  */
-export async function applyTmuxTheme(theme: "dark" | "light", opts: { appearancePreset?: "default" | "cmux" | "clarity"; paneDimming?: boolean; paneTitles?: boolean } = {}): Promise<void> {
+export async function applyTmuxTheme(theme: TmuxTheme, opts: { appearancePreset?: "default" | "cmux" | "clarity"; paneDimming?: boolean; paneTitles?: boolean } = {}): Promise<void> {
 	const configPath = setActiveTmuxTheme(theme, opts.appearancePreset);
 	// Source the themed config on every known socket (typically just "dev3")
 	const sockets = new Set<string>();
@@ -225,6 +227,29 @@ export function registerExternalPtySession(key: string, session: ExternalPtySess
 	externalSessions.set(key, session);
 	return () => {
 		if (externalSessions.get(key) === session) externalSessions.delete(key);
+	};
+}
+/** Session key → sockets outside this module that carry the session's output. */
+const backpressureProbes = new Map<string, Set<() => number>>();
+
+/**
+ * Report how many bytes a socket this module cannot see still owes a viewer.
+ *
+ * The remote proxy's browser-facing socket is the only one that ever backs up:
+ * every socket in `session.clients` is loopback. Returns an unregister function.
+ */
+export function registerBackpressureProbe(sessionKey: string, probe: () => number): () => void {
+	let probes = backpressureProbes.get(sessionKey);
+	if (!probes) {
+		probes = new Set();
+		backpressureProbes.set(sessionKey, probes);
+	}
+	probes.add(probe);
+	return () => {
+		const current = backpressureProbes.get(sessionKey);
+		if (!current) return;
+		current.delete(probe);
+		if (current.size === 0) backpressureProbes.delete(sessionKey);
 	};
 }
 let onPtyDiedCallback: ((taskId: string) => void) | null = null;
@@ -1870,15 +1895,59 @@ function settleNativeStream(session: PtySession): void {
 }
 
 /**
- * Enqueue PTY data for batched delivery to the WebSocket.
- * Instead of sending every chunk immediately (which for Claude Code means
- * thousands of tiny WS messages per second), we accumulate data and flush
- * at ~60fps.
+ * Bytes still queued in the slowest socket that carries this session's output.
+ *
+ * `session.clients` are all loopback sockets (the desktop renderer, or the
+ * remote proxy), so their own buffers stay near zero however slow the viewer is.
+ * The tunnel-facing socket lives in remote-access-server and reports itself
+ * through a probe — see registerBackpressureProbe.
+ */
+function bufferedBytesFor(session: PtySession): number {
+	let worst = 0;
+	for (const client of session.clients) {
+		const buffered = typeof client?.getBufferedAmount === "function" ? Number(client.getBufferedAmount()) : 0;
+		if (Number.isFinite(buffered) && buffered > worst) worst = buffered;
+	}
+	for (const probe of backpressureProbes.get(session.registryKey) ?? []) {
+		try {
+			const buffered = Number(probe());
+			if (Number.isFinite(buffered) && buffered > worst) worst = buffered;
+		} catch { /* probe owner is gone; close() will unregister it */ }
+	}
+	return worst;
+}
+
+/**
+ * Enqueue PTY data for delivery to the WebSocket.
+ *
+ * The chunk that OPENS a window goes out immediately, and everything that
+ * arrives while the window is open is coalesced into one trailing flush. That
+ * keeps the message rate an agent's output produces bounded (Claude Code would
+ * otherwise push thousands of tiny frames per second) without making a lone
+ * keystroke echo — the only chunk in its window — wait out the full 16 ms.
+ *
+ * While a viewer's socket is behind, the leading-edge send is skipped and the
+ * window widens instead: a backed-up socket is exactly what cannot absorb an
+ * immediate send. Nothing is ever dropped — the ANSI stream is stateful.
  */
 function enqueuePtyData(session: PtySession, data: string): void {
 	session.pendingData += data;
-	if (session.batchTimer) return;
-	session.batchTimer = setTimeout(() => flushPendingData(session), PTY_BATCH_INTERVAL_MS);
+	if (session.batchTimer) {
+		// A window is already open, so these bytes really are held until it closes.
+		noteQueued(session.registryKey, session.pendingData.length);
+		return;
+	}
+
+	const buffered = bufferedBytesFor(session);
+	if (!isBackedUp(buffered)) flushPendingData(session);
+	// What the flush LEFT: nothing on the happy path, everything while the socket is
+	// backed up — which is the backlog this gauge exists to show. Sampling before the
+	// flush instead froze it at the last chunk's size, so an idle session reported a
+	// permanent multi-KB queue.
+	noteQueued(session.registryKey, session.pendingData.length);
+	const windowMs = batchWindowMs(buffered, PTY_BATCH_INTERVAL_MS);
+	noteWindow(session.registryKey, buffered, windowMs);
+	session.batchTimer = setTimeout(() => flushPendingData(session), windowMs);
 }
 
 async function configureTmux(tmuxSessionName: string, socket: string): Promise<void> {

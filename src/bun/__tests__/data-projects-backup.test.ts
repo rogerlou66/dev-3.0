@@ -73,7 +73,9 @@ describe("daily projects.json backups", () => {
 		const added = await addProject("/tmp/new-repo", "New Repo");
 		await updateProject(added.id, { devScript: "bun run dev" });
 
-		const backedUp = JSON.parse(readFileSync(todayBackupFile(), "utf-8"));
+		const backup = todayBackupFile();
+		expect(existsSync(backup)).toBe(true);
+		const backedUp = JSON.parse(readFileSync(backup, "utf-8"));
 		expect(backedUp).toHaveLength(1);
 		expect(backedUp[0].id).toBe("old");
 	});

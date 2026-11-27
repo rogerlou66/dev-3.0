@@ -1,4 +1,4 @@
-import { presetForcesDark } from "../../shared/appearance-preset";
+import { presetForcesDark, readThemePreference, resolveThemePreference, themeAppearancePreset, type AppearancePreset, type ThemePreference } from "../../shared/appearance-preset";
 import { normalizeSimplifiedInterface } from "../../shared/simplified-interface";
 import { normalizeAutoHibernateMinutes, normalizeAutoHibernateConfirmMinutes } from "../../shared/auto-hibernate";
 import { recordAutoHibernatePolicyChange } from "../task-activity";
@@ -25,7 +25,8 @@ import * as repoConfig from "../repo-config";
 import * as pty from "../pty-server";
 import { SESSION_OVERVIEW_FORMAT, tmux } from "../tmux";
 import { tmuxRestartImpact } from "../tmux-restart-impact";
-import { setTmuxPaneDimming, setTmuxPaneTitles, writeTmuxConfigs } from "../tmux/config";
+import { setTmuxBeigeTone, setTmuxPaneDimming, setTmuxPaneTitles, tmuxThemeFor, writeTmuxConfigs, type TmuxTheme } from "../tmux/config";
+import { clampBeigeTone } from "../../shared/beige-palette";
 import { loadSettings, readSettingsFileStrict, saveSettings } from "../settings";
 import { collectLogRetentionUsage, pruneAllLogs } from "../log-retention";
 import { isRetentionDayCount, isShorterRetention, resolveLogRetentionDays, storedLogRetention, type LogRetentionUsage, type LogRetentionValue } from "../../shared/log-retention";
@@ -357,7 +358,7 @@ function getShellAvailability(): ShellAvailability {
  * goes through `applyTmuxTheme`, which also pins the active themed config path.
  */
 async function applyTmuxConfigChange(
-	theme: "dark" | "light",
+	theme: TmuxTheme,
 	options: { refreshShell: boolean; dimInactivePanes: boolean; dimChanged: boolean; paneTitles: boolean; titlesChanged: boolean; appearancePreset?: "default" | "cmux" | "clarity" },
 ): Promise<void> {
 	try {
@@ -444,6 +445,9 @@ async function saveGlobalSettingsNow(params: GlobalSettings): Promise<void> {
 		autoAccountExclusions: stored.autoAccountExclusions,
 		// Only for the push below: `saveSettings` keeps the file's own value whatever this says.
 		logRetentionDays: stored.logRetentionDays,
+		// Written only by setTmuxTheme (the Beige sliders), after the snapshot was taken.
+		beigeDepth: stored.beigeDepth,
+		beigeWarmth: stored.beigeWarmth,
 	};
 	if (presetForcesDark(next.appearancePreset)) next.resolvedTheme = "dark";
 	await saveSettings(next);
@@ -485,7 +489,7 @@ async function saveGlobalSettingsNow(params: GlobalSettings): Promise<void> {
 	const dimChanged = (stored.dimInactivePanes !== false) !== (next.dimInactivePanes !== false);
 	const titlesChanged = (stored.paneTitles === true) !== (next.paneTitles === true);
 	if (process.platform !== "win32" && (shellChanged || dimChanged || titlesChanged)) {
-		await applyTmuxConfigChange(presetForcesDark(next.appearancePreset) ? "dark" : next.resolvedTheme ?? getCurrentUiTheme(), {
+		await applyTmuxConfigChange(tmuxThemeFor(next.theme, next.resolvedTheme ?? getCurrentUiTheme()), {
 			refreshShell: shellChanged,
 			dimInactivePanes: next.dimInactivePanes !== false,
 			appearancePreset: next.appearancePreset,
@@ -601,6 +605,10 @@ async function getAgents(): Promise<CodingAgent[]> {
 	const all = await agents.getAllAgents();
 	log.info(`← getAgents: ${all.length} agent(s)`);
 	return all;
+}
+
+async function getAgentsStoreNotice() {
+	return agents.getAgentsStoreNotice();
 }
 
 async function saveAgents(params: { agents: CodingAgent[] }): Promise<void> {
@@ -898,24 +906,37 @@ async function clearAgentBinaryPath(params: { agentId: string }): Promise<void> 
 	log.info("<- clearAgentBinaryPath saved");
 }
 
-async function setTmuxTheme(params: { theme: "dark" | "light"; preference?: "dark" | "light" | "system"; appearancePreset?: "default" | "cmux" | "clarity" }): Promise<void> {
+async function setTmuxTheme(params: { theme: "dark" | "light"; preference?: ThemePreference; appearancePreset?: AppearancePreset; beigeTone?: { depth: number; warmth: number } }): Promise<void> {
 	log.info("→ setTmuxTheme", params);
-	const settings = await loadSettings();
-	const appearancePreset = params.appearancePreset ?? settings.appearancePreset ?? "default";
-	const resolvedTheme = presetForcesDark(appearancePreset) ? "dark" : params.theme;
-	const next: GlobalSettings = {
-		...settings,
-		appearancePreset,
-		...(params.preference !== undefined && (!presetForcesDark(appearancePreset) || !presetForcesDark(settings.appearancePreset))
-			? { theme: params.preference } : {}),
-		resolvedTheme,
-	};
-	await saveSettings(next);
+	const tone = params.beigeTone ? clampBeigeTone(params.beigeTone) : undefined;
+	const settings = await serializeSettingsWrite(async () => {
+		const stored = await loadSettings();
+		const preference = params.appearancePreset === "cmux" || params.appearancePreset === "clarity"
+			? params.appearancePreset
+			: params.preference ?? (params.appearancePreset === "default" ? params.theme : readThemePreference(stored) ?? params.theme);
+		const resolvedTheme = preference === "system" ? params.theme : resolveThemePreference(preference, false);
+		const next: GlobalSettings = {
+			...stored,
+			theme: preference,
+			appearancePreset: themeAppearancePreset(preference),
+			resolvedTheme,
+			...(tone ? { beigeDepth: tone.depth, beigeWarmth: tone.warmth } : {}),
+		};
+		await saveSettings(next);
+		if (stored.theme !== next.theme || stored.appearancePreset !== next.appearancePreset
+			|| stored.resolvedTheme !== next.resolvedTheme || stored.beigeDepth !== next.beigeDepth || stored.beigeWarmth !== next.beigeWarmth) {
+			getPushMessage()?.("globalSettingsUpdated", next);
+		}
+		return next;
+	});
+	const resolvedTheme = settings.resolvedTheme ?? params.theme;
 	setCurrentUiTheme(resolvedTheme);
-	if (settings.appearancePreset !== appearancePreset || settings.theme !== next.theme || settings.resolvedTheme !== resolvedTheme) {
-		getPushMessage()?.("globalSettingsUpdated", next);
+	const tmuxTheme = tmuxThemeFor(settings.theme, resolvedTheme);
+	if (tmuxTheme === "beige" && process.platform !== "win32") {
+		setTmuxBeigeTone({ depth: settings.beigeDepth, warmth: settings.beigeWarmth });
+		writeTmuxConfigs();
 	}
-	await pty.applyTmuxTheme(resolvedTheme, { appearancePreset });
+	await pty.applyTmuxTheme(tmuxTheme, { appearancePreset: settings.appearancePreset });
 }
 
 export const settingsConfigHandlers = {
@@ -937,6 +958,7 @@ export const settingsConfigHandlers = {
 	toggleFavoriteAgent,
 	installDev3Cli,
 	getAgents,
+	getAgentsStoreNotice,
 	saveAgents,
 	getAgentAvailableModels,
 	getAgentLiveModels,

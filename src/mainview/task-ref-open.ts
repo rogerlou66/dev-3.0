@@ -32,7 +32,7 @@ export async function activateTaskPrRef(uri: string, ctx: TaskRefActivateContext
 		}
 		if (resolved.kind === "task") {
 			window.dispatchEvent(new CustomEvent("rpc:openTaskNavigation", {
-				detail: { kind: "task", taskId: resolved.taskId, projectId: resolved.projectId },
+				detail: { taskId: resolved.taskId, projectId: resolved.projectId, archived: !["in-progress", "user-questions", "review-by-ai", "review-by-user", "review-by-colleague"].includes(resolved.status) },
 			}));
 			return;
 		}

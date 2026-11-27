@@ -7,6 +7,7 @@ import { api } from "../../../rpc";
 import { resetTaskVisibilityForTests } from "../../useTaskVisibility";
 import { toast } from "../../../toast";
 import type { CustomColumn, PRInfo, Project, Task, TipState } from "../../../../shared/types";
+import { installTipBuiltins } from "../../../tips/__tests__/install-builtins";
 
 vi.mock("../../../rpc", () => ({
 	api: {
@@ -109,7 +110,7 @@ describe("Blocked review placement", () => {
 		const task = makeTask({ title: "Waiting on access", status: "review-by-user" });
 		vi.mocked(api.request.setTaskBlocked).mockResolvedValue({ ...task, blocked: true });
 		await renderBoardWith({ tasks: [task] });
-		const card = screen.getByTestId("workspace-compact-task-card");
+		const card = screen.getByTestId("task-card-rail").closest("[data-task-id]")!;
 		const dt = makeDt();
 		dispatchDrag(card, "dragstart", { dataTransfer: dt });
 		dispatchDrag(getColumnEl("Blocked"), "dragover", { dataTransfer: dt });
@@ -121,7 +122,7 @@ describe("Blocked review placement", () => {
 		const task = makeTask({ title: "Review menu", status: "review-by-user" });
 		await renderBoardWith({ tasks: [task] });
 		const user = userEvent.setup();
-		await user.click(screen.getByRole("button", { name: "review-by-user. Move to" }));
+		await user.click(screen.getByRole("button", { name: /Your Review.*Move to/ }));
 		expect(await screen.findByRole("button", { name: "Move to Blocked" })).toBeInTheDocument();
 	});
 });
@@ -471,9 +472,10 @@ describe("label filter ordering", () => {
 });
 
 describe("tip rotation", () => {
-	beforeEach(() => {
+	beforeEach(async () => {
 		vi.clearAllMocks();
 		localStorage.clear();
+		await installTipBuiltins();
 	});
 
 	async function renderForRotation() {
@@ -770,7 +772,7 @@ describe("mobile carousel mode", () => {
 	it("starts on Agent is Working when a task needs input", async () => {
 		await renderBoardWith({ tasks: [makeTask({ status: "user-questions" })] });
 		expect(screen.getByText("2 / 7")).toBeTruthy();
-		expect(screen.getByText("Needs input")).toBeTruthy();
+		expect(screen.getByTestId("task-card-rail")).toHaveTextContent("ASKING");
 	});
 
 	it("falls back to Your Review when Has Questions is empty", async () => {
@@ -1048,7 +1050,7 @@ describe("KanbanBoard — space as the subject", () => {
 		vi.mocked(api.request.moveTaskToCustomColumn).mockClear();
 		await renderSpaceBoard([held]);
 		const blocked = screen.getByTestId("kanban-column-blocked");
-		const card = within(blocked).getByTestId("workspace-compact-task-card");
+		const card = within(blocked).getByTestId("task-card-rail").closest("[data-task-id]")!;
 		const dt = makeDt();
 		dispatchDrag(card, "dragstart", { dataTransfer: dt });
 		const lane = getColumnEl("On hold");

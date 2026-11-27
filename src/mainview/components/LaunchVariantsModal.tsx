@@ -479,6 +479,7 @@ function LaunchVariantsModal({
 									agentId={variant.agentId}
 									configId={variant.configId}
 									agentAvailability={agentAvailability}
+									installedFirst
 									onChange={(next) => updateVariant(index, next)}
 									accountId={variant.accountId}
 									onAccountChange={(accountId) => updateVariant(index, { accountId })}
@@ -552,18 +553,19 @@ function LaunchVariantsModal({
 						<SchedulePicker
 							disabled={launching}
 							onSubmit={() => { if (scheduleTarget && !launching) handleSchedule(); }}
-							onTargetChange={(target) => setScheduleTarget(target)}
-							extraMode={offersAfter ? {
+							onTargetChange={setScheduleTarget}
+							extraModes={offersAfter ? [{
+								id: "after",
 								label: t("launch.modeAfter"),
-								onActiveChange: setAfterMode,
-								initiallyActive: initialStartAfter,
 								content: (
 									<>
 										<StartAfterPicker task={task} project={project} value={afterChoice} disabled={launching} onChange={setAfterChoice} />
 										{variants.length > 1 && <p className="text-sm mt-1 text-danger">{t("launch.afterOneVariant")}</p>}
 									</>
 								),
-							} : undefined}
+							}] : undefined}
+							onExtraModeChange={(id) => setAfterMode(id === "after")}
+							initialExtraMode={initialStartAfter ? "after" : undefined}
 						/>
 					</div>
 				)}

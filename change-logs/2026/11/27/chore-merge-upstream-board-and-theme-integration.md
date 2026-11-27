@@ -1,0 +1,1 @@
+Dashboard retains its compact cross-project board, while project and Space boards use upstream views. Select Beige, Clarity or cmux from the theme picker, and use the upstream Antigravity integration with existing tasks. Automatic media and history cleanup and idle hibernation require explicit opt-in.

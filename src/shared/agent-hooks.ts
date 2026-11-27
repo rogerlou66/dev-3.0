@@ -8,8 +8,9 @@ import { isInProjectTaskPath, parseInProjectTaskPath } from "./project-storage";
 import { join } from "node:path";
 import type { PermissionMode, TaskStatus } from "./types";
 import { CLI_EXIT_CODE_APP_NOT_RUNNING } from "./cli-exit-codes";
-import { type HookCliDialect, hookCliCommandPath, hookCliDialect } from "./dev3-cli-path";
+import { type HookCliDialect, hookCliDialect } from "./dev3-cli-path";
 import { symlinkOnWritePath } from "./symlink-write-guard";
+import { quoteIfUnsafe } from "./agent-adapters/shell";
 import { resolveDev3Home } from "./dev3-home";
 
 /** Dialect of the machine generating the hooks (the frozen POSIX string on macOS/Linux). */
@@ -332,6 +333,15 @@ export const CLAUDE_SESSION_START_HOOK_SUBCOMMAND = "hook claude-session-start";
  * busy agent its held `dev3 message`s at its next tool call. Always exits 0.
  */
 export const CLAUDE_POST_TOOL_HOOK_SUBCOMMAND = "hook claude-post-tool";
+
+/** Claude's PostToolUseFailure: the failed call leaves the prompt ledger, nothing else (#2342). */
+export const CLAUDE_POST_TOOL_FAILED_HOOK_SUBCOMMAND = "hook claude-post-tool-failed";
+/**
+ * Claude's PermissionRequest: the Has Questions move plus the prompt ledger, which keeps
+ * every `dev3 message` out of the pane until the menu or picker is answered (#2342).
+ * Always exits 0.
+ */
+export const CLAUDE_PERMISSION_HOOK_SUBCOMMAND = "hook claude-permission";
 /** `resume` is left out: the resumed transcript already holds the block it was given. */
 export const CLAUDE_SESSION_START_MATCHER = "startup|clear|compact";
 /**
@@ -418,18 +428,6 @@ export interface MatcherGroup {
 
 type HookMap = Record<string, MatcherGroup[]>;
 
-function buildMoveCommand(
-	status: string,
-	extra?: string,
-	options?: { codexStopHook?: boolean },
-	dialect: HookCliDialect = DEFAULT_DIALECT,
-): string {
-	const parts = [`${dialect.cli} task move --status ${status}`];
-	if (extra) parts.push(extra);
-	if (options?.codexStopHook) parts.push(CODEX_STOP_HOOK_FLAG);
-	return parts.join(" ");
-}
-
 // Status-move hooks must not hard-fail when the desktop app is down. The CLI
 // exits `CLI_EXIT_CODE_APP_NOT_RUNNING` (2) in that case — but exit code 2 is
 // ALSO how both Claude Code and Codex signal a *blocking* hook error (Claude:
@@ -454,22 +452,13 @@ function buildStopGroups(
 	stopTarget: TaskStatus,
 	dialect: HookCliDialect,
 ): MatcherGroup[] {
-	const move = (status: string, extra?: string) =>
-		withAppOfflineTolerance(buildMoveCommand(status, extra, undefined, dialect), dialect);
-
-	// The review group is unconditional: AI Review can be started by hand even
-	// when automatic review is off, and its reviewer shares these hooks (#1803).
-	return [
-		{
-			hooks: [
-				{ type: "command", command: move(stopTarget, "--if-status in-progress") },
-				{ type: "command", command: `${dialect.cli} hook claude-turn-ended`, timeout: 5 },
-			],
-		},
-		{
-			hooks: [{ type: "command", command: move("review-by-user", "--if-status review-by-ai") }],
-		},
-	];
+	return [{
+		hooks: [{
+			type: "command",
+			command: withAppOfflineTolerance(`${dialect.cli} hook claude-turn-ended --stop-target ${stopTarget}`, dialect),
+			timeout: 5,
+		}],
+	}];
 }
 
 /**
@@ -511,13 +500,13 @@ function withTaskEnvGuard(command: string, dialect: HookCliDialect): string {
 }
 
 /**
- * The adapter exits 0 on every runtime failure, so `||` reaches the plain move only
- * when the installed CLI predates the subcommand and rejects it as unknown. Windows
- * has no tmux, so no mailbox to drain, and no shell for `||`: it keeps the plain move.
+ * `||` reaches the plain move only when the installed CLI predates the subcommand.
+ * Windows has no shell for `||`, and its native panes need the gate too, so it calls
+ * the subcommand alone, asking the CLI itself to tolerate an offline app.
  */
-function claudePostToolCommand(workingCmd: string, dialect: HookCliDialect): string {
-	if (!dialect.posixShell) return workingCmd;
-	return `${dialect.cli} ${CLAUDE_POST_TOOL_HOOK_SUBCOMMAND} || ${workingCmd}`;
+function claudePermissionCommand(questionsCmd: string, dialect: HookCliDialect): string {
+	if (!dialect.posixShell) return withAppOfflineTolerance(`${dialect.cli} ${CLAUDE_PERMISSION_HOOK_SUBCOMMAND}`, dialect);
+	return `${dialect.cli} ${CLAUDE_PERMISSION_HOOK_SUBCOMMAND} || ${questionsCmd}`;
 }
 
 /**
@@ -551,16 +540,9 @@ function buildUnguardedClaudeHooks(
 ): HookMap {
 	const stopTarget: TaskStatus = options?.stopTarget ?? "review-by-user";
 	const dialect = options?.dialect ?? DEFAULT_DIALECT;
-	const move = (status: string, extra?: string) =>
-		withAppOfflineTolerance(buildMoveCommand(status, extra, undefined, dialect), dialect);
 
-	// Working hook: move to in-progress, but NOT when in review-by-ai
-	// (the review agent shares the same hooks file and must not flip status).
-	// review-by-user is intentionally allowed: when the user leaves feedback
-	// and the primary agent resumes, UserPromptSubmit should move the task back.
-	// PostToolUse also covers answers submitted to AskUserQuestion, which resume
-	// an existing tool call without emitting a new user prompt event.
-	const workingCmd = move("in-progress", "--if-status-not review-by-ai");
+	// Older installed CLIs may exit 2 before dispatching an unknown hook while offline.
+	const beforeTool = withAppOfflineTolerance(`${dialect.cli} hook claude-pre-tool`, dialect);
 
 	const hooks: HookMap = {
 		SessionStart: [
@@ -583,7 +565,7 @@ function buildUnguardedClaudeHooks(
 			},
 		],
 		PreToolUse: [
-			{ hooks: [{ type: "command", command: `${dialect.cli} hook claude-pre-tool`, timeout: 5 }] },
+			{ hooks: [{ type: "command", command: beforeTool, timeout: 5 }] },
 			...(options?.fileLeases
 				? [{
 					matcher: CLAUDE_CLAIM_MATCHER,
@@ -592,11 +574,21 @@ function buildUnguardedClaudeHooks(
 				: []),
 		],
 		PostToolUse: [
-			{ hooks: [{ type: "command", command: claudePostToolCommand(workingCmd, dialect) }] },
+			{ hooks: [{ type: "command", command: withAppOfflineTolerance(`${dialect.cli} ${CLAUDE_POST_TOOL_HOOK_SUBCOMMAND}`, dialect) }] },
 		],
+		// A failed call is over too: its prompt leaves the ledger and its owner's wait clears (#2342).
+		PostToolUseFailure: [
+			{ hooks: [{ type: "command", command: withAppOfflineTolerance(`${dialect.cli} ${CLAUDE_POST_TOOL_FAILED_HOOK_SUBCOMMAND}`, dialect), timeout: 5 }] },
+		],
+		SubagentStop: [{ hooks: [{ type: "command", command: beforeTool, timeout: 5 }] }],
+		TeammateIdle: [{ hooks: [{ type: "command", command: beforeTool, timeout: 5 }] }],
 		PermissionRequest: [
-			{ hooks: [{ type: "command", command: move("user-questions") }] },
+			{ hooks: [{ type: "command", command: claudePermissionCommand(withAppOfflineTolerance(`${dialect.cli} task move --status user-questions`, dialect), dialect), timeout: 5 }] },
 		],
+		Notification: [{
+			matcher: "permission_prompt|elicitation_dialog",
+			hooks: [{ type: "command", command: beforeTool, timeout: 5 }],
+		}],
 		Stop: buildStopGroups(stopTarget, dialect),
 		SessionEnd: [{ hooks: [{ type: "command", command: `${dialect.cli} hook claude-turn-ended`, timeout: 5 }] }],
 		// No matcher: every API error that killed the turn leaves the agent idle at
@@ -608,6 +600,91 @@ function buildUnguardedClaudeHooks(
 		],
 	};
 	return hooks;
+}
+
+/**
+ * The Antigravity CLI (`agy`) lifecycle events dev3 subscribes to. agy has no
+ * hook for a tool-approval wait and none for a session end, so the board learns
+ * only that a session started, that the model is being invoked, and that a turn
+ * stopped.
+ */
+export const AGY_HOOK_EVENTS = ["SessionStart", "PreInvocation", "Stop"] as const;
+export type AgyHookEvent = typeof AGY_HOOK_EVENTS[number];
+
+/** The key of dev3's entry in agy's `hooks.json`; every other key belongs to the user. */
+export const AGY_HOOK_NAME = "dev3";
+
+/** agy reads `hooks.json` from a customization root; the worktree's own one is `.agents/`. */
+export const AGY_CONFIG_DIR = ".agents";
+
+/**
+ * How agy's commands spell the dev3 CLI. agy expands `~` itself, and a launcher
+ * that overrides HOME turns the frozen `~/.dev3.0/bin/dev3` into a path under the
+ * launcher's private home, where dev3 never runs. So on POSIX the backend passes
+ * the ACCOUNT home (not `$HOME`, not a redirected `DEV3_HOME`: the machine-wide CLI
+ * lives only at `<account home>/.dev3.0/bin/dev3`) and the CLI is spelled as that
+ * absolute path. Windows keeps its absolute exe path; `POSIX_DEV3_CLI` stays as it
+ * is for every other agent.
+ */
+export function agyHookDialect(accountHome: string): HookCliDialect {
+	if (!DEFAULT_DIALECT.posixShell) return DEFAULT_DIALECT;
+	return { cli: quoteIfUnsafe(`${accountHome.replace(/\/+$/, "")}/.dev3.0/bin/dev3`), posixShell: true };
+}
+
+/** `sh -c '<script>'`, with a quote inside the script (a quoted CLI path) escaped. */
+function posixShellC(script: string): string {
+	return `sh -c '${script.replaceAll("'", "'\\''")}'`;
+}
+
+/**
+ * The command dev3 declares for one agy hook.
+ *
+ * agy parses the hook's stdout as JSON, so the env guard answers `{}` instead of
+ * printing nothing; without DEV3_TASK_ID (an agy the user started by hand in a
+ * dev3 worktree) no dev3 process is spawned at all. agy runs the command with
+ * `sh -c` (`cmd /c` on Windows, where a POSIX guard is not valid, so the bare
+ * command stays: `dev3 hook agy` answers `{}` and exits 0 outside a task).
+ */
+export function agyHookCommand(event: AgyHookEvent, dialect: HookCliDialect = DEFAULT_DIALECT): string {
+	const run = `${dialect.cli} hook agy ${event}`;
+	if (!dialect.posixShell) return run;
+	return posixShellC(`[ -z "$${CODEX_HOOK_SESSION_ENV}" ] && echo {} || exec ${run}`);
+}
+
+/**
+ * The statusLine command agy runs on every refresh (passed through the per-session
+ * `--settings`). It prints nothing, so agy's own line stays; `--no-limits` keeps the
+ * quota out of the dump while rate-limit tracking is off. The guard keeps it inert
+ * outside a dev3 task, like the hook commands.
+ */
+export function agyStatusLineCommand(options?: { trackLimits?: boolean; dialect?: HookCliDialect }): string {
+	const dialect = options?.dialect ?? DEFAULT_DIALECT;
+	const run = `${dialect.cli} statusline agy${options?.trackLimits === false ? " --no-limits" : ""}`;
+	if (!dialect.posixShell) return run;
+	return posixShellC(`[ -z "$${CODEX_HOOK_SESSION_ENV}" ] || exec ${run}`);
+}
+
+/** The value of dev3's named entry in agy's `hooks.json`. */
+export function buildAgyHooks(options?: { dialect?: HookCliDialect }): Record<string, unknown> {
+	const dialect = options?.dialect ?? DEFAULT_DIALECT;
+	const handler = (event: AgyHookEvent, timeout: number) => ({
+		type: "command",
+		command: agyHookCommand(event, dialect),
+		timeout,
+	});
+	return {
+		SessionStart: [handler("SessionStart", 10)],
+		PreInvocation: [handler("PreInvocation", 5)],
+		Stop: [handler("Stop", 5)],
+	};
+}
+
+/** Set dev3's named entry and keep every other hook the user has. */
+export function mergeAgyHooks(
+	existing: Record<string, unknown>,
+	options?: { dialect?: HookCliDialect },
+): Record<string, unknown> {
+	return { ...asRecord(existing), [AGY_HOOK_NAME]: buildAgyHooks(options) };
 }
 
 /**
@@ -1021,60 +1098,37 @@ export function writeCodexHooks(worktreePath: string): string | null {
 	return null;
 }
 
-export const ANTIGRAVITY_STATUS_HOOK_EVENTS = ["SessionStart", "PreInvocation", "Stop"] as const;
-export type AntigravityStatusHookEvent = typeof ANTIGRAVITY_STATUS_HOOK_EVENTS[number];
-
-/**
- * Quote a raw (unresolved-tilde) CLI path so it survives being embedded in the
- * one command string Antigravity hands to `sh -c` / `cmd /c`. `dialect.cli`
- * already comes pre-quoted for both platforms; this only fires when the caller
- * passes an explicit `cliPath` (the resolved bundle path, which may contain
- * spaces on macOS: "/Applications/dev3 dev.app/...").
- */
-function quoteHookCliPath(path: string, dialect: HookCliDialect): string {
-	if (!dialect.posixShell) return hookCliCommandPath(path);
-	return /\s/.test(path) ? `'${path.replaceAll("'", `'\\''`)}'` : path;
+export interface AgyHooksWriteResult {
+	written: boolean;
+	skippedSymlink: string | null;
+	/** The worktree already has a `.agents/hooks.json` that is not a JSON object; it is left alone. */
+	skippedUnreadable: boolean;
 }
 
 /**
- * Build the `"dev3"` named hook entry for Antigravity's `hooks.json`.
- *
- * `PreInvocation`/`Stop` move the task; `SessionStart` also injects the dev3
- * protocol and recent notes and reports the conversation id for exact resume
- * (decisions/2026/09/14/antigravity-worktree-local-hooks.md,
- * decisions/2026/10/22/antigravity-session-start-hook.md). Handlers run through
- * `sh -c`/`cmd /c` and must always emit valid JSON: agy blocks its loop on a hook.
+ * Merge dev3's entry into the worktree's `.agents/hooks.json`: agy walks up from
+ * its cwd, so this is the one hook source a launch under an overridden HOME still
+ * sees. Every other hook in the file stays; a file that does not parse is never
+ * replaced.
  */
-export function buildAntigravityHooks(cliPath?: string, dialect: HookCliDialect = DEFAULT_DIALECT): Record<string, unknown> {
-	const cli = cliPath ? quoteHookCliPath(cliPath, dialect) : dialect.cli;
-	const handler = (event: AntigravityStatusHookEvent, timeout = 5): HookEntry => ({
-		type: "command",
-		command: `${cli} hook antigravity --event ${event}`,
-		timeout,
-	});
-	return {
-		dev3: {
-			// Longer bound: it fetches the task's notes before answering.
-			SessionStart: [handler("SessionStart", 10)],
-			PreInvocation: [handler("PreInvocation")],
-			Stop: [handler("Stop")],
-		},
-	};
-}
+export function writeAgyHooks(worktreePath: string, options?: { dialect?: HookCliDialect }): AgyHooksWriteResult {
+	const dir = join(worktreePath, AGY_CONFIG_DIR);
+	const hooksPath = join(dir, "hooks.json");
+	const skippedSymlink = symlinkOnWritePath(worktreePath, hooksPath);
+	if (skippedSymlink) return { written: false, skippedSymlink, skippedUnreadable: false };
 
-/**
- * Read the worktree-local `.agents/hooks.json`, merge in the `"dev3"` hook,
- * write it back. Preserves every other named hook untouched; throws (without
- * writing) on malformed JSON or non-object content rather than clobbering it.
- * Idempotent: returns whether anything actually changed.
- */
-export function writeAntigravityHooks(worktreePath: string, options?: { cliPath?: string }): boolean {
-	const agentsDir = join(worktreePath, ".agents");
-	mkdirSync(agentsDir, { recursive: true });
-	const hooksPath = join(agentsDir, "hooks.json");
-	const previous = readPreservedSettings(hooksPath, "Antigravity hooks");
-	const generated = buildAntigravityHooks(options?.cliPath);
-	return writeIfChanged(hooksPath, { ...previous, ...generated }, previous);
+	let previous: Record<string, unknown> = {};
+	if (existsSync(hooksPath)) {
+		try {
+			const parsed: unknown = JSON.parse(readFileSync(hooksPath, "utf-8").replace(/^﻿/, ""));
+			if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("not an object");
+			previous = parsed as Record<string, unknown>;
+		} catch {
+			return { written: false, skippedSymlink: null, skippedUnreadable: true };
+		}
+	}
+	mkdirSync(dir, { recursive: true });
+	return { written: writeIfChanged(hooksPath, mergeAgyHooks(previous, options), previous), skippedSymlink: null, skippedUnreadable: false };
 }
 
 function readPreservedSettings(path: string, label = "Copilot hooks"): Record<string, unknown> {

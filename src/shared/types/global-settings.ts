@@ -76,6 +76,16 @@ export type AgentTrafficExperiment = "1" | "2";
 /** What an install with no recorded preference renders. */
 export const DEFAULT_AGENT_TRAFFIC_EXPERIMENT: AgentTrafficExperiment = "2";
 
+/** How the user rearranged the task header. Item ids are `taskHeader` registry ids. */
+export interface TaskHeaderUserLayout {
+	/** Per bar or group: the user's order of its items. Ids not listed keep their default place after these. */
+	order?: Record<string, string[]>;
+	/** Items the user moved to their bar's More menu. */
+	overflow?: string[];
+	/** Extension items the user brought out of More into the bar. */
+	pinned?: string[];
+}
+
 export interface GlobalSettings {
 	defaultAgentId: string;
 	defaultConfigId: string;
@@ -87,8 +97,11 @@ export interface GlobalSettings {
 	 */
 	taskSortOrder: "oldest-first" | "newest-first";
 	appearancePreset?: "default" | "cmux" | "clarity";
-	theme?: "dark" | "light" | "system";
+	theme?: "system" | "dark" | "light" | "beige" | "clarity" | "cmux";
 	resolvedTheme?: "dark" | "light";
+	/** Beige theme tone, each 0 … 1 (see shared/beige-palette.ts); drives the tmux palette. */
+	beigeDepth?: number;
+	beigeWarmth?: number;
 	/**
 	 * Retained only so older app versions sharing settings.json keep their stored
 	 * value. Current versions neither create nor read this field.
@@ -153,6 +166,12 @@ export interface GlobalSettings {
 	simplifiedMode?: boolean;
 	/** Original installation cohort; manual transitions are tracked by the host. */
 	simplifiedModeSource?: "fresh" | "existing";
+	/**
+	 * The user's own arrangement of the task header's bars (bible §5.1, §5.10): one
+	 * layout for every task. Hiding is not here: hidden items live in `hiddenControls`
+	 * with every other hideable control. Local only — never sent anywhere.
+	 */
+	taskHeaderLayout?: TaskHeaderUserLayout;
 	/**
 	 * Which agent-traffic presentation the surface renders: `"1"` is the 3D orbit
 	 * of planets, `"2"` the flat animated node graph. Absent means Experiment 2 —
@@ -227,6 +246,8 @@ export interface GlobalSettings {
 	artifactTemplate?: "off" | "custom";
 	/** The user's own starter folder for `"custom"`. Absent = `~/.dev3.0/artifact-template-custom`, seeded from the dev3 template. */
 	artifactTemplatePath?: string;
+	remoteConfirmTabClose?: boolean;
+	remoteAutoFullscreen?: boolean;
 	preventSleepWhileRunning?: boolean; // keep a sleep inhibitor running while the app is open
 	skipQuitDialog?: boolean; // suppress the "tmux keeps running" quit confirmation
 	/**
@@ -285,6 +306,9 @@ export interface GlobalSettings {
 	 * injection and the indicator.
 	 */
 	agentRateLimitTracking?: boolean;
+	/** Prefix dev3's Claude statusLine segment with the session's account label (email
+	 *  when it has none). Default off; needs `agentRateLimitTracking`, which injects the wrapper. */
+	statusLineShowAccount?: boolean;
 	/**
 	 * Harnesses whose default for new launches is "Auto" — the usage-balanced
 	 * router — instead of the registry's specific default account. The registry
