@@ -21,6 +21,8 @@ import HelpSpot from "../HelpSpot";
 import { setStreamerMode, useStreamerMode } from "../../streamer-mode";
 import type { Theme } from "./utils";
 import type { BeigeTone } from "../../../shared/beige-palette";
+import { DEFAULT_DASHBOARD_CARD_STYLE, type DashboardCardStyle } from "../../../shared/types";
+import { useStatusColors } from "../../hooks/useStatusColors";
 
 interface AppearanceSettingsSectionProps {
 	t: TFunction;
@@ -32,6 +34,8 @@ interface AppearanceSettingsSectionProps {
 	onBeigeToneChange: (tone: BeigeTone) => void;
 	onLocaleChange: (locale: Locale) => void;
 	onSimplifyModeToggle: (enabled: boolean) => void;
+	dashboardCardStyle?: DashboardCardStyle;
+	onDashboardCardStyleChange: (style: DashboardCardStyle) => void;
 }
 
 export default function AppearanceSettingsSection({
@@ -44,6 +48,8 @@ export default function AppearanceSettingsSection({
 	onBeigeToneChange,
 	onLocaleChange,
 	onSimplifyModeToggle,
+	dashboardCardStyle = DEFAULT_DASHBOARD_CARD_STYLE,
+	onDashboardCardStyleChange,
 }: AppearanceSettingsSectionProps) {
 	const simplifyEnabled = useIsSimplifyViewApplied();
 	const streamerMode = useStreamerMode();
@@ -104,6 +110,25 @@ export default function AppearanceSettingsSection({
 								value={beigeTone.warmth} onChange={(warmth) => onBeigeToneChange({ ...beigeTone, warmth })} />
 						</div>
 					)}
+				</div>
+			</SettingsEntry>
+
+			<SettingsEntry anchor="dashboard-card-style">
+				<div>
+					<p className="block text-fg text-sm font-semibold mb-2">{t("settings.dashboardCardStyle")}</p>
+					<p className="text-fg-3 text-sm mb-3">{t("settings.dashboardCardStyleDesc")}</p>
+					<div className="grid grid-cols-1 gap-3 sm:grid-cols-3" data-testid="dashboard-card-style-options">
+						{CARD_STYLE_OPTIONS.map((option) => (
+							<CardStyleOption
+								key={option.style}
+								style={option.style}
+								name={t(option.nameKey)}
+								description={t(option.descKey)}
+								active={dashboardCardStyle === option.style}
+								onClick={() => onDashboardCardStyleChange(option.style)}
+							/>
+						))}
+					</div>
 				</div>
 			</SettingsEntry>
 
@@ -277,6 +302,88 @@ function ThemeCard({
 			<div className="text-fg text-sm font-semibold">{name}</div>
 			<div className="text-fg-3 text-xs mt-0.5">{description}</div>
 		</button>
+	);
+}
+
+const CARD_STYLE_OPTIONS = [
+	{ style: "classic", nameKey: "settings.dashboardCardStyleClassic", descKey: "settings.dashboardCardStyleClassicDesc" },
+	{ style: "avatar-ring", nameKey: "settings.dashboardCardStyleAvatarRing", descKey: "settings.dashboardCardStyleAvatarRingDesc" },
+	{ style: "title-bar", nameKey: "settings.dashboardCardStyleTitleBar", descKey: "settings.dashboardCardStyleTitleBarDesc" },
+] as const;
+
+function CardStyleOption({
+	style,
+	name,
+	description,
+	active,
+	onClick,
+}: {
+	style: DashboardCardStyle;
+	name: string;
+	description: string;
+	active: boolean;
+	onClick: () => void;
+}) {
+	return (
+		<button
+			type="button"
+			onClick={onClick}
+			aria-pressed={active}
+			data-card-style={style}
+			className={`flex min-w-0 flex-col justify-start p-4 rounded-xl border-2 transition-colors text-left ${
+				active ? "border-accent shadow-lg shadow-accent/10" : "border-edge hover:border-edge-active"
+			}`}
+		>
+			<div aria-hidden="true" className="mb-3 flex h-20 w-full items-center justify-center rounded-lg bg-base px-3">
+				<CardStyleSketch style={style} />
+			</div>
+			<div className="text-fg text-sm font-semibold">{name}</div>
+			<div className="text-fg-3 text-xs mt-0.5">{description}</div>
+		</button>
+	);
+}
+
+/** A schematic of one card in each style — shapes only, so it reads in every theme. */
+function CardStyleSketch({ style }: { style: DashboardCardStyle }) {
+	const status = useStatusColors()["in-progress"];
+	const lines = (
+		<div className="flex min-w-0 flex-1 flex-col gap-1">
+			<div className="h-1.5 w-11/12 rounded-full bg-fg/50" />
+			<div className="h-1.5 w-2/3 rounded-full bg-fg/50" />
+			<div className="h-1 w-1/2 rounded-full bg-fg/20" />
+		</div>
+	);
+	if (style === "title-bar") {
+		return (
+			<div className="flex h-11 w-full flex-col overflow-hidden rounded-md bg-raised ring-1 ring-edge/60">
+				<div className="flex h-3.5 items-center gap-1 px-1.5" style={{ background: `linear-gradient(90deg, ${status}40, transparent)` }}>
+					<span className="h-1 w-1 rounded-full" style={{ background: status }} />
+					<span className="h-1 w-6 rounded-full bg-fg/30" />
+				</div>
+				<div className="flex flex-1 flex-col justify-center gap-1 px-1.5">
+					<div className="h-1.5 w-11/12 rounded-full bg-fg/50" />
+					<div className="h-1.5 w-1/2 rounded-full bg-fg/50" />
+				</div>
+			</div>
+		);
+	}
+	if (style === "avatar-ring") {
+		return (
+			<div className="flex h-11 w-full items-center gap-2 rounded-md bg-raised px-1.5 ring-1 ring-edge/60">
+				<span className="h-5 w-5 flex-shrink-0 rounded-full border-2 bg-fg/10" style={{ borderColor: status }} />
+				{lines}
+			</div>
+		);
+	}
+	return (
+		<div className="flex h-11 w-full items-center gap-1.5 overflow-hidden rounded-md bg-raised pr-1.5 ring-1 ring-edge/60">
+			<span className="h-full w-0.5 flex-shrink-0" style={{ background: status }} />
+			<div className="flex flex-shrink-0 flex-col items-center gap-1">
+				<span className="h-2.5 w-2.5 rounded-full border" style={{ borderColor: status }} />
+				<span className="h-2.5 w-2.5 rounded-sm bg-fg/30" />
+			</div>
+			{lines}
+		</div>
 	);
 }
 

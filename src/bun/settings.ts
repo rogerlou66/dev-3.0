@@ -4,7 +4,7 @@ import { existsSync, linkSync, mkdirSync, readFileSync, renameSync, unlinkSync, 
 import { randomUUID } from "node:crypto";
 import { normalizeAutoHibernateMinutes, normalizeAutoHibernateConfirmMinutes } from "../shared/auto-hibernate";
 import type { GlobalSettings, ShortcutOverride } from "../shared/types";
-import { DEFAULT_AGENTS, DEFAULT_CLAUDE_CONFIG_ID, DEFAULT_RESOURCE_LEVELS, DEPRECATED_DEFAULT_CONFIG_REMAP } from "../shared/types";
+import { DEFAULT_AGENTS, DEFAULT_CLAUDE_CONFIG_ID, DEFAULT_DASHBOARD_CARD_STYLE, DEFAULT_RESOURCE_LEVELS, DEPRECATED_DEFAULT_CONFIG_REMAP, isDashboardCardStyle } from "../shared/types";
 import { hasEnvLineBreak, sanitizeEnvMap } from "../shared/env-text";
 import { recordFavoriteUsage, sanitizeFavorites } from "../shared/favorites";
 import { sanitizePollingSettings } from "../shared/polling-settings";
@@ -268,6 +268,10 @@ function normalizeSettings(data: Record<string, unknown>): GlobalSettings {
 		suggestCompletingTasksAfterMerge: d.suggestCompletingTasksAfterMerge === false ? false : undefined,
 		// Only the non-default choice is stored.
 		completionOfferStyle: d.completionOfferStyle === "inline" ? "inline" : undefined,
+		dashboardCardStyle:
+			isDashboardCardStyle(d.dashboardCardStyle) && d.dashboardCardStyle !== DEFAULT_DASHBOARD_CARD_STYLE
+				? d.dashboardCardStyle
+				: undefined,
 		// 0 is a meaningful stored value ("never auto-approve"), so only a missing
 		// or nonsensical entry falls back to the built-in default.
 		agentLaunchAutoApproveMinutes:

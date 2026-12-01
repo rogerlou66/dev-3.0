@@ -316,6 +316,20 @@ describe("saveSettings", () => {
 		expect(loaded.artifactTemplatePath).toBeUndefined();
 	});
 
+	it("keeps only a known, non-classic dashboardCardStyle", async () => {
+		expect((await loadSettings()).dashboardCardStyle).toBeUndefined();
+
+		for (const style of ["avatar-ring", "title-bar"] as const) {
+			writeFileSync(settingsPath, JSON.stringify(makeSettings({ dashboardCardStyle: style }), null, 2), "utf-8");
+			expect((await loadSettings()).dashboardCardStyle).toBe(style);
+		}
+
+		for (const stored of ["classic", "neon", 3]) {
+			writeFileSync(settingsPath, JSON.stringify({ ...makeSettings(), dashboardCardStyle: stored }, null, 2), "utf-8");
+			expect((await loadSettings()).dashboardCardStyle).toBeUndefined();
+		}
+	});
+
 	// The default-on era's opt-out key. It is never consulted now (its meaning, off,
 	// is the new default anyway) but it stays on disk for an older co-installed build.
 	it("leaves a legacy lowBatteryDisabled key alone and does not read it as a choice", async () => {
@@ -514,6 +528,7 @@ describe("saveSettings", () => {
 			watchByDefault: true,
 			suggestCompletingTasksAfterMerge: false,
 			completionOfferStyle: "inline",
+			dashboardCardStyle: "title-bar",
 			prOriginTaskLink: false,
 			agentsLayoutRevision: 1,
 			pxpipeProxyEnabled: true,

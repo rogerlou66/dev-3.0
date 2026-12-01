@@ -1,9 +1,10 @@
 import type { ReactNode } from "react";
-import { render, screen } from "@testing-library/react";
+import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import type { TFunction } from "../../../i18n";
 import type { Theme } from "../utils";
+import type { DashboardCardStyle } from "../../../../shared/types";
 import AppearanceSettingsSection from "../AppearanceSettingsSection";
 
 vi.mock("../../HelpSpot", () => ({ default: () => null }));
@@ -12,11 +13,34 @@ vi.mock("../SettingsEntry", () => ({ default: ({ children }: { children: ReactNo
 vi.mock("../../../terminal-font", () => ({ isTerminalFontAvailable: () => true }));
 
 const t = ((key: string) => key) as TFunction;
-function section(theme: Theme, onThemeChange = vi.fn()) {
+function section(theme: Theme, onThemeChange = vi.fn(), card?: { style?: DashboardCardStyle; onChange?: (style: DashboardCardStyle) => void }) {
 	return <AppearanceSettingsSection t={t} locale="en" theme={theme} zoomLevel={1}
 		beigeTone={{ depth: 0.4, warmth: 0.6 }} onBeigeToneChange={vi.fn()}
-		onThemeChange={onThemeChange} onLocaleChange={vi.fn()} onSimplifyModeToggle={vi.fn()} />;
+		onThemeChange={onThemeChange} onLocaleChange={vi.fn()} onSimplifyModeToggle={vi.fn()}
+		dashboardCardStyle={card?.style} onDashboardCardStyleChange={card?.onChange ?? vi.fn()} />;
 }
+
+describe("dashboard card style", () => {
+	it("marks classic by default and reports each pick", async () => {
+		const onChange = vi.fn();
+		const user = userEvent.setup();
+		const view = render(section("dark", vi.fn(), { onChange }));
+		const options = screen.getByTestId("dashboard-card-style-options");
+		const button = (name: RegExp) => within(options).getByRole("button", { name });
+
+		expect(button(/settings.dashboardCardStyleClassic /)).toHaveAttribute("aria-pressed", "true");
+		for (const [style, name] of [
+			["avatar-ring", /settings.dashboardCardStyleAvatarRing /],
+			["title-bar", /settings.dashboardCardStyleTitleBar /],
+			["classic", /settings.dashboardCardStyleClassic /],
+		] as const) {
+			await user.click(button(name));
+			expect(onChange).toHaveBeenLastCalledWith(style);
+			view.rerender(section("dark", vi.fn(), { style, onChange }));
+			expect(button(name)).toHaveAttribute("aria-pressed", "true");
+		}
+	});
+});
 
 describe("single theme selector", () => {
 	it("selects every theme through one control group, including leaving dark presets", async () => {

@@ -6,7 +6,7 @@ import userEvent from "@testing-library/user-event";
 import type { DependencySummary } from "../../../shared/task-dependencies";
 import WorkspaceTaskCard from "../WorkspaceTaskCard";
 import { I18nProvider } from "../../i18n";
-import type { CodingAgent, DevServerSummary, Label, PortInfo, Project, Task, TaskPRBadgeInfo, TaskStatus } from "../../../shared/types";
+import type { CodingAgent, DashboardCardStyle, DevServerSummary, Label, PortInfo, Project, Task, TaskPRBadgeInfo, TaskStatus } from "../../../shared/types";
 import { getPreparingStageProgress } from "../../../shared/types";
 import { startBranchMissingMessage } from "../../../shared/preparation-failure";
 import type { AppAction, Route } from "../../state";
@@ -188,6 +188,7 @@ function renderCard(
 			onOpenWorkspaceTask?: (task: Task, project: Project, trigger: HTMLElement | null) => void;
 			compact?: boolean;
 			threeRow?: boolean;
+			cardStyle?: DashboardCardStyle;
 			devServer?: DevServerSummary;
 			ports?: PortInfo[];
 			lineage?: CardLineage;
@@ -215,6 +216,7 @@ function renderCard(
 					onOpenWorkspaceTask={opts?.onOpenWorkspaceTask}
 					compact={opts?.compact}
 					threeRow={opts?.threeRow}
+					cardStyle={opts?.cardStyle}
 					devServer={opts?.devServer}
 					ports={opts?.ports}
 					lineage={opts?.lineage}
@@ -291,6 +293,78 @@ describe("TaskCard", () => {
 			expect(screen.getByTestId("workspace-compact-task-card")).toHaveClass("h-16");
 			expect(screen.queryByTestId("workspace-three-row-task-card")).not.toBeInTheDocument();
 		});
+	});
+
+	describe.each(["avatar-ring", "title-bar"] as const)("%s Dashboard card style", (cardStyle) => {
+		const styled = { compact: true, threeRow: true, cardStyle };
+
+		it("keeps the board's fixed 58px row", () => {
+			renderCard(makeTask({ status: "review-by-user", title: "Short" }), styled);
+
+			const card = screen.getByTestId("workspace-three-row-task-card");
+			expect(card).toHaveClass("h-[58px]");
+			expect(card).toHaveAttribute("data-card-style", cardStyle);
+			expect(screen.getByTestId("task-card-title")).toHaveClass("line-clamp-2");
+		});
+
+		it("keeps the status control as the Move-to trigger", async () => {
+			const user = userEvent.setup();
+			renderCard(makeTask({ status: "in-progress", agentId: agents[0].id }), styled);
+
+			await user.click(screen.getByTestId("task-card-rail"));
+
+			expect(screen.getByText("Has Questions")).toBeInTheDocument();
+		});
+
+		it("moves a default P3 badge into the hover tray and keeps a high priority on the card", () => {
+			const { unmount } = renderCard(makeTask({ status: "in-progress", priority: "P3" }), styled);
+			expect(within(screen.getByTestId("task-card-tray")).getByRole("button", { name: /P3/ })).toBeInTheDocument();
+			unmount();
+
+			renderCard(makeTask({ status: "in-progress", priority: "P1" }), styled);
+			const badge = screen.getByRole("button", { name: /P1/ });
+			expect(screen.getByTestId("task-card-tray")).not.toContainElement(badge);
+		});
+
+		it("collects Run, Cancel and the live actions in one tray", () => {
+			const { unmount } = renderCard(makeTask({ status: "todo" }), styled);
+			const todoTray = screen.getByTestId("task-card-tray");
+			expect(within(todoTray).getByTestId("task-card-hover-actions")).toBeInTheDocument();
+			expect(within(todoTray).getByRole("button", { name: "Run" })).toBeInTheDocument();
+			expect(within(todoTray).getByRole("button", { name: "Cancel" })).toBeInTheDocument();
+			unmount();
+
+			renderCard(makeTask({ status: "in-progress", worktreePath: "/tmp/worktree" }), styled);
+			const liveTray = screen.getByTestId("task-card-tray");
+			expect(within(liveTray).getByRole("button", { name: /complete/i })).toBeInTheDocument();
+			expect(within(liveTray).getByTestId("task-card-secondary-actions")).toBeInTheDocument();
+			expect(within(liveTray).getByRole("button", { name: "More actions" })).toBeInTheDocument();
+		});
+
+		it("shows the attention count and the agent", () => {
+			renderCard(makeTask({ status: "user-questions", agentId: agents[0].id }), { ...styled, bellCount: 12 });
+
+			expect(screen.getByTestId("task-card-bell")).toHaveTextContent("9+");
+			expect(screen.getByTestId("task-card-agent")).toBeInTheDocument();
+			expect(screen.getByTestId("task-card-needs-input")).toBeInTheDocument();
+		});
+	});
+
+	it("draws the agent inside the status ring on the avatar-ring card", () => {
+		renderCard(makeTask({ status: "in-progress", agentId: agents[0].id }), { compact: true, threeRow: true, cardStyle: "avatar-ring" });
+
+		expect(screen.getByTestId("task-card-rail")).toContainElement(screen.getByTestId("task-card-agent"));
+		expect(screen.getByTestId("task-card-rail")).toContainElement(screen.getByTestId("task-card-status-ring"));
+	});
+
+	it("puts the number, agent and status control in the title-bar header, the title below it", () => {
+		renderCard(makeTask({ status: "in-progress", agentId: agents[0].id, seq: 42 }), { compact: true, threeRow: true, cardStyle: "title-bar" });
+
+		const header = screen.getByTestId("task-card-identity");
+		expect(header).toContainElement(screen.getByTestId("task-card-rail"));
+		expect(header).toContainElement(screen.getByTestId("task-card-agent"));
+		expect(header).toHaveTextContent("#42");
+		expect(header).not.toContainElement(screen.getByTestId("task-card-title"));
 	});
 
 	describe("workspace-board compact presentation", () => {

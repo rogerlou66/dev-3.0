@@ -1,8 +1,8 @@
 import { Children, Fragment, useState, useRef, useEffect, useLayoutEffect, type Dispatch } from "react";
 import { toast } from "../toast";
 import { createPortal } from "react-dom";
-import type { CodingAgent, DevServerSummary, Epic, PortInfo, Project, ResourceUsage, Task, TaskPRBadgeInfo, TaskStatus } from "../../shared/types";
-import { ACTIVE_STATUSES, getAllowedTransitions, getPreparingStageProgress, getTaskOverview, getTaskTitle, isCoordinatorTask, isTaskAgentless, isTaskDisconnected, projectDisplayName } from "../../shared/types";
+import type { CodingAgent, DashboardCardStyle, DevServerSummary, Epic, PortInfo, Project, ResourceUsage, Task, TaskPRBadgeInfo, TaskStatus } from "../../shared/types";
+import { ACTIVE_STATUSES, DEFAULT_DASHBOARD_CARD_STYLE, DEFAULT_PRIORITY, getAllowedTransitions, getPreparingStageProgress, getTaskOverview, getTaskTitle, isCoordinatorTask, isTaskAgentless, isTaskDisconnected, projectDisplayName } from "../../shared/types";
 import { earlierPullRequests } from "../../shared/task-pull-requests";
 import { getTaskOpenMode, type AppAction, type Route } from "../state";
 import { api } from "../rpc";
@@ -62,6 +62,7 @@ import TaskShutdownOverlay from "./TaskShutdownOverlay";
 import TaskPrBadges from "./TaskPrBadges";
 import ReviewedPrLink from "./ReviewedPrLink";
 import PipelineRing, { CompleteCheckIcon } from "./PipelineRing";
+import { PIPELINE_STAGES, getPipelineIndex, isSideBranch } from "./StatusPipeline";
 
 const SUMMARY_PREVIEW_WIDTH = 360;
 const SUMMARY_PREVIEW_HEIGHT = 190;
@@ -127,6 +128,8 @@ interface WorkspaceTaskCardProps {
 	compact?: boolean;
 	/** Global Kanban card: a fixed three-row layout. Per-project boards keep plain `compact`. */
 	threeRow?: boolean;
+	/** How a `threeRow` card is drawn — the user's Dashboard card style setting. */
+	cardStyle?: DashboardCardStyle;
 	/**
 	 * Name the card's project on the card. Identity, not an action: plain text, no
 	 * focus, no menu row, and it spends none of the card's action slots. Set only
@@ -141,7 +144,7 @@ interface WorkspaceTaskCardProps {
 	onFilterByEpic?: (epic: Epic) => void;
 }
 
-function WorkspaceTaskCard({ task, project, dispatch, navigate, agents, onLaunchVariants, onAddAttempts, onDragStart: onDragStartProp, resourceUsage, bellCount = 0, bellReasons, ports, devServer, isActiveInSplit = false, isMoving: isMovingProp = false, onSetMoving, siblingMap, prInfo, onOpenUnresolvedComments, onEditDraft, onOpenWorkspaceTask, compact = false, threeRow = false, showProjectMark = false, lineage, dependency, onFilterByEpic }: WorkspaceTaskCardProps) {
+function WorkspaceTaskCard({ task, project, dispatch, navigate, agents, onLaunchVariants, onAddAttempts, onDragStart: onDragStartProp, resourceUsage, bellCount = 0, bellReasons, ports, devServer, isActiveInSplit = false, isMoving: isMovingProp = false, onSetMoving, siblingMap, prInfo, onOpenUnresolvedComments, onEditDraft, onOpenWorkspaceTask, compact = false, threeRow = false, cardStyle = DEFAULT_DASHBOARD_CARD_STYLE, showProjectMark = false, lineage, dependency, onFilterByEpic }: WorkspaceTaskCardProps) {
 	const { byId: epicsById } = useEpics();
 	const epic = task.epicId ? epicsById.get(task.epicId) : undefined;
 	const t = useT();
@@ -987,247 +990,208 @@ function WorkspaceTaskCard({ task, project, dispatch, navigate, agents, onLaunch
 		const showOpenIn = isActive && !!task.worktreePath && !isDisabled;
 		const showWatch = isActive && !isDisabled;
 		const showAddVariant = isActive && !spawnVariantHidden && !isDisabled;
+		const hasLifecycleActions = showRun || showComplete || canQuickCancel || showDismissButton || isPreparing;
+		const statusTriggerLabel = `${blocked ? t("task.blocked") : activeCol?.name ?? task.status}. ${t("task.moveTo")}`;
+		// The redesigned cards keep P3/P4 off the face; the badge, still the picker, waits in the hover tray.
+		const priorityIsQuiet = (task.priority ?? DEFAULT_PRIORITY) === "P3" || (task.priority ?? DEFAULT_PRIORITY) === "P4";
+		const accentColor = needsInput ? statusColors["user-questions"] : railColor;
 
-		return (
-			<div
-				ref={cardRef}
-				data-task-id={task.id}
-				data-hint-id={task.id}
-				data-help-id="board.task-card"
-				data-testid="workspace-three-row-task-card"
-				data-needs-input={needsInput || undefined}
-				draggable={!isDisabled && !detailOpen && !isHibernated}
-				onDragStart={handleDragStart}
-				onDragEnd={handleDragEnd}
-				{...contextMenu.handlers}
-				onContextMenu={handleContextMenu}
-				onMouseEnter={handleCardMouseEnter}
-				onMouseLeave={handleCardMouseLeave}
-				onClick={handleClick}
-				className={`group relative flex h-[58px] min-w-0 items-stretch overflow-hidden rounded-lg border bg-raised/70 text-left transition-[transform,box-shadow,background-color,border-color,opacity,filter] duration-150 ease-out hover:-translate-y-px hover:bg-raised-hover hover:shadow-card-hover ${
-					isDraft ? "border-dashed border-edge-active" : isCoordinator ? "border-dashed border-success/60" : task.taskType === "board-cleanup" ? "border-dashed task-card-board-cleanup" : isActiveInSplit ? "border-accent ring-1 ring-accent/70" : "border-transparent ring-1 ring-edge/70"
-				} ${isActive || isCompleted || isCancelled ? "cursor-pointer" : "cursor-grab active:cursor-grabbing"} ${
-					isCompleting || isShuttingDown ? "pointer-events-none grayscale opacity-40" : isPreparing ? "opacity-70" : isDisabled ? "pointer-events-none opacity-50" : isHibernated || isAgentless ? "task-card-idle grayscale opacity-60" : ""
-				}`}
-				style={needsInput ? {
-					background: `${statusColors["user-questions"]}1f`,
-					borderColor: `${statusColors["user-questions"]}80`,
-				} : undefined}
+		const bellBadge = (position: string) => bellCount > 0 && (
+			<span data-testid="task-card-bell" className={`z-10 flex h-3.5 min-w-3.5 items-center justify-center rounded-full bg-red-500 px-0.5 text-nano font-bold leading-none text-white shadow-[0_2px_6px_rgb(239_68_68_/_0.45)] ${position}`}>
+				{bellCount > 9 ? "9+" : bellCount}
+			</span>
+		);
+		const agentGlyph = agent && (hasLauncherIcon ? <AgentLauncherBadge agent={agent} size={14} /> : (
+			<span role="img" aria-label={agent.name} title={agent.name} className="flex h-3.5 w-3.5 items-center justify-center rounded-[3px] bg-fg/10 text-nano font-bold leading-none text-fg-2">
+				{agent.name.slice(0, 1).toUpperCase()}
+			</span>
+		));
+		const seqMark = (className: string) => (
+			<span className={`flex-shrink-0 ${className}`}>
+				#{task.seq}
+				{variantFraction && <span className="ml-0.5 text-accent/60">{variantFraction}</span>}
+			</span>
+		);
+		const projectMark = showProjectMark && (
+			<span data-testid="task-card-project-mark" className="max-w-[35%] shrink-0 truncate font-sans font-semibold text-fg-3" title={projectDisplayName(project, t("ops.boardName"))}>
+				{projectDisplayName(project, t("ops.boardName"))}
+			</span>
+		);
+		const stateBadge = needsInput ? (
+			<span
+				data-testid="task-card-needs-input"
+				className="flex-shrink-0 rounded border px-1 font-sans font-semibold leading-3"
+				style={{ color: statusColors["user-questions"], borderColor: `${statusColors["user-questions"]}80`, background: `${statusColors["user-questions"]}18` }}
 			>
-				<div aria-hidden="true" className="w-0.5 flex-shrink-0" style={{ background: railColor }} />
-				<div className="flex w-6 flex-shrink-0 flex-col items-center pt-1">
+				{t("task.needsInput")}
+			</span>
+		) : compactStateBadge && (
+			<span data-testid="task-card-state-badge" className={`max-w-24 flex-shrink-0 truncate rounded border border-dashed px-1 font-sans font-semibold leading-3 ${compactStateBadge.className}`}>
+				{compactStateBadge.label}
+			</span>
+		);
+		const metaMarks = (
+			<>
+				{epic && (
+					<span className="min-w-0 flex-shrink">
+						<EpicChip epic={epic} testId="task-card-epic" onClick={onFilterByEpic ? (e) => { e.stopPropagation(); onFilterByEpic(epic); } : undefined} />
+					</span>
+				)}
+				{lineage && <span className="flex-shrink-0 [&>div]:mt-0"><LineageCluster lineage={lineage} /></span>}
+				{task.watched && <WatchingIcon className="h-2.5 w-2.5 flex-shrink-0 text-accent" />}
+				{task.scratch && <span className="flex-shrink-0 text-fg-3" title={t("task.scratchSession")}>&gt;_</span>}
+				<NativeBackendMark task={task} className="h-3 w-3 flex-shrink-0" testId="task-card-native-backend" />
+				<ForeignCodeMark task={task} className="h-3 w-3 flex-shrink-0" testId="task-card-foreign-code" />
+			</>
+		);
+		const configText = isTodo && task.preparationError ? (
+			<span role="alert" title={t("task.launchFailed", { error: task.preparationError })} className="min-w-0 flex-1 truncate text-danger">
+				{t("task.launchFailed", { error: task.preparationError })}
+			</span>
+		) : (
+			<span data-testid="task-card-config" className="min-w-12 flex-1 truncate" title={configLabel || undefined}>
+				{isPreparing ? preparingStageLabel : agentConfig?.name ?? agent?.name ?? ""}
+			</span>
+		);
+		const labelDots = (
+			<>
+				{assignedLabels.length > 0 && (
 					<button
-						ref={statusMenu.triggerRef}
+						ref={pickerAnchorRef}
 						type="button"
-						onClick={statusMenu.toggle}
-						disabled={isDisabled || isHibernated}
-						aria-label={`${blocked ? t("task.blocked") : activeCol?.name ?? task.status}. ${t("task.moveTo")}`}
-						data-testid="task-card-rail"
-						className="relative flex h-4 w-6 flex-shrink-0 items-center justify-center text-fg-3 transition-[filter,transform] hover:brightness-125 motion-safe:active:scale-[0.96] disabled:opacity-50"
+						data-testid="task-card-label-dots"
+						aria-label={assignedLabels.map((label) => label.name).join(", ")}
+						title={assignedLabels.map((label) => label.name).join(", ")}
+						onClick={(e) => { e.stopPropagation(); setPickerOpen(true); }}
+						className="flex h-3.5 flex-shrink-0 items-center gap-0.5 rounded px-0.5 hover:bg-fg/10"
 					>
-						{bellCount > 0 && (
-							<span className="absolute -top-1 left-0 z-10 flex h-3.5 min-w-3.5 items-center justify-center rounded-full bg-red-500 px-0.5 text-nano font-bold leading-none text-white shadow-[0_2px_6px_rgb(239_68_68_/_0.45)]">
-								{bellCount > 9 ? "9+" : bellCount}
-							</span>
-						)}
-						{blocked ? <span aria-hidden="true" style={{ color: railColor }}>Ⅱ</span> : activeCol ? (
-							<span className="h-3 w-3 rounded-full" style={{ background: railColor, boxShadow: `0 0 6px ${railColor}60` }} />
-						) : (
-							<PipelineRing status={task.status} size="compact" tooltip={false} />
-						)}
+						{assignedLabels.map((label) => (
+							<span key={label.id} aria-hidden="true" className="h-1.5 w-1.5 rounded-full" style={{ background: label.color }} />
+						))}
 					</button>
-					{agent && (
-						<span data-testid="task-card-agent" className="flex h-4 flex-shrink-0 items-center justify-center">
-							{hasLauncherIcon ? <AgentLauncherBadge agent={agent} size={14} /> : (
-								<span role="img" aria-label={agent.name} title={agent.name} className="flex h-3.5 w-3.5 items-center justify-center rounded-[3px] bg-fg/10 text-nano font-bold leading-none text-fg-2">
-									{agent.name.slice(0, 1).toUpperCase()}
-								</span>
-							)}
-						</span>
-					)}
-				</div>
+				)}
+				{pickerOpen && pickerAnchorRef.current && (
+					<LabelPicker project={project} onCreateLabel={(name) => createProjectLabel({ project, name, dispatch, t, taskId: task.id })} onClose={() => setPickerOpen(false)} anchorEl={pickerAnchorRef.current} selectedIds={taskLabelIds} onToggle={toggleLabel} />
+				)}
+			</>
+		);
+		const signals = (gitSignals.length > 0 || runSignals.length > 0 || timeSignals.length > 0 || (isActive && devPort !== null)) && (
+			<div data-testid="task-card-signals" className="flex h-3.5 min-w-0 flex-nowrap items-center gap-1 overflow-hidden [&>*]:!h-3.5">
+				{isActive && devServer?.running && devPort !== null && <span data-testid="task-card-dev-port" className="flex-shrink-0 text-success">:{devPort}</span>}
+				{prBadges}
+				{reviewedPr && <ReviewedPrLink pr={reviewedPr} testId={`task-card-reviewed-pr-${task.id}`} />}
+				{Children.toArray(runSignals)}
+				{Children.toArray(timeSignals)}
+			</div>
+		);
 
-				<div className="flex min-w-0 flex-1 flex-col gap-px pb-1 pr-[7px] pt-1">
-					<div className="flex h-8 min-w-0 items-start gap-1.5">
-						<span
-							data-testid="task-card-title"
-							onClick={handleTitleClick}
-							className="line-clamp-2 min-w-0 flex-1 break-words text-xs font-semibold leading-4 text-fg streamer-private"
+		const lifecycleButtons = (
+			<>
+				{showRun && (
+					<Tooltip content={t("task.run")} detail={t("ttip.task.run")}>
+						<button type="button" onClick={(e) => { e.stopPropagation(); onLaunchVariants(task, "in-progress"); }} aria-label={t("task.run")} disabled={isDisabled} className={`${trayButton} text-success hover:bg-success/15`}>
+							<PlayIcon className="h-3 w-3" />
+						</button>
+					</Tooltip>
+				)}
+				{showComplete && (
+					<Tooltip content={t("pipeline.completeTooltip")}>
+						<button type="button" onClick={handleQuickComplete} disabled={quickCompleting} aria-label={t("pipeline.completeTooltip")} className={`${trayButton} text-success hover:bg-success/15`}>
+							{quickCompleting ? <span className="h-3 w-3 animate-spin rounded-full border-2 border-success/30 border-t-success" /> : <CompleteCheckIcon className="h-3 w-3" />}
+						</button>
+					</Tooltip>
+				)}
+				{(canQuickCancel || showDismissButton || isPreparing) && (
+					<Tooltip content={isCancelled ? t("task.delete") : t("task.cancel")}>
+						<button
+							type="button"
+							onClick={isPreparing ? handleCancelPreparation : canQuickCancel ? handleQuickCancel : handleDismiss}
+							disabled={quickCancelling || cancellingPreparation}
+							aria-label={isCancelled ? t("task.delete") : t("task.cancel")}
+							className={`${trayButton} text-fg-2 hover:bg-danger/15 hover:text-danger`}
 						>
-							{displayTitle}
-						</span>
-						<PriorityBadge priority={task.priority} onChange={handleSetPriority} className="flex-shrink-0" quietLowLevels />
-					</div>
-					<div data-testid="task-card-identity" className="flex h-3.5 min-w-0 items-center gap-[5px] overflow-hidden font-mono text-dense text-fg-muted">
-						<span className="flex-shrink-0 text-accent/70">
-							#{task.seq}
-							{variantFraction && <span className="ml-0.5 text-accent/60">{variantFraction}</span>}
-						</span>
-						{showProjectMark && (
-							<span data-testid="task-card-project-mark" className="max-w-[35%] shrink-0 truncate font-sans font-semibold text-fg-3" title={projectDisplayName(project, t("ops.boardName"))}>
-								{projectDisplayName(project, t("ops.boardName"))}
-							</span>
-						)}
-						{needsInput ? (
-							<span
-								data-testid="task-card-needs-input"
-								className="flex-shrink-0 rounded border px-1 font-sans font-semibold leading-3"
-								style={{ color: statusColors["user-questions"], borderColor: `${statusColors["user-questions"]}80`, background: `${statusColors["user-questions"]}18` }}
-							>
-								{t("task.needsInput")}
-							</span>
-						) : compactStateBadge && (
-							<span data-testid="task-card-state-badge" className={`max-w-24 flex-shrink-0 truncate rounded border border-dashed px-1 font-sans font-semibold leading-3 ${compactStateBadge.className}`}>
-								{compactStateBadge.label}
-							</span>
-						)}
-						{epic && (
-							<span className="min-w-0 flex-shrink">
-								<EpicChip epic={epic} testId="task-card-epic" onClick={onFilterByEpic ? (e) => { e.stopPropagation(); onFilterByEpic(epic); } : undefined} />
-							</span>
-						)}
-						{lineage && <span className="flex-shrink-0 [&>div]:mt-0"><LineageCluster lineage={lineage} /></span>}
-						{task.watched && <WatchingIcon className="h-2.5 w-2.5 flex-shrink-0 text-accent" />}
-						{task.scratch && <span className="flex-shrink-0 text-fg-3" title={t("task.scratchSession")}>&gt;_</span>}
-						<NativeBackendMark task={task} className="h-3 w-3 flex-shrink-0" testId="task-card-native-backend" />
-						<ForeignCodeMark task={task} className="h-3 w-3 flex-shrink-0" testId="task-card-foreign-code" />
-						{isTodo && task.preparationError ? (
-							<span role="alert" title={t("task.launchFailed", { error: task.preparationError })} className="min-w-0 flex-1 truncate text-danger">
-								{t("task.launchFailed", { error: task.preparationError })}
-							</span>
-						) : (
-							<span data-testid="task-card-config" className="min-w-12 flex-1 truncate" title={configLabel || undefined}>
-								{isPreparing ? preparingStageLabel : agentConfig?.name ?? agent?.name ?? ""}
-							</span>
-						)}
-						{variantDots}
-						{assignedLabels.length > 0 && (
-							<button
-								ref={pickerAnchorRef}
-								type="button"
-								data-testid="task-card-label-dots"
-								aria-label={assignedLabels.map((label) => label.name).join(", ")}
-								title={assignedLabels.map((label) => label.name).join(", ")}
-								onClick={(e) => { e.stopPropagation(); setPickerOpen(true); }}
-								className="flex h-3.5 flex-shrink-0 items-center gap-0.5 rounded px-0.5 hover:bg-fg/10"
-							>
-								{assignedLabels.map((label) => (
-									<span key={label.id} aria-hidden="true" className="h-1.5 w-1.5 rounded-full" style={{ background: label.color }} />
-								))}
-							</button>
-						)}
-						{pickerOpen && pickerAnchorRef.current && (
-							<LabelPicker project={project} onCreateLabel={(name) => createProjectLabel({ project, name, dispatch, t, taskId: task.id })} onClose={() => setPickerOpen(false)} anchorEl={pickerAnchorRef.current} selectedIds={taskLabelIds} onToggle={toggleLabel} />
-						)}
-						{(gitSignals.length > 0 || runSignals.length > 0 || timeSignals.length > 0 || (isActive && devPort !== null)) && (
-							<div data-testid="task-card-signals" className="flex h-3.5 min-w-0 flex-nowrap items-center gap-1 overflow-hidden [&>*]:!h-3.5">
-								{isActive && devServer?.running && devPort !== null && <span data-testid="task-card-dev-port" className="flex-shrink-0 text-success">:{devPort}</span>}
-								{prBadges}
-								{reviewedPr && <ReviewedPrLink pr={reviewedPr} testId={`task-card-reviewed-pr-${task.id}`} />}
-								{Children.toArray(runSignals)}
-								{Children.toArray(timeSignals)}
-							</div>
-						)}
-					</div>
-				</div>
-
-				{(showRun || showComplete || canQuickCancel || showDismissButton || isPreparing) && (
-					<div data-testid="task-card-hover-actions" className={`${trayReveal} top-[18px]`}>
-						{showRun && (
-							<Tooltip content={t("task.run")} detail={t("ttip.task.run")}>
-								<button type="button" onClick={(e) => { e.stopPropagation(); onLaunchVariants(task, "in-progress"); }} aria-label={t("task.run")} disabled={isDisabled} className={`${trayButton} text-success hover:bg-success/15`}>
-									<PlayIcon className="h-3 w-3" />
-								</button>
-							</Tooltip>
-						)}
-						{showComplete && (
-							<Tooltip content={t("pipeline.completeTooltip")}>
-								<button type="button" onClick={handleQuickComplete} disabled={quickCompleting} aria-label={t("pipeline.completeTooltip")} className={`${trayButton} text-success hover:bg-success/15`}>
-									{quickCompleting ? <span className="h-3 w-3 animate-spin rounded-full border-2 border-success/30 border-t-success" /> : <CompleteCheckIcon className="h-3 w-3" />}
-								</button>
-							</Tooltip>
-						)}
-						{(canQuickCancel || showDismissButton || isPreparing) && (
-							<Tooltip content={isCancelled ? t("task.delete") : t("task.cancel")}>
-								<button
-									type="button"
-									onClick={isPreparing ? handleCancelPreparation : canQuickCancel ? handleQuickCancel : handleDismiss}
-									disabled={quickCancelling || cancellingPreparation}
-									aria-label={isCancelled ? t("task.delete") : t("task.cancel")}
-									className={`${trayButton} text-fg-2 hover:bg-danger/15 hover:text-danger`}
-								>
-									<svg className="h-3 w-3" fill="none" stroke="currentColor" strokeWidth={2.4} strokeLinecap="round" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 18 18 6M6 6l12 12" /></svg>
-								</button>
-							</Tooltip>
-						)}
-					</div>
+							<svg className="h-3 w-3" fill="none" stroke="currentColor" strokeWidth={2.4} strokeLinecap="round" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 18 18 6M6 6l12 12" /></svg>
+						</button>
+					</Tooltip>
 				)}
-				{!isShuttingDown && (
-					<div data-testid="task-card-secondary-actions" className={`${trayReveal} bottom-0.5`}>
-						{devServerControl}
-						{showOpenIn && (
-							<Tooltip content={t("openIn.menuTitle")} detail={t("ttip.openIn.menu")}>
-								<button
-									type="button"
-									onClick={(e) => {
-										e.stopPropagation();
-										const rect = e.currentTarget.getBoundingClientRect();
-										setCtxMenuPos({ top: rect.bottom + 4, left: rect.left });
-										setCtxMenuOpen(true);
-									}}
-									aria-label={t("openIn.menuTitle")}
-									className={`${trayButton} text-accent hover:bg-accent/15`}
-								>
-									<OpenInIcon className="h-3 w-3" />
-								</button>
-							</Tooltip>
-						)}
-						{showWatch && (
-							<Tooltip content={task.watched ? t("task.unwatchTooltip") : t("task.watchTooltip")} detail={t("ttip.task.watch")}>
-								<button
-									type="button"
-									onClick={async (e) => {
-										e.stopPropagation();
-										try {
-											const updated = await api.request.toggleTaskWatch({ taskId: task.id, projectId: project.id, watched: !task.watched });
-											dispatch({ type: "updateTask", task: updated });
-										} catch {
-											// Toggle failed silently — secondary action
-										}
-									}}
-									aria-label={task.watched ? t("task.unwatchTooltip") : t("task.watchTooltip")}
-									className={task.watched ? `${trayButton} text-accent hover:bg-accent/15` : neutralTrayButton}
-								>
-									{task.watched ? <WatchingIcon className="h-3 w-3" /> : <WatchIcon className="h-3 w-3" />}
-								</button>
-							</Tooltip>
-						)}
-						{showAddVariant && (
-							<Tooltip content={t("task.addVariant")} detail={t("ttip.task.addVariant")}>
-								<button type="button" onClick={(e) => { e.stopPropagation(); preview.close(); onAddAttempts(task); }} aria-label={t("task.addVariant")} className={neutralTrayButton}>
-									<svg className="h-3 w-3" fill="none" stroke="currentColor" strokeWidth={2.4} strokeLinecap="round" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14" /></svg>
-								</button>
-							</Tooltip>
-						)}
-						<Tooltip content={t("task.moreActions")}>
-							<button
-								type="button"
-								onClick={(e) => {
-									e.stopPropagation();
-									preview.close();
-									closeSummaryPreview();
-									const rect = e.currentTarget.getBoundingClientRect();
-									contextMenu.open({ x: rect.left, y: rect.bottom + 4 });
-								}}
-								aria-label={t("task.moreActions")}
-								className={neutralTrayButton}
-							>
-								<svg className="h-3 w-3" fill="none" stroke="currentColor" strokeWidth={3} strokeLinecap="round" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h.01M12 12h.01M19 12h.01" /></svg>
-							</button>
-						</Tooltip>
-					</div>
+			</>
+		);
+		const secondaryButtons = (
+			<>
+				{devServerControl}
+				{showOpenIn && (
+					<Tooltip content={t("openIn.menuTitle")} detail={t("ttip.openIn.menu")}>
+						<button
+							type="button"
+							onClick={(e) => {
+								e.stopPropagation();
+								const rect = e.currentTarget.getBoundingClientRect();
+								setCtxMenuPos({ top: rect.bottom + 4, left: rect.left });
+								setCtxMenuOpen(true);
+							}}
+							aria-label={t("openIn.menuTitle")}
+							className={`${trayButton} text-accent hover:bg-accent/15`}
+						>
+							<OpenInIcon className="h-3 w-3" />
+						</button>
+					</Tooltip>
 				)}
+				{showWatch && (
+					<Tooltip content={task.watched ? t("task.unwatchTooltip") : t("task.watchTooltip")} detail={t("ttip.task.watch")}>
+						<button
+							type="button"
+							onClick={async (e) => {
+								e.stopPropagation();
+								try {
+									const updated = await api.request.toggleTaskWatch({ taskId: task.id, projectId: project.id, watched: !task.watched });
+									dispatch({ type: "updateTask", task: updated });
+								} catch {
+									// Toggle failed silently — secondary action
+								}
+							}}
+							aria-label={task.watched ? t("task.unwatchTooltip") : t("task.watchTooltip")}
+							className={task.watched ? `${trayButton} text-accent hover:bg-accent/15` : neutralTrayButton}
+						>
+							{task.watched ? <WatchingIcon className="h-3 w-3" /> : <WatchIcon className="h-3 w-3" />}
+						</button>
+					</Tooltip>
+				)}
+				{showAddVariant && (
+					<Tooltip content={t("task.addVariant")} detail={t("ttip.task.addVariant")}>
+						<button type="button" onClick={(e) => { e.stopPropagation(); preview.close(); onAddAttempts(task); }} aria-label={t("task.addVariant")} className={neutralTrayButton}>
+							<svg className="h-3 w-3" fill="none" stroke="currentColor" strokeWidth={2.4} strokeLinecap="round" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14" /></svg>
+						</button>
+					</Tooltip>
+				)}
+				<Tooltip content={t("task.moreActions")}>
+					<button
+						type="button"
+						onClick={(e) => {
+							e.stopPropagation();
+							preview.close();
+							closeSummaryPreview();
+							const rect = e.currentTarget.getBoundingClientRect();
+							contextMenu.open({ x: rect.left, y: rect.bottom + 4 });
+						}}
+						aria-label={t("task.moreActions")}
+						className={neutralTrayButton}
+					>
+						<svg className="h-3 w-3" fill="none" stroke="currentColor" strokeWidth={3} strokeLinecap="round" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h.01M12 12h.01M19 12h.01" /></svg>
+					</button>
+				</Tooltip>
+			</>
+		);
+		// One tray for the redesigned cards: the quiet priority, then lifecycle, then the rest.
+		const combinedTray = (position: string) => (
+			<div data-testid="task-card-tray" className={`${trayReveal} ${position}`}>
+				{priorityIsQuiet && <PriorityBadge priority={task.priority} onChange={handleSetPriority} className="mx-0.5" quietLowLevels />}
+				{hasLifecycleActions && <div data-testid="task-card-hover-actions" className="flex items-center gap-px">{lifecycleButtons}</div>}
+				{!isShuttingDown && <div data-testid="task-card-secondary-actions" className="flex items-center gap-px">{secondaryButtons}</div>}
+			</div>
+		);
 
+		const cardOverlays = (
+			<>
 				{isPreparing && (
 					<div
 						role="progressbar"
@@ -1297,6 +1261,217 @@ function WorkspaceTaskCard({ task, project, dispatch, navigate, agents, onLaunch
 						agents={agents}
 					/>
 				)}
+			</>
+		);
+
+		const cardRootProps = {
+			ref: cardRef,
+			"data-task-id": task.id,
+			"data-hint-id": task.id,
+			"data-help-id": "board.task-card",
+			"data-testid": "workspace-three-row-task-card",
+			"data-card-style": cardStyle,
+			"data-needs-input": needsInput || undefined,
+			draggable: !isDisabled && !detailOpen && !isHibernated,
+			onDragStart: handleDragStart,
+			onDragEnd: handleDragEnd,
+			...contextMenu.handlers,
+			onContextMenu: handleContextMenu,
+			onMouseEnter: handleCardMouseEnter,
+			onMouseLeave: handleCardMouseLeave,
+			onClick: handleClick,
+		};
+		const cardFrame = `${
+			isDraft ? "border-dashed border-edge-active" : isCoordinator ? "border-dashed border-success/60" : task.taskType === "board-cleanup" ? "border-dashed task-card-board-cleanup" : isActiveInSplit ? "border-accent ring-1 ring-accent/70" : "border-transparent ring-1 ring-edge/70"
+		} ${isActive || isCompleted || isCancelled ? "cursor-pointer" : "cursor-grab active:cursor-grabbing"} ${
+			isCompleting || isShuttingDown ? "pointer-events-none grayscale opacity-40" : isPreparing ? "opacity-70" : isDisabled ? "pointer-events-none opacity-50" : isHibernated || isAgentless ? "task-card-idle grayscale opacity-60" : ""
+		}`;
+		const needsInputTint = needsInput ? {
+			background: `${statusColors["user-questions"]}1f`,
+			borderColor: `${statusColors["user-questions"]}80`,
+		} : undefined;
+		const title = (
+			<span
+				data-testid="task-card-title"
+				onClick={handleTitleClick}
+				className={`line-clamp-2 min-w-0 flex-1 break-words text-xs leading-4 text-fg streamer-private ${cardStyle === "classic" ? "font-semibold" : "font-medium"}`}
+			>
+				{displayTitle}
+			</span>
+		);
+
+		if (cardStyle === "avatar-ring") {
+			const stage = getPipelineIndex(task.status) + 1;
+			const ringShare = blocked || activeCol ? 1 : stage / PIPELINE_STAGES.length;
+			const ringIdle = isHibernated || isAgentless;
+			return (
+				<div
+					{...cardRootProps}
+					className={`group relative flex h-[58px] min-w-0 items-stretch gap-2 overflow-hidden rounded-lg border bg-raised/70 py-1.5 pl-2 pr-[7px] text-left transition-[transform,box-shadow,background-color,border-color,opacity,filter] duration-150 ease-out hover:-translate-y-px hover:bg-raised-hover hover:shadow-card-hover ${cardFrame}`}
+					style={needsInputTint}
+				>
+					<div className="relative mt-0.5 h-7 w-7 flex-shrink-0">
+						<button
+							ref={statusMenu.triggerRef}
+							type="button"
+							onClick={statusMenu.toggle}
+							disabled={isDisabled || isHibernated}
+							aria-label={statusTriggerLabel}
+							data-testid="task-card-rail"
+							className="relative grid h-7 w-7 place-items-center rounded-full transition-[filter,transform] hover:brightness-125 motion-safe:active:scale-[0.96] disabled:opacity-50"
+						>
+							{ringIdle ? (
+								<span aria-hidden="true" className="absolute inset-0 rounded-full border-2 border-dashed border-fg-muted/60" />
+							) : (
+								<span
+									aria-hidden="true"
+									data-testid="task-card-status-ring"
+									className="absolute inset-0 rounded-full"
+									style={{
+										background: `conic-gradient(${accentColor} ${ringShare * 100}%, rgb(var(--text-muted) / 0.3) 0)`,
+										WebkitMaskImage: "radial-gradient(circle, transparent 11.5px, #000 12px)",
+										maskImage: "radial-gradient(circle, transparent 11.5px, #000 12px)",
+										opacity: isSideBranch(task.status) ? 0.55 : 1,
+									}}
+								/>
+							)}
+							<span data-testid="task-card-agent" className="relative grid h-5 w-5 place-items-center rounded-full bg-fg/10">
+								{blocked ? <span aria-hidden="true" className="text-dense font-bold leading-none" style={{ color: railColor }}>Ⅱ</span>
+									: agentGlyph || <span aria-hidden="true" className="h-2 w-2 rounded-full" style={{ background: railColor }} />}
+							</span>
+						</button>
+						{bellBadge("absolute -right-1.5 -top-1")}
+					</div>
+
+					<div className="flex min-w-0 flex-1 flex-col justify-between">
+						<div className="flex min-w-0 items-start gap-1.5">
+							{title}
+							{!priorityIsQuiet && <PriorityBadge priority={task.priority} onChange={handleSetPriority} className="flex-shrink-0" />}
+						</div>
+						<div data-testid="task-card-identity" className="flex h-3.5 min-w-0 items-center gap-[5px] overflow-hidden text-dense text-fg-muted">
+							{seqMark("font-mono text-fg-3")}
+							{projectMark}
+							{stateBadge}
+							{metaMarks}
+							{configText}
+							{variantDots}
+							{labelDots}
+							{signals}
+						</div>
+					</div>
+
+					{combinedTray("bottom-1")}
+					{cardOverlays}
+				</div>
+			);
+		}
+
+		if (cardStyle === "title-bar") {
+			return (
+				<div
+					{...cardRootProps}
+					className={`group relative flex h-[58px] min-w-0 flex-col overflow-hidden rounded-lg border bg-raised/70 text-left transition-[transform,box-shadow,background-color,border-color,opacity,filter] duration-150 ease-out hover:-translate-y-px hover:bg-raised-hover hover:shadow-card-hover ${cardFrame}`}
+					style={needsInput ? { borderColor: `${statusColors["user-questions"]}80` } : undefined}
+				>
+					<div
+						data-testid="task-card-identity"
+						className="flex h-5 min-w-0 flex-shrink-0 items-center gap-[5px] overflow-hidden border-b border-edge/40 pl-1 pr-1.5 text-dense text-fg-muted"
+						style={{ background: `linear-gradient(90deg, color-mix(in srgb, ${accentColor} ${needsInput ? 30 : 16}%, transparent), transparent 80%)` }}
+					>
+						<button
+							ref={statusMenu.triggerRef}
+							type="button"
+							onClick={statusMenu.toggle}
+							disabled={isDisabled || isHibernated}
+							aria-label={statusTriggerLabel}
+							data-testid="task-card-rail"
+							className="relative flex h-4 w-4 flex-shrink-0 items-center justify-center rounded transition-[filter,transform] hover:bg-fg/10 hover:brightness-125 motion-safe:active:scale-[0.96] disabled:opacity-50"
+						>
+							{blocked
+								? <span aria-hidden="true" className="font-bold leading-none" style={{ color: railColor }}>Ⅱ</span>
+								: <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full" style={{ background: accentColor, boxShadow: `0 0 5px ${accentColor}` }} />}
+						</button>
+						{seqMark("font-mono text-fg-2")}
+						{agentGlyph && <span data-testid="task-card-agent" className="flex flex-shrink-0 items-center">{agentGlyph}</span>}
+						{projectMark}
+						{stateBadge}
+						{metaMarks}
+						{configText}
+						{variantDots}
+						{bellBadge("flex-shrink-0")}
+						{!priorityIsQuiet && <PriorityBadge priority={task.priority} onChange={handleSetPriority} className="flex-shrink-0 !py-0" />}
+						{signals}
+						{labelDots}
+					</div>
+					<div className="flex min-h-0 flex-1 items-center px-2">
+						{title}
+					</div>
+
+					{combinedTray("top-px")}
+					{cardOverlays}
+				</div>
+			);
+		}
+
+		return (
+			<div
+				{...cardRootProps}
+				className={`group relative flex h-[58px] min-w-0 items-stretch overflow-hidden rounded-lg border bg-raised/70 text-left transition-[transform,box-shadow,background-color,border-color,opacity,filter] duration-150 ease-out hover:-translate-y-px hover:bg-raised-hover hover:shadow-card-hover ${cardFrame}`}
+				style={needsInputTint}
+			>
+				<div aria-hidden="true" className="w-0.5 flex-shrink-0" style={{ background: railColor }} />
+				<div className="flex w-6 flex-shrink-0 flex-col items-center pt-1">
+					<button
+						ref={statusMenu.triggerRef}
+						type="button"
+						onClick={statusMenu.toggle}
+						disabled={isDisabled || isHibernated}
+						aria-label={statusTriggerLabel}
+						data-testid="task-card-rail"
+						className="relative flex h-4 w-6 flex-shrink-0 items-center justify-center text-fg-3 transition-[filter,transform] hover:brightness-125 motion-safe:active:scale-[0.96] disabled:opacity-50"
+					>
+						{bellBadge("absolute -top-1 left-0")}
+						{blocked ? <span aria-hidden="true" style={{ color: railColor }}>Ⅱ</span> : activeCol ? (
+							<span className="h-3 w-3 rounded-full" style={{ background: railColor, boxShadow: `0 0 6px ${railColor}60` }} />
+						) : (
+							<PipelineRing status={task.status} size="compact" tooltip={false} />
+						)}
+					</button>
+					{agent && (
+						<span data-testid="task-card-agent" className="flex h-4 flex-shrink-0 items-center justify-center">
+							{agentGlyph}
+						</span>
+					)}
+				</div>
+
+				<div className="flex min-w-0 flex-1 flex-col gap-px pb-1 pr-[7px] pt-1">
+					<div className="flex h-8 min-w-0 items-start gap-1.5">
+						{title}
+						<PriorityBadge priority={task.priority} onChange={handleSetPriority} className="flex-shrink-0" quietLowLevels />
+					</div>
+					<div data-testid="task-card-identity" className="flex h-3.5 min-w-0 items-center gap-[5px] overflow-hidden font-mono text-dense text-fg-muted">
+						{seqMark("text-accent/70")}
+						{projectMark}
+						{stateBadge}
+						{metaMarks}
+						{configText}
+						{variantDots}
+						{labelDots}
+						{signals}
+					</div>
+				</div>
+
+				{hasLifecycleActions && (
+					<div data-testid="task-card-hover-actions" className={`${trayReveal} top-[18px]`}>
+						{lifecycleButtons}
+					</div>
+				)}
+				{!isShuttingDown && (
+					<div data-testid="task-card-secondary-actions" className={`${trayReveal} bottom-0.5`}>
+						{secondaryButtons}
+					</div>
+				)}
+				{cardOverlays}
 			</div>
 		);
 	}
