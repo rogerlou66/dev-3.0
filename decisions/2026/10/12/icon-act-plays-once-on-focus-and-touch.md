@@ -1,5 +1,7 @@
 # Icon act loops only under a hovering pointer; focus and touch play it once
 
+The Remote icon no longer indicates a running tunnel. That part of this decision was superseded on 2026-12-01 by [Local interface access](../../12/01/remote-dialog-local-interfaces.md).
+
 ## Context
 The four hand-drawn icon families (`tmx-`/`gtx-`/`hdr-`/`th-` in `src/mainview/index.css`) were gated on `.<family>-anim:hover` alone. Keyboard users never saw an icon act out its operation. Separately, a tap on a touch screen leaves `:hover` stuck until the next tap elsewhere, so a tapped icon looped indefinitely on a phone.
 

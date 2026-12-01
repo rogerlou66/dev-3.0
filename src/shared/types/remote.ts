@@ -57,6 +57,17 @@ export interface RemoteNetInterface {
 	internal: boolean;
 }
 
+/** Access details for the interface selected in the Remote dialog. */
+export interface RemoteAccessQRData {
+	qrDataUrl: string;
+	accessUrl: string;
+	interfaces: RemoteNetInterface[];
+	selectedHost: string;
+	staticCodeActive: boolean;
+	signInLink: string | null;
+	serverStatus: RemoteAccessStatus;
+}
+
 /**
  * Fresh access info for a running remote server, returned by the `remote.accessUrl`
  * CLI-socket method. The URL embeds a one-time QR token minted in the SERVER

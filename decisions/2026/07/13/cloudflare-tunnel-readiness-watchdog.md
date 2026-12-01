@@ -1,5 +1,7 @@
 # Cloudflare Tunnel readiness watchdog
 
+The Remote dialog portion was superseded on 2026-12-01 by [Local interface access](../../12/01/remote-dialog-local-interfaces.md). The dialog now displays an interface address independently of tunnel recovery.
+
 ## Context
 
 A Quick Tunnel hostname returned `NXDOMAIN` while its `cloudflared` child process remained alive and the Remote Access modal still reported the tunnel as connected. The existing manager treated the child PID and the first printed URL as sufficient liveness signals, then stopped reading `stderr` after startup.

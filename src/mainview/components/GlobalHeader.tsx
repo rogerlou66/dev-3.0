@@ -86,7 +86,6 @@ interface GlobalHeaderProps {
 	canGoBack: boolean;
 	canGoForward: boolean;
 	remoteAccessAvailable?: boolean;
-	remoteAccessActive: boolean;
 	/** False until help mode has been opened once — see `HELP_ATTRACTOR_SCREENS`. */
 	helpDiscovered?: boolean;
 	suppressHelpCallout?: boolean;
@@ -134,7 +133,7 @@ interface BreadcrumbSegment {
 /** Cache TTL for project task counts (30 seconds) */
 const COUNTS_CACHE_TTL = 30_000;
 
-function GlobalHeader({ route, projects, tasks, agents, navigate, goBack, goForward, canGoBack, canGoForward, remoteAccessAvailable = false, remoteAccessActive, helpDiscovered = false, tourRunning = false, dashboardSlotRef, suppressHelpCallout, digitsFollowSpaces = false }: GlobalHeaderProps) {
+function GlobalHeader({ route, projects, tasks, agents, navigate, goBack, goForward, canGoBack, canGoForward, remoteAccessAvailable = false, helpDiscovered = false, tourRunning = false, dashboardSlotRef, suppressHelpCallout, digitsFollowSpaces = false }: GlobalHeaderProps) {
 	const t = useT();
 	useKeymapVersion();
 	const highlightHelp = !helpDiscovered && !tourRunning && !suppressHelpCallout && HELP_ATTRACTOR_SCREENS.has(route.screen);
@@ -186,16 +185,10 @@ function GlobalHeader({ route, projects, tasks, agents, navigate, goBack, goForw
 	const [switcherActivity, setSwitcherActivity] = useState<Record<string, number>>({});
 	const switcherRankFrozenRef = useRef(false);
 
-	// Open Remote Access instantly: fetch only the local QR (never the blocking
-	// tunnel-start path) so the modal opens on the first click, then flag the
-	// renderer to bring the public tunnel up in the background. Awaiting a
-	// tunnel handshake here is what used to make the button need several clicks.
 	const openRemoteAccess = async () => {
 		try {
-			const result = await api.request.getRemoteAccessQR({ tunnel: false });
-			window.dispatchEvent(
-				new CustomEvent("rpc:showRemoteAccessQR", { detail: { ...result, autoStartTunnel: true } }),
-			);
+			const result = await api.request.getLocalRemoteAccessQR({});
+			window.dispatchEvent(new CustomEvent("rpc:showRemoteAccessQR", { detail: result }));
 		} catch {
 			// Remote access server may not be running.
 		}
@@ -1322,7 +1315,7 @@ function GlobalHeader({ route, projects, tasks, agents, navigate, goBack, goForw
 						<Tooltip content={t("header.remoteAccessTooltip")} detail={t("ttip.header.remoteAccess")}>
 							<button
 								onClick={() => { void openRemoteAccess(); }}
-								className={`header-anim flex items-center gap-1 transition-colors px-1.5 py-1 rounded-lg ${remoteAccessActive ? "text-accent bg-accent/15 hover:bg-accent/25 remote-access-active" : "text-fg-3 hover:text-fg hover:bg-elevated"}`}
+								className="header-anim flex items-center gap-1 transition-colors px-1.5 py-1 rounded-lg text-fg-3 hover:text-fg hover:bg-elevated"
 								aria-label={t("header.remoteAccessTooltip")}
 							>
 								<RemoteQRIcon className="w-[1.125rem] h-[1.125rem]" />

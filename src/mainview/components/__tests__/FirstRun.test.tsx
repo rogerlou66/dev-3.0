@@ -303,7 +303,6 @@ function renderHeader(route: Route, helpDiscovered?: boolean) {
 				goForward={vi.fn()}
 				canGoBack={false}
 				canGoForward={false}
-				remoteAccessActive={false}
 				helpDiscovered={helpDiscovered}
 			/>
 		</I18nProvider>,

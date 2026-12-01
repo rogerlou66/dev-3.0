@@ -18,7 +18,7 @@ import { statusKey } from "./i18n/status";
 import { columnAgentFailureCopy } from "./utils/columnAgentFailureToast";
 import { preparationFailureMessage } from "./utils/preparationFailureMessage";
 import { handleMenuAction } from "./menuRouter";
-import type { AgentLaunchChoice, AgentsStoreNotice, CliToastMessageKey, AgentLaunchRequest, AppRPCSchema, BoardCopyFailureReason, GlobalSettings as GlobalSettingsType, Project, RemoteAccessStatus, RemoteNetInterface, LaunchLocationIssue, RequirementCheckResult, RosettaWarningInfo, LiveArtifact, SharedArtifact, SharedImage, StaleTmuxServer, Task, TaskDialogSubject, TaskStatus } from "../shared/types";
+import type { AgentLaunchChoice, AgentsStoreNotice, CliToastMessageKey, AgentLaunchRequest, AppRPCSchema, BoardCopyFailureReason, GlobalSettings as GlobalSettingsType, Project, RemoteAccessQRData, LaunchLocationIssue, RequirementCheckResult, RosettaWarningInfo, LiveArtifact, SharedArtifact, SharedImage, StaleTmuxServer, Task, TaskDialogSubject, TaskStatus } from "../shared/types";
 import { ACTIVE_STATUSES, DEFAULT_COMPLETION_OFFER_STYLE, hasGitWorkflow, orderProjectsForDisplay, getTaskTitle } from "../shared/types";
 import { useGlobalShortcut } from "./hooks/useGlobalShortcut";
 import { useAgents } from "./hooks/useAgents";
@@ -134,9 +134,6 @@ import ArtifactFreezeNotice from "./components/ArtifactFreezeNotice";
 import { setTabCloseGuardEnabled } from "./tab-close-guard";
 import { setDesktopAutoFullscreen } from "./fullscreen";
 
-/** Command shown when cloudflared is missing (Cloudflare Tunnel remote access). */
-const CLOUDFLARED_INSTALL_CMD = "brew install cloudflared";
-
 /** QR box in the Remote Access modal: 14rem, shrinking on short windows so it stays a scannable share of the height. */
 const QR_BOX_SIZE = "w-[min(14rem,26vh)] h-[min(14rem,26vh)]";
 
@@ -151,25 +148,6 @@ type NavPalette = GoToMode | "command" | "coordinator";
 function isGoToMode(p: NavPalette | null): p is GoToMode {
 	return p === "project" || p === "task" || p === "combined";
 }
-
-type RemoteAccessQRData = {
-	qrDataUrl: string;
-	accessUrl: string;
-	tunnelState: string;
-	tunnelBinaryInstalled: boolean;
-	/** Which provider serves the public tunnel; absent ⇒ built-in Cloudflare. */
-	tunnelProvider?: "cloudflare" | "custom" | "misconfigured";
-	/** Why the last main-tunnel start failed (e.g. "command-not-found"). */
-	tunnelFailureReason?: string | null;
-	interfaces?: RemoteNetInterface[];
-	selectedHost?: string;
-	/** A permanent access code is configured on the host — the code itself never travels here. */
-	staticCodeActive?: boolean;
-	/** Bookmarkable link carrying the code in its fragment; copied, never displayed. */
-	signInLink?: string | null;
-	/** Whether the server behind this modal is actually listening. */
-	serverStatus?: RemoteAccessStatus;
-};
 
 interface WorkspaceTaskTarget {
 	projectId: string;
@@ -209,10 +187,6 @@ function reduceWorkspaceTasks(target: WorkspaceTaskTarget, action: AppAction): W
 			break;
 	}
 	return tasks === target.tasks ? target : { ...target, tasks };
-}
-
-function isRemoteTunnelActive(tunnelState?: string): boolean {
-	return tunnelState === "starting" || tunnelState === "connected";
 }
 
 /**
@@ -466,15 +440,8 @@ function App() {
 
 	// Remote access QR code modal
 	const [remoteQR, setRemoteQR] = useState<RemoteAccessQRData | null>(null);
-	const [remoteAccessActive, setRemoteAccessActive] = useState(false);
-	const [tunnelWanted, setTunnelWanted] = useState(false);
-	const [tunnelStarting, setTunnelStarting] = useState(false);
-	const [cloudflaredCopied, setCloudflaredCopied] = useState(false);
+	const remoteQRRequest = useRef<Promise<RemoteAccessQRData> | null>(null);
 	const [remoteUrlCopyState, setRemoteUrlCopyState] = useState<"idle" | "copying" | "copied">("idle");
-	const applyRemoteQR = useCallback((next: RemoteAccessQRData) => {
-		setRemoteQR(next);
-		setRemoteAccessActive(isRemoteTunnelActive(next.tunnelState));
-	}, []);
 
 	// System requirements gate
 	const [reqStatus, setReqStatus] = useState<"checking" | "failed" | "passed">("checking");
@@ -3156,6 +3123,7 @@ function App() {
 
 	useEffect(() => {
 		function onQrConsumed() {
+			remoteQRRequest.current = null;
 			setQrConsumed(true);
 			setRemoteUrlCopyState("idle");
 		}
@@ -3163,117 +3131,51 @@ function App() {
 		return () => window.removeEventListener("rpc:qrTokenConsumed", onQrConsumed);
 	}, []);
 
-	// Bring the public Cloudflare tunnel up in the background while the modal is
-	// already open, driving the in-modal "starting…" state. Opening Remote Access
-	// must never block on this handshake — awaiting it froze the header button.
-	const startRemoteTunnel = useCallback(() => {
-		setTunnelWanted(true);
-		setRemoteAccessActive(true);
-		setTunnelStarting(true);
-		api.request.getRemoteAccessQR({ tunnel: true }).then((res) => {
-			applyRemoteQR(res);
-			setTunnelStarting(false);
-			setQrCountdown(25);
-		}).catch(() => {
-			setTunnelStarting(false);
-			setRemoteAccessActive(false);
-		});
-	}, [applyRemoteQR]);
-
 	const closeRemoteQR = useCallback(() => {
+		remoteQRRequest.current = null;
 		setRemoteQR(null);
 		setRemoteUrlCopyState("idle");
-		setTunnelStarting(false);
 	}, []);
 
-	// Tear the public tunnel down and fall back to the local-network QR. Shared by
-	// the toggle and the explicit Stop button so both paths behave identically.
-	const stopRemoteTunnel = useCallback(() => {
-		setTunnelWanted(false);
-		setTunnelStarting(false);
-		setRemoteAccessActive(false);
-		api.request.stopTunnel().then(() => {
-			api.request.getRemoteAccessQR({ tunnel: false }).then((res) => {
-				applyRemoteQR(res);
-				setQrCountdown(25);
-			}).catch(() => {});
-		}).catch(() => {});
-	}, [applyRemoteQR]);
-
-	// Listen for the Remote Access open request (header button, kebab, native menu)
 	useEffect(() => {
-		function onShowRemoteQR(e: Event) {
-			const detail = (e as CustomEvent<RemoteAccessQRData & { autoStartTunnel?: boolean }>).detail;
+		function onShowRemoteQR(event: Event) {
+			const detail = (event as CustomEvent<RemoteAccessQRData>).detail;
 			if (!detail) return;
-			applyRemoteQR(detail);
+			remoteQRRequest.current = null;
+			setRemoteQR(detail);
 			setRemoteUrlCopyState("idle");
-			setQrConsumed(false); // Reset consumed state when opening fresh QR
-			// A share-intent open auto-starts the public tunnel in the background
-			// rather than blocking the modal on the handshake.
-			if (detail.autoStartTunnel && detail.tunnelBinaryInstalled && detail.tunnelState === "idle") {
-				startRemoteTunnel();
-				return;
-			}
-			// Sync tunnel checkbox with actual tunnel state
-			setTunnelWanted(detail.tunnelState === "connected" || detail.tunnelState === "starting");
-			setTunnelStarting(detail.tunnelState === "starting");
+			setQrConsumed(false);
 		}
 		window.addEventListener("rpc:showRemoteAccessQR", onShowRemoteQR);
 		return () => window.removeEventListener("rpc:showRemoteAccessQR", onShowRemoteQR);
-	}, [applyRemoteQR, startRemoteTunnel]);
+	}, []);
 
-	// Auto-refresh QR code every 60 seconds while modal is open (JWT tokens expire in 65s)
-	// After a QR is consumed, keep polling without visually rotating the token:
-	// a recovered Quick Tunnel gets a new hostname, and the open modal must
-	// reactivate with that new URL instead of staying green on a dead domain.
-	const qrModalOpen = remoteQR !== null;
-	const tunnelWantedRef = useRef(tunnelWanted);
-	tunnelWantedRef.current = tunnelWanted;
-	const qrConsumedRef = useRef(qrConsumed);
-	qrConsumedRef.current = qrConsumed;
-	const remoteQRRef = useRef(remoteQR);
-	remoteQRRef.current = remoteQR;
-	// Preserve the chosen interface/IP across the 60s token refresh — without
-	// this, picking a host would snap back to the auto-pick on the next tick.
-	const selectedHostRef = useRef<string | undefined>(undefined);
-	selectedHostRef.current = remoteQR?.selectedHost;
+	const refreshRemoteQR = useCallback(async (host: string) => {
+		const request = api.request.getLocalRemoteAccessQR({ host });
+		remoteQRRequest.current = request;
+		try {
+			const next = await request;
+			if (request === remoteQRRequest.current) setRemoteQR(next);
+		} catch { /* Keep the last working address. */ }
+		finally {
+			if (request === remoteQRRequest.current) remoteQRRequest.current = null;
+		}
+	}, []);
+
 	useEffect(() => {
-		if (!qrModalOpen) return;
-		setQrCountdown(QR_REFRESH_SECONDS);
+		if (!remoteQR || qrConsumed) return;
 		let counter = QR_REFRESH_SECONDS;
-		let refreshInFlight = false;
+		setQrCountdown(counter);
 		const tick = setInterval(() => {
 			counter -= 1;
-			if (counter <= 0) {
+			if (counter === 0) {
 				counter = QR_REFRESH_SECONDS;
-				const host = tunnelWantedRef.current ? undefined : selectedHostRef.current;
-				if (!refreshInFlight) {
-					refreshInFlight = true;
-					api.request.getRemoteAccessQR({ tunnel: tunnelWantedRef.current, host }).then((next) => {
-						const current = remoteQRRef.current;
-						let hostnameChanged = false;
-						if (current?.tunnelState === "connected" && next.tunnelState === "connected") {
-							try {
-								hostnameChanged = new URL(current.accessUrl).hostname !== new URL(next.accessUrl).hostname;
-							} catch {
-								hostnameChanged = current.accessUrl !== next.accessUrl;
-							}
-						}
-						if (!qrConsumedRef.current || hostnameChanged) {
-							applyRemoteQR(next);
-							if (hostnameChanged) setQrConsumed(false);
-						} else {
-							setRemoteAccessActive(isRemoteTunnelActive(next.tunnelState));
-						}
-					}).catch(() => {}).finally(() => {
-						refreshInFlight = false;
-					});
-				}
+				if (!remoteQRRequest.current) void refreshRemoteQR(remoteQR.selectedHost);
 			}
-			if (!qrConsumedRef.current) setQrCountdown(counter);
+			setQrCountdown(counter);
 		}, 1000);
 		return () => clearInterval(tick);
-	}, [applyRemoteQR, qrModalOpen]);
+	}, [remoteQR, qrConsumed, refreshRemoteQR]);
 
 	// Escape: close quit dialog or navigate back from settings screens
 	// (skipped when a terminal has focus — Escape must reach the shell)
@@ -3414,13 +3316,6 @@ function App() {
 	const createTaskProjects = createTaskSpace
 		? state.projects.filter((p) => createTaskSpace.projectIds.includes(p.id))
 		: state.projects;
-	// While the public tunnel is still coming up, the QR and the URL still point at
-	// the LAN address. Scanned from another network that link just fails, so publish
-	// nothing until the tunnel hostname lands.
-	const tunnelUrlPending = remoteQR !== null
-		&& tunnelWanted
-		&& remoteQR.tunnelBinaryInstalled
-		&& (tunnelStarting || remoteQR.tunnelState === "starting");
 	const remoteCopyLabel = qrConsumed
 		? "remote.copyUrl"
 		: remoteUrlCopyState === "copying"
@@ -3452,7 +3347,6 @@ function App() {
 						canGoBack={state.historyIndex > 0}
 						canGoForward={state.historyIndex < state.routeHistory.length - 1}
 						remoteAccessAvailable={!isElectrobun}
-						remoteAccessActive={remoteAccessActive}
 						helpDiscovered={globalSettings.helpModeDiscovered}
 						suppressHelpCallout={invitationVisible}
 						tourRunning={!!tour}
@@ -3732,12 +3626,12 @@ function App() {
 					titleId="remote-access-dialog-title"
 					onClose={closeRemoteQR}
 					header={<h2 id="remote-access-dialog-title" className="text-fg text-lg font-semibold">{t("remote.title")}</h2>}
-					footer={remoteQR.serverStatus && !remoteQR.serverStatus.running ? undefined : (
+					footer={!remoteQR.serverStatus.running ? undefined : (
 						<div className="flex items-center justify-center gap-2">
 							<button
 								type="button"
 								onClick={async () => {
-									if (qrConsumed || tunnelUrlPending || remoteUrlCopyState === "copying") return;
+									if (qrConsumed || remoteUrlCopyState === "copying") return;
 									setRemoteUrlCopyState("copying");
 									try {
 										await navigator.clipboard.writeText(remoteQR.accessUrl);
@@ -3747,9 +3641,9 @@ function App() {
 										setRemoteUrlCopyState("idle");
 									}
 								}}
-								disabled={qrConsumed || tunnelUrlPending || remoteUrlCopyState === "copying"}
+								disabled={qrConsumed || remoteUrlCopyState === "copying"}
 								aria-label={t(remoteCopyLabel)}
-								className={`inline-flex min-w-[7.25rem] items-center justify-center gap-1.5 px-4 py-2 text-sm rounded-lg transition-[background-color,color,transform] active:scale-[0.98] ${qrConsumed || tunnelUrlPending ? "bg-elevated text-fg-3 cursor-not-allowed" : remoteUrlCopyState === "copying" ? "bg-accent-fill text-white cursor-wait" : remoteUrlCopyState === "copied" ? "bg-success-fill text-white hover:bg-success-fill-hover" : "bg-accent-fill text-white hover:bg-accent-fill-hover"}`}
+								className={`inline-flex min-w-[7.25rem] items-center justify-center gap-1.5 px-4 py-2 text-sm rounded-lg transition-[background-color,color,transform] active:scale-[0.98] ${qrConsumed ? "bg-elevated text-fg-3 cursor-not-allowed" : remoteUrlCopyState === "copying" ? "bg-accent-fill text-white cursor-wait" : remoteUrlCopyState === "copied" ? "bg-success-fill text-white hover:bg-success-fill-hover" : "bg-accent-fill text-white hover:bg-accent-fill-hover"}`}
 							>
 								{remoteUrlCopyState === "copying" && (
 									<svg
@@ -3784,7 +3678,7 @@ function App() {
 						</div>
 					)}
 				>
-					{remoteQR.serverStatus && !remoteQR.serverStatus.running ? (
+					{!remoteQR.serverStatus.running ? (
 						// Nothing is listening, so there is no URL and no QR to show — a code
 						// minted on port 0 would look scannable and go nowhere.
 						<>
@@ -3798,24 +3692,10 @@ function App() {
 						</>
 					) : (
 					<>
-						<p className="text-fg-2 text-sm">{t("remote.subtitle")}</p>
+						<p className="text-fg-2 text-sm">{t(remoteQR.interfaces.some((iface) => iface.internal && iface.address === remoteQR.selectedHost) ? "remote.localhostSubtitle" : "remote.subtitle")}</p>
 						<div className="flex justify-center relative">
-							{tunnelUrlPending ? (
-								<div
-									data-testid="remote-qr-pending"
-									className={`${QR_BOX_SIZE} rounded-lg bg-base border border-edge flex flex-col items-center justify-center gap-3 px-4`}
-								>
-									<svg className="w-7 h-7 animate-spin text-accent" viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true">
-										<circle cx="12" cy="12" r="9" strokeWidth="3" opacity="0.25" />
-										<path d="M21 12a9 9 0 0 1-9 9" strokeWidth="3" strokeLinecap="round" />
-									</svg>
-									<span className="text-fg-2 text-sm">{t("remote.qrWaitingTunnel")}</span>
-									<span className="text-fg-muted text-xs leading-snug">{t("remote.qrWaitingTunnelHint")}</span>
-								</div>
-							) : (
-								<img src={remoteQR.qrDataUrl} alt="QR Code" className={`${QR_BOX_SIZE} rounded-lg transition-[opacity,filter] duration-500 streamer-private-media ${qrConsumed ? "opacity-20 grayscale" : ""}`} />
-							)}
-							{qrConsumed && !tunnelUrlPending && (
+							<img src={remoteQR.qrDataUrl} alt="QR Code" className={`${QR_BOX_SIZE} rounded-lg transition-[opacity,filter] duration-500 streamer-private-media ${qrConsumed ? "opacity-20 grayscale" : ""}`} />
+							{qrConsumed && (
 								<div className="absolute inset-0 flex items-center justify-center">
 									<div className="bg-base/90 rounded-lg px-4 py-2">
 										<span className="text-accent text-sm font-medium">{t("remote.connected")}</span>
@@ -3823,7 +3703,7 @@ function App() {
 								</div>
 							)}
 						</div>
-						{!qrConsumed && !tunnelUrlPending && (
+						{!qrConsumed && (
 							<div className="flex items-center justify-center gap-2 text-fg-muted text-xs">
 								<div className="w-4 h-4 relative">
 									<svg className="w-4 h-4 -rotate-90" viewBox="0 0 20 20">
@@ -3838,22 +3718,14 @@ function App() {
 								<span>{t("remote.refreshIn", { seconds: String(qrCountdown) })}</span>
 							</div>
 						)}
-						{/* Interface picker — choose which local IP the QR/URL points at.
-						    Only relevant when the tunnel is off (the tunnel URL is public). */}
-						{!tunnelWanted && remoteQR.interfaces && remoteQR.interfaces.length > 0 && (
+						{remoteQR.interfaces.length > 0 && (
 							<div className="text-left">
 								<label htmlFor="remote-iface-select" className="text-fg-2 text-xs">{t("remote.addressLabel")}</label>
 								<select
 									id="remote-iface-select"
-									value={remoteQR.selectedHost ?? ""}
+									value={remoteQR.selectedHost}
 									disabled={qrConsumed}
-									onChange={(e) => {
-										const host = e.target.value;
-										api.request.getRemoteAccessQR({ tunnel: false, host }).then((res) => {
-											applyRemoteQR(res);
-											setQrCountdown(25);
-										}).catch(() => {});
-									}}
+									onChange={(e) => { void refreshRemoteQR(e.target.value); }}
 									className="mt-1 w-full px-2 py-1.5 bg-elevated border border-edge rounded-lg text-fg text-xs outline-none focus:border-accent/40 transition-colors disabled:opacity-40 streamer-private"
 								>
 									{remoteQR.interfaces.map((iface) => (
@@ -3864,19 +3736,15 @@ function App() {
 								</select>
 							</div>
 						)}
-						{!tunnelUrlPending && (
-							<div className={`bg-base rounded-lg p-3 ${qrConsumed ? "opacity-40" : ""}`}>
-								{/* Clamped: a tunnel URL with a sign-in token wraps over seven lines and
-								    pushed the action row off screen. The copy button below carries it. */}
-								<code
-									data-testid="remote-access-url"
-									title={remoteQR.accessUrl}
-									className={`text-xs break-all line-clamp-2 streamer-private ${qrConsumed ? "text-fg-3" : "text-fg select-all"}`}
-								>
-									{remoteQR.accessUrl}
-								</code>
-							</div>
-						)}
+						<div className={`bg-base rounded-lg p-3 ${qrConsumed ? "opacity-40" : ""}`}>
+							<code
+								data-testid="remote-access-url"
+								title={remoteQR.accessUrl}
+								className={`text-xs break-all line-clamp-2 streamer-private ${qrConsumed ? "text-fg-3" : "text-fg select-all"}`}
+							>
+								{remoteQR.accessUrl}
+							</code>
+						</div>
 
 						{/* A permanent access code is a second, always-open door — say so here,
 						    because otherwise it is discoverable only from a CLI command. */}
@@ -3884,11 +3752,6 @@ function App() {
 							<div data-testid="remote-static-code-active" className="bg-base rounded-lg p-3 text-left space-y-1">
 								<p className="text-fg text-xs font-semibold">{t("remote.staticCodeActive")}</p>
 								<p className="text-fg-3 text-xs leading-snug">{t("remote.staticCodeActiveDesc")}</p>
-								{isRemoteTunnelActive(remoteQR.tunnelState) && (
-									<p data-testid="remote-static-code-tunnel-warning" className="text-warning-strong text-xs leading-snug">
-										{t("remote.staticCodeTunnelWarning")}
-									</p>
-								)}
 								{remoteQR.signInLink && (
 									<>
 										<p className="text-fg-muted text-xs leading-snug pt-1">{t("remote.signInLinkHint")}</p>
@@ -3912,167 +3775,6 @@ function App() {
 								)}
 							</div>
 						)}
-
-						{/* Tunnel toggle */}
-						<div className="bg-base rounded-lg p-3 text-left space-y-2">
-							<label className="flex items-center gap-2 cursor-pointer select-none">
-								<input
-									type="checkbox"
-									checked={tunnelWanted}
-									onChange={(e) => {
-										const want = e.target.checked;
-										setTunnelWanted(want);
-										if (want && remoteQR.tunnelBinaryInstalled && remoteQR.tunnelState === "idle") {
-											startRemoteTunnel();
-										} else if (!want && (tunnelStarting || remoteQR.tunnelState === "connected" || remoteQR.tunnelState === "starting")) {
-											stopRemoteTunnel();
-										}
-									}}
-									className="accent-accent w-4 h-4"
-								/>
-								<span className="text-fg text-sm">
-									{t(remoteQR.tunnelProvider === "cloudflare" || !remoteQR.tunnelProvider ? "remote.anywhereToggle" : "remote.anywhereToggleCustom")}
-								</span>
-							</label>
-
-							{tunnelWanted && !remoteQR.tunnelBinaryInstalled && remoteQR.tunnelProvider === "misconfigured" && (
-								<div className="text-left space-y-2">
-									<p className="text-danger text-xs font-medium">{t("remote.customTunnelEmpty")}</p>
-									<p className="text-fg-2 text-xs">{t("remote.customTunnelEmptyHint")}</p>
-									<div className="flex items-center gap-4">
-										<button
-											type="button"
-											data-testid="remote-tunnel-settings-link"
-											onClick={() => {
-												closeRemoteQR();
-												navigate({ screen: "settings", section: "system" });
-											}}
-											className="text-xs text-accent hover:text-accent-emphasis transition-colors"
-										>
-											{t("remote.tunnelSettingsLink")}
-										</button>
-										<button
-											type="button"
-											onClick={() => {
-												api.request.getRemoteAccessQR({ tunnel: tunnelWanted }).then((res) => {
-													applyRemoteQR(res);
-												}).catch(() => {});
-											}}
-											className="text-xs text-accent hover:text-accent-emphasis transition-colors"
-										>
-											{t("remote.recheckTunnelBinary")}
-										</button>
-									</div>
-								</div>
-							)}
-
-							{tunnelWanted && !remoteQR.tunnelBinaryInstalled && remoteQR.tunnelProvider !== "custom" && remoteQR.tunnelProvider !== "misconfigured" && (
-								<div className="text-left space-y-2">
-									<p className="text-danger text-xs font-medium">{t("remote.cloudflaredNotFound")}</p>
-									<p className="text-fg-2 text-xs">{t("remote.cloudflaredInstallHint")}</p>
-									<div className="flex items-center gap-2">
-										<code className="flex-1 text-warning-strong bg-warning/10 px-3 py-2 rounded text-xs font-mono break-all select-all">
-											{CLOUDFLARED_INSTALL_CMD}
-										</code>
-										<button
-											onClick={() => {
-												navigator.clipboard.writeText(CLOUDFLARED_INSTALL_CMD).catch(() => {});
-												setCloudflaredCopied(true);
-												setTimeout(() => setCloudflaredCopied(false), 2000);
-											}}
-											className="p-2 rounded hover:bg-elevated transition-colors text-fg-3 hover:text-fg shrink-0"
-											aria-label={t("remote.copyCommand")}
-											title={t("remote.copyCommand")}
-										>
-											{cloudflaredCopied ? (
-												<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-													<polyline points="20 6 9 17 4 12" />
-												</svg>
-											) : (
-												<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-													<rect x="9" y="9" width="13" height="13" rx="2" ry="2" />
-													<path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
-												</svg>
-											)}
-										</button>
-									</div>
-									{cloudflaredCopied && <p className="text-success text-xs">{t("requirements.copied")}</p>}
-									<button
-										onClick={() => {
-											api.request.getRemoteAccessQR({ tunnel: tunnelWanted }).then((res) => {
-												applyRemoteQR(res);
-											}).catch(() => {});
-										}}
-										className="text-xs text-accent hover:text-accent-emphasis transition-colors"
-									>
-										{t("remote.recheckTunnelBinary")}
-									</button>
-								</div>
-							)}
-
-							{tunnelWanted && remoteQR.tunnelBinaryInstalled && (tunnelStarting || remoteQR.tunnelState === "starting") && (
-								<div className="flex items-center gap-2">
-									<div className="w-3 h-3 rounded-full bg-accent animate-pulse" />
-									<span className="text-fg-3 text-xs">{t("remote.tunnelStarting")}</span>
-								</div>
-							)}
-
-							{tunnelWanted && remoteQR.tunnelState === "connected" && (
-								<div className="flex items-center gap-2">
-									<div className="w-2 h-2 rounded-full bg-success" />
-									<span className="text-success text-xs">{t("remote.tunnelConnected")}</span>
-									<button
-										type="button"
-										data-testid="remote-stop-tunnel"
-										onClick={stopRemoteTunnel}
-										title={t("remote.stopTunnelHint")}
-										className="ml-auto min-h-6 px-2 py-1.5 rounded-lg border border-edge text-fg-2 text-xs hover:text-fg hover:bg-elevated hover:border-edge-active transition-[color,background-color,border-color,transform] active:scale-[0.96]"
-									>
-										{t("remote.stopTunnel")}
-									</button>
-								</div>
-							)}
-
-							{tunnelWanted && remoteQR.tunnelState === "connected" && remoteQR.tunnelProvider !== "custom" && (
-								<div className="flex items-start gap-2 rounded-lg bg-warning/10 border border-warning/20 px-2.5 py-2 text-left">
-									<span
-										aria-hidden="true"
-										className="text-warning-strong text-sm leading-none mt-px shrink-0"
-										style={{ fontFamily: "'JetBrainsMono Nerd Font Mono'" }}
-									>
-										{"\uF071"}
-									</span>
-									<p className="text-warning-strong/90 text-xs leading-snug">{t("remote.tunnelPropagationHint")}</p>
-								</div>
-							)}
-
-							{tunnelWanted && remoteQR.tunnelState === "failed" && (
-								<div className="text-left space-y-2">
-									<div className="flex items-center gap-2">
-										<div className="w-2 h-2 rounded-full bg-danger" />
-										<span className="text-danger text-xs">
-											{t(remoteQR.tunnelFailureReason === "command-not-found" ? "remote.customTunnelNotFound" : "remote.tunnelFailed")}
-										</span>
-									</div>
-									{remoteQR.tunnelFailureReason === "command-not-found" && (
-										<>
-											<p className="text-fg-2 text-xs">{t("remote.customTunnelNotFoundHint")}</p>
-											<button
-												type="button"
-												data-testid="remote-tunnel-settings-link-failed"
-												onClick={() => {
-													closeRemoteQR();
-													navigate({ screen: "settings", section: "system" });
-												}}
-												className="text-xs text-accent hover:text-accent-emphasis transition-colors"
-											>
-												{t("remote.tunnelSettingsLink")}
-											</button>
-										</>
-									)}
-								</div>
-							)}
-						</div>
 
 						<RemoteAccessExposedPorts />
 					</>

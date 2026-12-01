@@ -536,9 +536,9 @@ Folded into bible §12 (terminal windows row).
 - **Why:** Phone-over-remote is the real secondary form factor; generalising the proven board carousel avoids forking a separate mobile app; the breakpoint reconciliation fixed a real 1024-vs-768 doc/code mismatch.
 - **Status:** Observed (board + terminal + header + inspector shipped; rest tracked per-surface in yaml `surface_adaptation`).
 
-## 2026-06-28 — Remote Access modal: network-interface (IP) selector, tunnel-off only
+## 2026-06-28 — Remote Access modal: network-interface (IP) selector
 
-- **Rule:** When the tunnel is off, a styled native `<select>` above the URL block lists candidate IPv4s (+ loopback) and rebuilds URL/QR; hidden when the tunnel is on; requested host validated against the enumerated allow-list; session-local.
+- **Rule:** The Remote dialog shows a URL and QR for a local interface. The interface picker lists available addresses for the listener. Changing the interface or refreshing the QR never starts a tunnel.
 - **Why:** Auto-picking one interface breaks on multi-homed boxes (VPN/Docker/multiple NICs) and blocks the SSH-forward `localhost` path; configuration inside an existing modal = no new surface; native `<select>` reuses the `ProjectSettings` pattern and is not a banned OS dialog.
 - **Status:** Observed. Evidence: `remote-access-server.ts`, `rpc-handlers/remote-access.ts` (`host` param).
 

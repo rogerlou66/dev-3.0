@@ -173,15 +173,15 @@ into *AI Review* and a reviewer agent spins up on its own.
 ### It runs headless, and your phone is a client
 
 ```sh
-dev3 remote
+dev3 remote --no-tunnel
 ```
 
-Serves the full UI to any browser over a Cloudflare tunnel, your LAN, or an SSH forward. Scan
-the QR once and your phone stays connected for 8 hours. Same board, same terminals, same live
-previews — on a dev box you never sit in front of.
+This serves the full UI over your LAN or an SSH forward. The **Remote** button in the browser
+shows a QR code for a local interface. Running `dev3 remote` without `--no-tunnel` also
+requests a public tunnel from the command line.
 
 <p align="center">
-  <img src="docs/screenshots/remote-access.jpg" width="820" alt="Remote Access modal with a QR code and the LAN, tunnel and SSH-forward URLs">
+  <img src="docs/screenshots/remote-access.jpg" width="820" alt="Remote Access QR code">
 </p>
 
 ### Keyboard-first, because you switch tasks all day

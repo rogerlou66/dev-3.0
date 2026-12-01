@@ -1163,7 +1163,7 @@ export function getLocalInterfaces(): RemoteNetInterface[] {
  * Resolve the host to embed in the access URL. A caller-supplied `host` is
  * honoured only if it is one of the addresses we actually expose (allow-list —
  * no arbitrary host injected into the URL); otherwise we fall back to the
- * auto-picked first non-internal IPv4. Tunnel mode ignores this entirely.
+ * auto-picked first non-internal IPv4.
  */
 export function resolveAccessHost(host?: string): string {
 	if (host) {
@@ -1263,7 +1263,8 @@ export function assertStaticCodeStrongEnough(): void {
  */
 export async function getAccessUrl(host?: string): Promise<string> {
 	const token = await createQrToken();
-	const tunnel = getTunnelUrl();
+	// The QR modal always supplies a local interface. Headless CLI links can use a running tunnel.
+	const tunnel = host === undefined ? getTunnelUrl() : null;
 	if (tunnel) return `${tunnel}/?token=${token}`;
 	const ip = resolveAccessHost(host);
 	return `http://${ip}:${serverPort}/?token=${token}`;
@@ -1309,7 +1310,7 @@ function printAccessInfo(): void {
 /**
  * Generate a QR code as a data URL (PNG) for display in the GUI.
  */
-export async function generateQrDataUrl(host?: string): Promise<string> {
+export async function generateQrDataUrl(host: string): Promise<string> {
 	const url = await getAccessUrl(host);
 	return QRCode.toDataURL(url, { width: 256, margin: 2 });
 }

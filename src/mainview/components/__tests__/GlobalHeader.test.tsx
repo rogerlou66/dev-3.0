@@ -41,11 +41,9 @@ vi.mock("../../rpc", () => ({
 			getPreventSleepState: vi.fn().mockResolvedValue({ enabled: false, available: false, forcedByRemote: false }),
 			setPreventSleep: vi.fn(),
 			getAgentRateLimits: vi.fn().mockResolvedValue({ generatedAt: 0, snapshots: [] }),
-			getRemoteAccessQR: vi.fn().mockResolvedValue({
+			getLocalRemoteAccessQR: vi.fn().mockResolvedValue({
 				qrDataUrl: "data:image/png;base64,test",
 				accessUrl: "http://192.168.0.1:1234/?token=test",
-				tunnelState: "idle",
-				tunnelBinaryInstalled: true,
 				interfaces: [],
 				selectedHost: "192.168.0.1",
 			}),
@@ -174,7 +172,6 @@ function renderHeader(
 	tasks: Task[] = [],
 	extra?: {
 		remoteAccessAvailable?: boolean;
-		remoteAccessActive?: boolean;
 		suppressHelpCallout?: boolean;
 		helpDiscovered?: boolean;
 		goBack?: () => void;
@@ -227,7 +224,6 @@ function headerElement(
 				canGoBack={extra?.canGoBack ?? false}
 				canGoForward={extra?.canGoForward ?? false}
 				remoteAccessAvailable={extra?.remoteAccessAvailable ?? true}
-				remoteAccessActive={extra?.remoteAccessActive ?? false}
 				dashboardSlotRef={extra?.dashboardSlotRef}
 				suppressHelpCallout={extra?.suppressHelpCallout}
 				helpDiscovered={extra?.helpDiscovered}
@@ -1018,21 +1014,11 @@ describe("GlobalHeader — remote access indicator", () => {
 		).not.toBeInTheDocument();
 	});
 
-	it("keeps the QR icon neutral until the tunnel is active", () => {
+	it("shows the Remote Access QR icon", () => {
 		renderHeader({ screen: "dashboard" });
 
 		const remoteButton = screen.getByLabelText("Open on your phone — scan QR code for remote access");
-		expect(remoteButton.className).not.toContain("remote-access-active");
 		expect(remoteButton.querySelector(".hdr-qr1")).toBeInTheDocument();
-	});
-
-	it("uses the accent active state while the tunnel is connected", () => {
-		renderHeader({ screen: "dashboard" }, undefined, undefined, [], { remoteAccessActive: true });
-
-		const remoteButton = screen.getByLabelText("Open on your phone — scan QR code for remote access");
-		expect(remoteButton.className).toContain("remote-access-active");
-		expect(remoteButton.className).toContain("text-accent");
-		expect(remoteButton.className).toContain("bg-accent/15");
 	});
 
 	it("removes the Remote Access entry when the desktop server is unavailable", () => {
@@ -1383,7 +1369,7 @@ describe("GlobalHeader — remote access button", () => {
 		mockedApi.request.getTasks.mockResolvedValue([]);
 	});
 
-	it("opens instantly on the first click via a non-blocking local QR fetch", async () => {
+	it("opens the fetched local QR on the first click", async () => {
 		// Desktop: the QR button only exists there (see the remote-access suite).
 		(window as any).__electrobunWebviewId = 1;
 		const events: CustomEvent[] = [];
@@ -1395,11 +1381,9 @@ describe("GlobalHeader — remote access button", () => {
 				screen.getByLabelText("Open on your phone — scan QR code for remote access"),
 			);
 
-			// The click must never trigger the blocking tunnel-start path
-			// (default tunnel:true) that made the button need several clicks.
-			expect(mockedApi.request.getRemoteAccessQR).toHaveBeenCalledWith({ tunnel: false });
+			expect(mockedApi.request.getLocalRemoteAccessQR).toHaveBeenCalledExactlyOnceWith({});
 			await vi.waitFor(() => expect(events).toHaveLength(1));
-			expect(events[0].detail.autoStartTunnel).toBe(true);
+			expect(events[0].detail).toEqual(await mockedApi.request.getLocalRemoteAccessQR.mock.results[0].value);
 		} finally {
 			window.removeEventListener("rpc:showRemoteAccessQR", listener);
 			delete (window as any).__electrobunWebviewId;

@@ -22,7 +22,7 @@ brew install --cask dev3
 ```
 
 Auto-installs the required `git` and `cloudflared` dependencies (the latter powers the
-public-tunnel option used by `dev3 remote` and the in-app remote-access modal). tmux is bundled
+public tunnels for `dev3 remote` and explicitly shared task ports). tmux is bundled
 inside the app itself — a pinned, self-contained 3.6a build (tmux 3.7 has a client-side CPU
 regression; see [Troubleshooting](troubleshooting.md)).
 

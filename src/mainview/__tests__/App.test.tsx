@@ -91,20 +91,15 @@ vi.mock("../rpc", () => ({
 			// restarts its countdown; null means there is no timer to restart.
 			markAgentRequestShown: vi.fn().mockResolvedValue({ autoApproveAt: null }),
 			checkAgentAvailability: vi.fn().mockResolvedValue([]),
-			getRemoteAccessQR: vi.fn().mockResolvedValue({
+			getLocalRemoteAccessQR: vi.fn().mockResolvedValue({
 				qrDataUrl: "data:image/png;base64,test",
 				accessUrl: "http://127.0.0.1:1234/?token=test",
-				tunnelState: "idle",
-				tunnelBinaryInstalled: false,
-				tunnelProvider: "cloudflare" as const,
-				tunnelFailureReason: null,
 				interfaces: [],
 				selectedHost: "127.0.0.1",
 				staticCodeActive: false,
 				signInLink: null,
 				serverStatus: { running: true, port: 51473, failure: null },
 			}),
-			stopTunnel: vi.fn().mockResolvedValue(undefined),
 			readArtifactContent: vi.fn().mockResolvedValue({ html: "<p>artifact</p>", assets: [] }),
 			readFilePreview: vi.fn().mockResolvedValue({ kind: "text", content: "Overlay file", truncated: false, size: 12 }),
 		},
@@ -3731,9 +3726,30 @@ it("digits follow the order just chosen, before the host has stored it", async (
 		});
 	});
 
-	describe("QR modal consumed state", () => {
+	describe("Remote Access QR dialog", () => {
+		const localQR = {
+			qrDataUrl: "data:image/png;base64,local",
+			accessUrl: "http://192.168.0.1:1234/?token=local",
+			interfaces: [{ name: "en0", address: "192.168.0.1", internal: false }],
+			selectedHost: "192.168.0.1",
+			staticCodeActive: false,
+			signInLink: null,
+			serverStatus: { running: true, port: 1234, failure: null },
+		};
+
 		beforeEach(() => {
 			rpcTransport.isElectrobun = false;
+		});
+
+		it("opens the local QR from the header without requesting a tunnel", async () => {
+			await renderApp();
+			vi.mocked(api.request.getLocalRemoteAccessQR).mockResolvedValueOnce(localQR);
+
+			await userEvent.click(screen.getByLabelText("Open on your phone — scan QR code for remote access"));
+			const dialog = await screen.findByRole("dialog", { name: "Remote Access" });
+			expect(within(dialog).getByTestId("remote-access-url")).toHaveTextContent(localQR.accessUrl);
+			expect(within(dialog).queryByRole("checkbox", { name: /accessible from anywhere/i })).toBeNull();
+			expect(api.request.getLocalRemoteAccessQR).toHaveBeenCalledExactlyOnceWith({});
 		});
 
 		it("shows a success state after copying the QR URL", async () => {
@@ -3741,16 +3757,8 @@ it("digits follow the order just chosen, before the host has stored it", async (
 			let resolveWrite!: () => void;
 			const writeText = vi.fn().mockImplementation(() => new Promise<void>((resolve) => { resolveWrite = resolve; }));
 			Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
-			const qrData = {
-				qrDataUrl: "data:image/png;base64,test",
-				accessUrl: "http://192.168.0.1:1234/?token=test",
-				tunnelState: "idle",
-				tunnelBinaryInstalled: false,
-				tunnelProvider: "cloudflare" as const,
-				tunnelFailureReason: null,
-			};
 
-			window.dispatchEvent(new CustomEvent("rpc:showRemoteAccessQR", { detail: qrData }));
+			window.dispatchEvent(new CustomEvent("rpc:showRemoteAccessQR", { detail: localQR }));
 			await waitFor(() => expect(screen.getByRole("button", { name: "Copy URL" })).toBeInTheDocument());
 
 			await userEvent.click(screen.getByRole("button", { name: "Copy URL" }));
@@ -3759,100 +3767,13 @@ it("digits follow the order just chosen, before the host has stored it", async (
 
 			resolveWrite();
 			await waitFor(() => expect(screen.getByRole("button", { name: "URL copied" })).toBeInTheDocument());
-			expect(writeText).toHaveBeenCalledWith(qrData.accessUrl);
-		});
-
-		it("keeps the active tunnel indicator after the QR modal closes, and hides the interface picker while connected", async () => {
-			await renderApp();
-			const remoteButton = screen.getByLabelText("Open on your phone — scan QR code for remote access");
-			const qrData = {
-				qrDataUrl: "data:image/png;base64,test",
-				accessUrl: "https://public.trycloudflare.com/?token=test",
-				tunnelState: "connected",
-				tunnelBinaryInstalled: true,
-				tunnelProvider: "cloudflare" as const,
-				tunnelFailureReason: null,
-				interfaces: [
-					{ name: "en0", address: "192.168.0.1", internal: false },
-					{ name: "loopback", address: "127.0.0.1", internal: true },
-				],
-				selectedHost: "192.168.0.1",
-				staticCodeActive: false,
-				signInLink: null,
-				serverStatus: { running: true, port: 51473, failure: null },
-			};
-
-			window.dispatchEvent(new CustomEvent("rpc:showRemoteAccessQR", { detail: qrData }));
-			await waitFor(() => {
-				expect(remoteButton.className).toContain("remote-access-active");
-				expect(remoteButton.className).toContain("text-accent");
-			});
-			await waitFor(() => expect(screen.getByText("Copy URL")).toBeInTheDocument());
-			expect(screen.queryByText("Reachable at")).not.toBeInTheDocument();
-
-			await userEvent.click(screen.getByText("Close"));
-			await waitFor(() => expect(screen.queryByText("Copy URL")).not.toBeInTheDocument());
-			expect(remoteButton.className).toContain("remote-access-active");
-		});
-
-		it("does not activate the indicator for a local-only QR session", async () => {
-			await renderApp();
-			const remoteButton = screen.getByLabelText("Open on your phone — scan QR code for remote access");
-
-			window.dispatchEvent(new CustomEvent("rpc:showRemoteAccessQR", {
-				detail: {
-					qrDataUrl: "data:image/png;base64,test",
-					accessUrl: "http://192.168.0.1:1234/?token=test",
-					tunnelState: "idle",
-					tunnelBinaryInstalled: true,
-					tunnelProvider: "cloudflare" as const,
-					tunnelFailureReason: null,
-				},
-			}));
-			await waitFor(() => expect(screen.getByText("Copy URL")).toBeInTheDocument());
-			expect(remoteButton.className).not.toContain("remote-access-active");
-		});
-
-		it("activates while the tunnel is starting and deactivates after a failed start", async () => {
-			await renderApp();
-			const remoteButton = screen.getByLabelText("Open on your phone — scan QR code for remote access");
-
-			window.dispatchEvent(new CustomEvent("rpc:showRemoteAccessQR", {
-				detail: {
-					qrDataUrl: "data:image/png;base64,test",
-					accessUrl: "https://public.trycloudflare.com/?token=test",
-					tunnelState: "starting",
-					tunnelBinaryInstalled: true,
-					tunnelProvider: "cloudflare" as const,
-					tunnelFailureReason: null,
-				},
-			}));
-			await waitFor(() => expect(remoteButton.className).toContain("remote-access-active"));
-
-			window.dispatchEvent(new CustomEvent("rpc:showRemoteAccessQR", {
-				detail: {
-					qrDataUrl: "data:image/png;base64,test",
-					accessUrl: "https://public.trycloudflare.com/?token=test",
-					tunnelState: "failed",
-					tunnelBinaryInstalled: true,
-					tunnelProvider: "cloudflare" as const,
-					tunnelFailureReason: null,
-				},
-			}));
-			await waitFor(() => expect(remoteButton.className).not.toContain("remote-access-active"));
+			expect(writeText).toHaveBeenCalledWith(localQR.accessUrl);
 		});
 
 		it("is a real dialog: labelled, focus pulled in, Escape closes it", async () => {
 			await renderApp();
 			window.dispatchEvent(new CustomEvent("rpc:showRemoteAccessQR", {
-				detail: {
-					qrDataUrl: "data:image/png;base64,test",
-					accessUrl: "http://192.168.0.1:1234/?token=test",
-					tunnelState: "idle",
-					tunnelBinaryInstalled: false,
-					tunnelProvider: "cloudflare" as const,
-					tunnelFailureReason: null,
-				},
+				detail: localQR,
 			}));
 
 			const dialog = await screen.findByRole("dialog");
@@ -3868,28 +3789,24 @@ it("digits follow the order just chosen, before the host has stored it", async (
 		// this it was visible only from `dev3 remote status` on the host. The link is
 		// copied, never rendered: this modal is the one people screenshot to share the
 		// QR, and the link holds the permanent code.
-		it("names an active access code, warns while the public tunnel is up, and copies the sign-in link without ever putting it on screen", async () => {
+		it("names an active access code and copies the sign-in link without displaying the code", async () => {
 			await renderApp();
-			const link = "https://foo.trycloudflare.com/?token=one-time#code=sesame-open-up";
+			const link = "http://192.168.0.1:1234/?token=one-time#code=sesame-open-up";
 			const writeText = vi.fn().mockResolvedValue(undefined);
 			Object.assign(navigator, { clipboard: { writeText } });
 
 			window.dispatchEvent(new CustomEvent("rpc:showRemoteAccessQR", {
 				detail: {
-					qrDataUrl: "data:image/png;base64,tunnel",
-					accessUrl: "https://foo.trycloudflare.com/?token=one-time",
-					tunnelState: "connected",
-					tunnelBinaryInstalled: true,
-					tunnelProvider: "cloudflare" as const,
-					tunnelFailureReason: null,
+					...localQR,
+					qrDataUrl: "data:image/png;base64,local",
+					accessUrl: "http://192.168.0.1:1234/?token=one-time",
 					staticCodeActive: true,
 					signInLink: link,
 				},
 			}));
 
 			expect(await screen.findByTestId("remote-static-code-active")).toBeInTheDocument();
-			expect(screen.getByTestId("remote-static-code-tunnel-warning")).toBeInTheDocument();
-			// The code itself never reaches the renderer — only the fact that one is set.
+			// The copyable link contains the code and must stay out of the rendered text.
 			const button = screen.getByTestId("remote-copy-sign-in-link");
 			expect(document.body.textContent).not.toContain("sesame");
 
@@ -3902,17 +3819,7 @@ it("digits follow the order just chosen, before the host has stored it", async (
 			await renderApp();
 
 			window.dispatchEvent(new CustomEvent("rpc:showRemoteAccessQR", {
-				detail: {
-					qrDataUrl: "data:image/png;base64,local",
-					accessUrl: "http://192.168.0.1:1234/?token=t",
-					tunnelState: "idle",
-					tunnelBinaryInstalled: true,
-					tunnelProvider: "cloudflare" as const,
-					tunnelFailureReason: null,
-					staticCodeActive: false,
-					signInLink: null,
-					serverStatus: { running: true, port: 51473, failure: null },
-				},
+				detail: localQR,
 			}));
 
 			await screen.findByRole("dialog");
@@ -3927,12 +3834,9 @@ it("digits follow the order just chosen, before the host has stored it", async (
 
 			window.dispatchEvent(new CustomEvent("rpc:showRemoteAccessQR", {
 				detail: {
+					...localQR,
 					qrDataUrl: "",
 					accessUrl: "",
-					tunnelState: "idle",
-					tunnelBinaryInstalled: true,
-					tunnelProvider: "cloudflare" as const,
-					tunnelFailureReason: null,
 					staticCodeActive: false,
 					signInLink: null,
 					serverStatus: {
@@ -3949,106 +3853,12 @@ it("digits follow the order just chosen, before the host has stored it", async (
 			expect(screen.getByTestId("remote-access-down-settings-link")).toBeInTheDocument();
 		});
 
-		it("stops the tunnel and clears the toggle from the Stop button", async () => {
-			await renderApp();
-			vi.mocked(api.request.getRemoteAccessQR).mockResolvedValue({
-				qrDataUrl: "data:image/png;base64,local",
-				accessUrl: "http://192.168.0.1:1234/?token=local",
-				tunnelState: "idle",
-				tunnelBinaryInstalled: true,
-				tunnelProvider: "cloudflare" as const,
-				tunnelFailureReason: null,
-				interfaces: [],
-				selectedHost: "192.168.0.1",
-				staticCodeActive: false,
-				signInLink: null,
-				serverStatus: { running: true, port: 51473, failure: null },
-			});
-
-			window.dispatchEvent(new CustomEvent("rpc:showRemoteAccessQR", {
-				detail: {
-					qrDataUrl: "data:image/png;base64,tunnel",
-					accessUrl: "https://foo.trycloudflare.com/?token=t",
-					tunnelState: "connected",
-					tunnelBinaryInstalled: true,
-					tunnelProvider: "cloudflare" as const,
-					tunnelFailureReason: null,
-				},
-			}));
-
-			const stop = await screen.findByTestId("remote-stop-tunnel");
-			expect(screen.getByText("Public tunnel active")).toBeInTheDocument();
-
-			await userEvent.click(stop);
-
-			await waitFor(() => expect(api.request.stopTunnel).toHaveBeenCalled());
-			await waitFor(() => {
-				expect(screen.queryByTestId("remote-stop-tunnel")).not.toBeInTheDocument();
-			});
-			expect(screen.getByLabelText("Accessible from anywhere (Cloudflare Tunnel)", { selector: "input" })).not.toBeChecked();
-			expect(api.request.getRemoteAccessQR).toHaveBeenCalledWith({ tunnel: false });
-		});
-
-		it("unchecking the toggle while its own start request is in flight stops the tunnel", async () => {
-			await renderApp();
-			window.dispatchEvent(new CustomEvent("rpc:showRemoteAccessQR", {
-				detail: {
-					qrDataUrl: "data:image/png;base64,local",
-					accessUrl: "http://192.168.0.1:1234/?token=local",
-					tunnelState: "idle",
-					tunnelBinaryInstalled: true,
-					tunnelProvider: "cloudflare" as const,
-					tunnelFailureReason: null,
-				},
-			}));
-			// The start never answers within the test: the modal still holds the "idle" response.
-			// Once only — a lasting never-resolving mock would leak into later tests.
-			vi.mocked(api.request.getRemoteAccessQR).mockReturnValueOnce(new Promise(() => {}));
-
-			const toggle = await screen.findByLabelText("Accessible from anywhere (Cloudflare Tunnel)", { selector: "input" });
-			await userEvent.click(toggle);
-			expect(toggle).toBeChecked();
-			await userEvent.click(toggle);
-
-			await waitFor(() => expect(api.request.stopTunnel).toHaveBeenCalled());
-			expect(toggle).not.toBeChecked();
-		});
-
-		it("unchecking the toggle stops a tunnel that is still starting (or being retried)", async () => {
-			await renderApp();
-			window.dispatchEvent(new CustomEvent("rpc:showRemoteAccessQR", {
-				detail: {
-					qrDataUrl: "data:image/png;base64,local",
-					accessUrl: "http://192.168.0.1:1234/?token=local",
-					tunnelState: "starting",
-					tunnelBinaryInstalled: true,
-					tunnelProvider: "cloudflare" as const,
-					tunnelFailureReason: null,
-				},
-			}));
-
-			const toggle = await screen.findByLabelText("Accessible from anywhere (Cloudflare Tunnel)", { selector: "input" });
-			expect(toggle).toBeChecked();
-			await userEvent.click(toggle);
-
-			await waitFor(() => expect(api.request.stopTunnel).toHaveBeenCalled());
-			expect(toggle).not.toBeChecked();
-		});
-
 		it("shows 'Connected' and disables Copy when qrTokenConsumed fires, and resets that when the modal is reopened", async () => {
 			await renderApp();
 
-			const qrData = {
-				qrDataUrl: "data:image/png;base64,test",
-				accessUrl: "http://192.168.0.1:1234/?token=test",
-				tunnelState: "idle",
-				tunnelBinaryInstalled: false,
-				tunnelProvider: "cloudflare" as const,
-				tunnelFailureReason: null,
-			};
 
 			// Open → consume → "Connected" overlay, Copy disabled
-			window.dispatchEvent(new CustomEvent("rpc:showRemoteAccessQR", { detail: qrData }));
+			window.dispatchEvent(new CustomEvent("rpc:showRemoteAccessQR", { detail: localQR }));
 			await waitFor(() => { expect(screen.getByText("Copy URL")).toBeInTheDocument(); });
 			expect(screen.getByText("Copy URL")).not.toBeDisabled();
 			window.dispatchEvent(new CustomEvent("rpc:qrTokenConsumed"));
@@ -4060,7 +3870,7 @@ it("digits follow the order just chosen, before the host has stored it", async (
 			await waitFor(() => { expect(screen.queryByText("Copy URL")).not.toBeInTheDocument(); });
 
 			// Reopen — should be fresh (not consumed)
-			window.dispatchEvent(new CustomEvent("rpc:showRemoteAccessQR", { detail: qrData }));
+			window.dispatchEvent(new CustomEvent("rpc:showRemoteAccessQR", { detail: localQR }));
 			await waitFor(() => {
 				expect(screen.getByText("Copy URL")).toBeInTheDocument();
 				expect(screen.getByText("Copy URL")).not.toBeDisabled();
@@ -4068,194 +3878,23 @@ it("digits follow the order just chosen, before the host has stored it", async (
 			expect(screen.queryByText("Connected")).not.toBeInTheDocument();
 		});
 
-		it("reactivates a consumed QR when the tunnel recovers with a new hostname", async () => {
+		it("refreshes the QR for the same interface and stops refreshing after a scan", async () => {
 			vi.useFakeTimers({ shouldAdvanceTime: true });
 			try {
 				await renderApp();
-				window.dispatchEvent(new CustomEvent("rpc:showRemoteAccessQR", {
-					detail: {
-						qrDataUrl: "data:image/png;base64,stale",
-						accessUrl: "https://stale.trycloudflare.com/?token=old",
-						tunnelState: "connected",
-						tunnelBinaryInstalled: true,
-						tunnelProvider: "cloudflare" as const,
-						tunnelFailureReason: null,
-					},
-				}));
-				window.dispatchEvent(new CustomEvent("rpc:qrTokenConsumed"));
-				await waitFor(() => expect(screen.getByText("Copy URL")).toBeDisabled());
-
-				vi.mocked(api.request.getRemoteAccessQR).mockResolvedValue({
-					qrDataUrl: "data:image/png;base64,recovered",
-					accessUrl: "https://recovered.trycloudflare.com/?token=new",
-					tunnelState: "connected",
-					tunnelBinaryInstalled: true,
-					tunnelProvider: "cloudflare" as const,
-					tunnelFailureReason: null,
-					interfaces: [],
-					selectedHost: "",
-					staticCodeActive: false,
-					signInLink: null,
-					serverStatus: { running: true, port: 51473, failure: null },
-				});
-
+				const refreshed = { ...localQR, accessUrl: "http://192.168.0.1:1234/?token=refreshed" };
+				vi.mocked(api.request.getLocalRemoteAccessQR).mockResolvedValueOnce(refreshed);
 				await act(async () => {
-					await vi.advanceTimersByTimeAsync(60_000);
+					window.dispatchEvent(new CustomEvent("rpc:showRemoteAccessQR", { detail: localQR }));
 				});
-
-				expect(api.request.getRemoteAccessQR).toHaveBeenCalledWith({ tunnel: true, host: undefined });
-				expect(screen.getByText("https://recovered.trycloudflare.com/?token=new")).toBeInTheDocument();
-				expect(screen.getByText("Copy URL")).not.toBeDisabled();
-				expect(screen.queryByText("Connected")).not.toBeInTheDocument();
+				await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+				expect(screen.getByTestId("remote-access-url")).toHaveTextContent(refreshed.accessUrl);
+				await act(async () => { window.dispatchEvent(new CustomEvent("rpc:qrTokenConsumed")); });
+				await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+				expect(api.request.getLocalRemoteAccessQR).toHaveBeenCalledExactlyOnceWith({ host: localQR.selectedHost });
 			} finally {
 				vi.useRealTimers();
 			}
-		});
-
-		it("auto-starts the tunnel in the background after a fast open (no extra click)", async () => {
-			await renderApp();
-			vi.mocked(api.request.getRemoteAccessQR).mockClear();
-			vi.mocked(api.request.getRemoteAccessQR).mockResolvedValue({
-				qrDataUrl: "data:image/png;base64,tunnel",
-				accessUrl: "https://public.trycloudflare.com/?token=t",
-				tunnelState: "connected",
-				tunnelBinaryInstalled: true,
-				tunnelProvider: "cloudflare" as const,
-				tunnelFailureReason: null,
-				interfaces: [],
-				selectedHost: "",
-				staticCodeActive: false,
-				signInLink: null,
-				serverStatus: { running: true, port: 51473, failure: null },
-			});
-
-			// The button/menu open the modal immediately with the local QR and
-			// flag the tunnel to start in the background.
-			window.dispatchEvent(new CustomEvent("rpc:showRemoteAccessQR", {
-				detail: {
-					qrDataUrl: "data:image/png;base64,local",
-					accessUrl: "http://192.168.0.1:1234/?token=l",
-					tunnelState: "idle",
-					tunnelBinaryInstalled: true,
-					tunnelProvider: "cloudflare" as const,
-					tunnelFailureReason: null,
-					interfaces: [],
-					selectedHost: "192.168.0.1",
-					staticCodeActive: false,
-					signInLink: null,
-					serverStatus: { running: true, port: 51473, failure: null },
-					autoStartTunnel: true,
-				},
-			}));
-
-			await waitFor(() => expect(screen.getByText("Copy URL")).toBeInTheDocument());
-			await waitFor(() => expect(api.request.getRemoteAccessQR).toHaveBeenCalledWith({ tunnel: true }));
-			expect(
-				screen.getByLabelText("Open on your phone — scan QR code for remote access").className,
-			).toContain("remote-access-active");
-		});
-
-		it("hides the LAN QR and URL until the tunnel hostname lands", async () => {
-			await renderApp();
-			vi.mocked(api.request.getRemoteAccessQR).mockClear();
-			let resolveTunnel!: (value: Awaited<ReturnType<typeof api.request.getRemoteAccessQR>>) => void;
-			vi.mocked(api.request.getRemoteAccessQR).mockImplementation(
-				() => new Promise((resolve) => { resolveTunnel = resolve; }),
-			);
-
-			window.dispatchEvent(new CustomEvent("rpc:showRemoteAccessQR", {
-				detail: {
-					qrDataUrl: "data:image/png;base64,local",
-					accessUrl: "http://192.168.0.1:1234/?token=l",
-					tunnelState: "idle",
-					tunnelBinaryInstalled: true,
-					tunnelProvider: "cloudflare" as const,
-					tunnelFailureReason: null,
-					interfaces: [],
-					selectedHost: "192.168.0.1",
-					staticCodeActive: false,
-					signInLink: null,
-					serverStatus: { running: true, port: 51473, failure: null },
-					autoStartTunnel: true,
-				},
-			}));
-
-			await waitFor(() => expect(screen.getByTestId("remote-qr-pending")).toBeInTheDocument());
-			expect(screen.queryByAltText("QR Code")).not.toBeInTheDocument();
-			expect(screen.queryByText("http://192.168.0.1:1234/?token=l")).not.toBeInTheDocument();
-			expect(screen.getByText("Copy URL")).toBeDisabled();
-
-			await act(async () => {
-				resolveTunnel({
-					qrDataUrl: "data:image/png;base64,tunnel",
-					accessUrl: "https://public.trycloudflare.com/?token=t",
-					tunnelState: "connected",
-					tunnelBinaryInstalled: true,
-					tunnelProvider: "cloudflare" as const,
-					tunnelFailureReason: null,
-					interfaces: [],
-					selectedHost: "",
-					staticCodeActive: false,
-					signInLink: null,
-					serverStatus: { running: true, port: 51473, failure: null },
-				});
-			});
-
-			await waitFor(() => expect(screen.getByAltText("QR Code")).toBeInTheDocument());
-			expect(screen.queryByTestId("remote-qr-pending")).not.toBeInTheDocument();
-			expect(screen.getByText("https://public.trycloudflare.com/?token=t")).toBeInTheDocument();
-			expect(screen.getByText("Copy URL")).not.toBeDisabled();
-		});
-
-		it("keeps the local QR visible when the tunnel is wanted but cloudflared is missing", async () => {
-			await renderApp();
-			window.dispatchEvent(new CustomEvent("rpc:showRemoteAccessQR", {
-				detail: {
-					qrDataUrl: "data:image/png;base64,local",
-					accessUrl: "http://192.168.0.1:1234/?token=l",
-					tunnelState: "idle",
-					tunnelBinaryInstalled: false,
-					tunnelProvider: "cloudflare" as const,
-					tunnelFailureReason: null,
-					interfaces: [],
-					selectedHost: "192.168.0.1",
-					staticCodeActive: false,
-					signInLink: null,
-					serverStatus: { running: true, port: 51473, failure: null },
-				},
-			}));
-			await waitFor(() => expect(screen.getByAltText("QR Code")).toBeInTheDocument());
-
-			await userEvent.click(screen.getByLabelText("Accessible from anywhere (Cloudflare Tunnel)"));
-
-			await waitFor(() => expect(screen.getByText("cloudflared is not installed")).toBeInTheDocument());
-			expect(screen.getByAltText("QR Code")).toBeInTheDocument();
-			expect(screen.queryByTestId("remote-qr-pending")).not.toBeInTheDocument();
-		});
-
-		it("does not restart the tunnel when opened while already connected", async () => {
-			await renderApp();
-			vi.mocked(api.request.getRemoteAccessQR).mockClear();
-
-			window.dispatchEvent(new CustomEvent("rpc:showRemoteAccessQR", {
-				detail: {
-					qrDataUrl: "data:image/png;base64,live",
-					accessUrl: "https://public.trycloudflare.com/?token=c",
-					tunnelState: "connected",
-					tunnelBinaryInstalled: true,
-					tunnelProvider: "cloudflare" as const,
-					tunnelFailureReason: null,
-					interfaces: [],
-					selectedHost: "",
-					staticCodeActive: false,
-					signInLink: null,
-					serverStatus: { running: true, port: 51473, failure: null },
-					autoStartTunnel: true,
-				},
-			}));
-
-			await waitFor(() => expect(screen.getByText("Copy URL")).toBeInTheDocument());
-			expect(api.request.getRemoteAccessQR).not.toHaveBeenCalled();
 		});
 
 		it("shows auth failed screen when rpc:authFailed fires", async () => {
@@ -4288,19 +3927,15 @@ it("digits follow the order just chosen, before the host has stored it", async (
 			}
 		});
 
-		it("shows the interface picker (tunnel off) and switches host on change", async () => {
+		it("shows available interfaces and switches the QR and URL to the selected host", async () => {
 			await renderApp();
 			const interfaces = [
 				{ name: "en0", address: "192.168.0.1", internal: false },
 				{ name: "loopback", address: "127.0.0.1", internal: true },
 			];
-			vi.mocked(api.request.getRemoteAccessQR).mockResolvedValue({
+			vi.mocked(api.request.getLocalRemoteAccessQR).mockResolvedValue({
 				qrDataUrl: "data:image/png;base64,test2",
 				accessUrl: "http://127.0.0.1:1234/?token=test",
-				tunnelState: "idle",
-				tunnelBinaryInstalled: false,
-				tunnelProvider: "cloudflare" as const,
-				tunnelFailureReason: null,
 				interfaces,
 				selectedHost: "127.0.0.1",
 				staticCodeActive: false,
@@ -4309,12 +3944,9 @@ it("digits follow the order just chosen, before the host has stored it", async (
 			});
 			window.dispatchEvent(new CustomEvent("rpc:showRemoteAccessQR", {
 				detail: {
+					...localQR,
 					qrDataUrl: "data:image/png;base64,test",
 					accessUrl: "http://192.168.0.1:1234/?token=test",
-					tunnelState: "idle",
-					tunnelBinaryInstalled: false,
-					tunnelProvider: "cloudflare" as const,
-					tunnelFailureReason: null,
 					interfaces,
 					selectedHost: "192.168.0.1",
 					staticCodeActive: false,
@@ -4330,34 +3962,10 @@ it("digits follow the order just chosen, before the host has stored it", async (
 			expect(screen.getByRole("option", { name: "Localhost · 127.0.0.1" })).toBeInTheDocument();
 
 			await userEvent.selectOptions(select, "127.0.0.1");
-			expect(api.request.getRemoteAccessQR).toHaveBeenCalledWith({ tunnel: false, host: "127.0.0.1" });
-		});
-
-		it("shows a copyable install command when cloudflared is missing", async () => {
-			const writeText = vi.fn().mockResolvedValue(undefined);
-			Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
-			await renderApp();
-			window.dispatchEvent(new CustomEvent("rpc:showRemoteAccessQR", {
-				detail: {
-					qrDataUrl: "data:image/png;base64,test",
-					accessUrl: "http://192.168.0.1:1234/?token=test",
-					tunnelState: "idle",
-					tunnelBinaryInstalled: false,
-					tunnelProvider: "cloudflare" as const,
-					tunnelFailureReason: null,
-				},
-			}));
-			const toggle = await screen.findByLabelText("Accessible from anywhere (Cloudflare Tunnel)");
-
-			// Enabling the Cloudflare Tunnel toggle reveals the "not installed" block.
-			await userEvent.click(toggle);
-
-			expect(screen.getByText("cloudflared is not installed")).toBeInTheDocument();
-			expect(screen.getByText("brew install cloudflared")).toBeInTheDocument();
-
-			await userEvent.click(screen.getByRole("button", { name: "Copy command" }));
-			expect(writeText).toHaveBeenCalledWith("brew install cloudflared");
-			expect(await screen.findByText("Copied!")).toBeInTheDocument();
+			expect(api.request.getLocalRemoteAccessQR).toHaveBeenCalledWith({ host: "127.0.0.1" });
+			expect(await screen.findByText("This address opens on this computer only.")).toBeInTheDocument();
+			expect(screen.getByTestId("remote-access-url")).toHaveTextContent("http://127.0.0.1:1234/");
+			expect(screen.getByAltText("QR Code")).toHaveAttribute("src", "data:image/png;base64,test2");
 		});
 
 	});
