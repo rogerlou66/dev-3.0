@@ -33,7 +33,7 @@ const settings = {
 	"settings.dashboardCardStyleAvatarRing": "Anillo del agente",
 	"settings.dashboardCardStyleAvatarRingDesc": "El icono del agente va dentro del anillo de estado.",
 	"settings.dashboardCardStyleTitleBar": "Barra de título",
-	"settings.dashboardCardStyleTitleBarDesc": "Una cabecera teñida por el estado con el número de tarea y el agente.",
+	"settings.dashboardCardStyleTitleBarDesc": "La cabecera del color del estado muestra el número de tarea, la prioridad y el agente sobre un título de una o dos líneas.",
 	"settings.languageDesc": "Elige el idioma usado en dev-3.0.",
 	"settings.categoryAppearance": "Apariencia",
 	"settings.categoryAppearanceDesc": "Interfaz, tema, idioma y escala de visualización.",

@@ -984,7 +984,8 @@ function WorkspaceTaskCard({ task, project, dispatch, navigate, agents, onLaunch
 			.filter((label) => label !== undefined);
 		const trayButton = "flex h-[18px] w-5 flex-shrink-0 items-center justify-center rounded transition-[color,background-color,transform] duration-150 ease-out motion-safe:active:scale-[0.96]";
 		const neutralTrayButton = `${trayButton} text-fg-2 hover:bg-fg/10 hover:text-fg`;
-		const trayReveal = "pointer-events-none absolute right-[5px] z-10 flex items-center gap-px rounded bg-elevated opacity-0 shadow-popover transition-opacity duration-150 ease-out group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100";
+		const traySurface = cardStyle === "title-bar" ? "ring-1 ring-inset ring-edge/60" : "shadow-popover";
+		const trayReveal = `pointer-events-none absolute right-[5px] z-10 flex items-center gap-px rounded bg-elevated opacity-0 transition-opacity duration-150 ease-out group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100 ${traySurface}`;
 		const showRun = isTodo && !isDraft && !isPreparing;
 		const showComplete = canQuickComplete && !isTodo && !isCancelled;
 		const showOpenIn = isActive && !!task.worktreePath && !isDisabled;
@@ -992,7 +993,6 @@ function WorkspaceTaskCard({ task, project, dispatch, navigate, agents, onLaunch
 		const showAddVariant = isActive && !spawnVariantHidden && !isDisabled;
 		const hasLifecycleActions = showRun || showComplete || canQuickCancel || showDismissButton || isPreparing;
 		const statusTriggerLabel = `${blocked ? t("task.blocked") : activeCol?.name ?? task.status}. ${t("task.moveTo")}`;
-		// The redesigned cards keep P3/P4 off the face; the badge, still the picker, waits in the hover tray.
 		const priorityIsQuiet = (task.priority ?? DEFAULT_PRIORITY) === "P3" || (task.priority ?? DEFAULT_PRIORITY) === "P4";
 		const accentColor = needsInput ? statusColors["user-questions"] : railColor;
 
@@ -1181,10 +1181,9 @@ function WorkspaceTaskCard({ task, project, dispatch, navigate, agents, onLaunch
 				</Tooltip>
 			</>
 		);
-		// One tray for the redesigned cards: the quiet priority, then lifecycle, then the rest.
 		const combinedTray = (position: string) => (
 			<div data-testid="task-card-tray" className={`${trayReveal} ${position}`}>
-				{priorityIsQuiet && <PriorityBadge priority={task.priority} onChange={handleSetPriority} className="mx-0.5" quietLowLevels />}
+				{cardStyle === "avatar-ring" && priorityIsQuiet && <PriorityBadge priority={task.priority} onChange={handleSetPriority} className="mx-0.5" quietLowLevels />}
 				{hasLifecycleActions && <div data-testid="task-card-hover-actions" className="flex items-center gap-px">{lifecycleButtons}</div>}
 				{!isShuttingDown && <div data-testid="task-card-secondary-actions" className="flex items-center gap-px">{secondaryButtons}</div>}
 			</div>
@@ -1294,7 +1293,7 @@ function WorkspaceTaskCard({ task, project, dispatch, navigate, agents, onLaunch
 			<span
 				data-testid="task-card-title"
 				onClick={handleTitleClick}
-				className={`line-clamp-2 min-w-0 flex-1 break-words text-xs leading-4 text-fg streamer-private ${cardStyle === "classic" ? "font-semibold" : "font-medium"}`}
+				className={`line-clamp-2 min-w-0 flex-1 break-words text-fg streamer-private ${cardStyle === "title-bar" ? "text-sm-plus leading-[18px]" : "text-xs leading-4"} ${cardStyle === "classic" ? "font-semibold" : "font-medium"}`}
 			>
 				{displayTitle}
 			</span>
@@ -1370,7 +1369,7 @@ function WorkspaceTaskCard({ task, project, dispatch, navigate, agents, onLaunch
 			return (
 				<div
 					{...cardRootProps}
-					className={`group relative flex h-[58px] min-w-0 flex-col overflow-hidden rounded-lg border bg-raised/70 text-left transition-[transform,box-shadow,background-color,border-color,opacity,filter] duration-150 ease-out hover:-translate-y-px hover:bg-raised-hover hover:shadow-card-hover ${cardFrame}`}
+					className={`group relative flex h-fit min-w-0 flex-col overflow-hidden rounded-lg border bg-raised/70 text-left transition-[transform,box-shadow,background-color,border-color,opacity,filter] duration-150 ease-out hover:-translate-y-px hover:bg-raised-hover hover:shadow-card-hover ${cardFrame}`}
 					style={needsInput ? { borderColor: `${statusColors["user-questions"]}80` } : undefined}
 				>
 					<div
@@ -1392,6 +1391,7 @@ function WorkspaceTaskCard({ task, project, dispatch, navigate, agents, onLaunch
 								: <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full" style={{ background: accentColor, boxShadow: `0 0 5px ${accentColor}` }} />}
 						</button>
 						{seqMark("font-mono text-fg-2")}
+						<PriorityBadge priority={task.priority} onChange={handleSetPriority} quietLowLevels className={priorityIsQuiet ? "bg-fg/10" : ""} />
 						{agentGlyph && <span data-testid="task-card-agent" className="flex flex-shrink-0 items-center">{agentGlyph}</span>}
 						{projectMark}
 						{stateBadge}
@@ -1399,15 +1399,13 @@ function WorkspaceTaskCard({ task, project, dispatch, navigate, agents, onLaunch
 						{configText}
 						{variantDots}
 						{bellBadge("flex-shrink-0")}
-						{!priorityIsQuiet && <PriorityBadge priority={task.priority} onChange={handleSetPriority} className="flex-shrink-0 !py-0" />}
 						{signals}
 						{labelDots}
 					</div>
-					<div className="flex min-h-0 flex-1 items-center px-2">
+					<div className="relative px-2 py-0.5">
 						{title}
+						{combinedTray("top-0.5")}
 					</div>
-
-					{combinedTray("top-px")}
 					{cardOverlays}
 				</div>
 			);

@@ -355,14 +355,15 @@ function CardStyleSketch({ style }: { style: DashboardCardStyle }) {
 	);
 	if (style === "title-bar") {
 		return (
-			<div className="flex h-11 w-full flex-col overflow-hidden rounded-md bg-raised ring-1 ring-edge/60">
+			<div className="flex w-full flex-col overflow-hidden rounded-md bg-raised ring-1 ring-edge/60">
 				<div className="flex h-3.5 items-center gap-1 px-1.5" style={{ background: `linear-gradient(90deg, ${status}40, transparent)` }}>
 					<span className="h-1 w-1 rounded-full" style={{ background: status }} />
+					<span className="h-1 w-3 rounded-full bg-fg/30" />
+					<span className="h-2 w-2.5 rounded-sm bg-fg/20" />
 					<span className="h-1 w-6 rounded-full bg-fg/30" />
 				</div>
-				<div className="flex flex-1 flex-col justify-center gap-1 px-1.5">
+				<div className="px-1.5 py-1">
 					<div className="h-1.5 w-11/12 rounded-full bg-fg/50" />
-					<div className="h-1.5 w-1/2 rounded-full bg-fg/50" />
 				</div>
 			</div>
 		);

@@ -26,6 +26,7 @@ vi.mock("../../rpc", () => ({
 			moveTask: vi.fn(),
 			cancelTaskPreparation: vi.fn(),
 			moveTaskToCustomColumn: vi.fn(),
+			setTaskPriority: vi.fn(),
 			deleteTask: vi.fn(),
 			setTaskLabels: vi.fn(),
 			toggleTaskWatch: vi.fn(),
@@ -298,15 +299,6 @@ describe("TaskCard", () => {
 	describe.each(["avatar-ring", "title-bar"] as const)("%s Dashboard card style", (cardStyle) => {
 		const styled = { compact: true, threeRow: true, cardStyle };
 
-		it("keeps the board's fixed 58px row", () => {
-			renderCard(makeTask({ status: "review-by-user", title: "Short" }), styled);
-
-			const card = screen.getByTestId("workspace-three-row-task-card");
-			expect(card).toHaveClass("h-[58px]");
-			expect(card).toHaveAttribute("data-card-style", cardStyle);
-			expect(screen.getByTestId("task-card-title")).toHaveClass("line-clamp-2");
-		});
-
 		it("keeps the status control as the Move-to trigger", async () => {
 			const user = userEvent.setup();
 			renderCard(makeTask({ status: "in-progress", agentId: agents[0].id }), styled);
@@ -314,16 +306,6 @@ describe("TaskCard", () => {
 			await user.click(screen.getByTestId("task-card-rail"));
 
 			expect(screen.getByText("Has Questions")).toBeInTheDocument();
-		});
-
-		it("moves a default P3 badge into the hover tray and keeps a high priority on the card", () => {
-			const { unmount } = renderCard(makeTask({ status: "in-progress", priority: "P3" }), styled);
-			expect(within(screen.getByTestId("task-card-tray")).getByRole("button", { name: /P3/ })).toBeInTheDocument();
-			unmount();
-
-			renderCard(makeTask({ status: "in-progress", priority: "P1" }), styled);
-			const badge = screen.getByRole("button", { name: /P1/ });
-			expect(screen.getByTestId("task-card-tray")).not.toContainElement(badge);
 		});
 
 		it("collects Run, Cancel and the live actions in one tray", () => {
@@ -353,8 +335,21 @@ describe("TaskCard", () => {
 	it("draws the agent inside the status ring on the avatar-ring card", () => {
 		renderCard(makeTask({ status: "in-progress", agentId: agents[0].id }), { compact: true, threeRow: true, cardStyle: "avatar-ring" });
 
+		expect(screen.getByTestId("workspace-three-row-task-card")).toHaveClass("h-[58px]");
+		expect(screen.getByTestId("task-card-title")).toHaveClass("line-clamp-2");
 		expect(screen.getByTestId("task-card-rail")).toContainElement(screen.getByTestId("task-card-agent"));
 		expect(screen.getByTestId("task-card-rail")).toContainElement(screen.getByTestId("task-card-status-ring"));
+	});
+
+	it("keeps quiet priorities in the avatar-ring tray and high priorities on its face", () => {
+		const styled = { compact: true, threeRow: true, cardStyle: "avatar-ring" } as const;
+		const { unmount } = renderCard(makeTask({ status: "in-progress", priority: "P3" }), styled);
+		expect(within(screen.getByTestId("task-card-tray")).getByRole("button", { name: /P3/ })).toBeInTheDocument();
+		unmount();
+
+		renderCard(makeTask({ status: "in-progress", priority: "P1" }), styled);
+		const badge = screen.getByRole("button", { name: /P1/ });
+		expect(screen.getByTestId("task-card-tray")).not.toContainElement(badge);
 	});
 
 	it("puts the number, agent and status control in the title-bar header, the title below it", () => {
@@ -365,6 +360,47 @@ describe("TaskCard", () => {
 		expect(header).toContainElement(screen.getByTestId("task-card-agent"));
 		expect(header).toHaveTextContent("#42");
 		expect(header).not.toContainElement(screen.getByTestId("task-card-title"));
+	});
+
+	describe("title-bar layout", () => {
+		const styled = { compact: true, threeRow: true, cardStyle: "title-bar" } as const;
+
+		it.each([undefined, "P0", "P1", "P2", "P3", "P4"] as const)("puts the single priority picker for %s next to the task number", (priority) => {
+			renderCard(makeTask({ status: "in-progress", seq: 42, priority }), styled);
+
+			const number = within(screen.getByTestId("task-card-identity")).getByText("#42");
+			const badge = screen.getByRole("button", { name: /^Priority P\d/ });
+			expect(number.nextElementSibling).toBe(badge);
+			expect(badge).toHaveTextContent(priority ?? "P3");
+			expect(screen.getByTestId("task-card-tray")).not.toContainElement(badge);
+		});
+
+		it("changes priority from the header without opening the task", async () => {
+			const user = userEvent.setup();
+			const onOpenWorkspaceTask = vi.fn();
+			const task = makeTask({ status: "in-progress", worktreePath: "/tmp/wt", priority: "P4" });
+			mockedApi.request.setTaskPriority.mockResolvedValue([{ ...task, priority: "P1" }]);
+			renderCard(task, { ...styled, onOpenWorkspaceTask });
+
+			await user.click(within(screen.getByTestId("task-card-identity")).getByRole("button", { name: /Priority P4/ }));
+			await user.click(screen.getByRole("menuitemradio", { name: /P1/ }));
+
+			expect(mockedApi.request.setTaskPriority).toHaveBeenCalledWith({ taskId: task.id, projectId: project.id, priority: "P1" });
+			expect(onOpenWorkspaceTask).not.toHaveBeenCalled();
+		});
+
+		it("allows the title to wrap to two lines with the action tray over the first line", () => {
+			renderCard(makeTask({ title: "A long task title with enough words to wrap past the first line of a narrow card" }), styled);
+
+			const card = screen.getByTestId("workspace-three-row-task-card");
+			const title = screen.getByTestId("task-card-title");
+			const tray = screen.getByTestId("task-card-tray");
+			expect(card).toHaveClass("h-fit");
+			expect(title).toHaveClass("line-clamp-2", "break-words");
+			expect(title.parentElement).toHaveClass("relative", "py-0.5");
+			expect(title.parentElement).toContainElement(tray);
+			expect(tray).toHaveClass("absolute", "top-0.5", "opacity-0", "group-hover:opacity-100", "group-focus-within:opacity-100");
+		});
 	});
 
 	describe("workspace-board compact presentation", () => {
