@@ -101,8 +101,9 @@ describe("every electrobun CLI run goes through scripts/electrobun.ts", () => {
 		expect(offenders).toEqual([]);
 	});
 
-	it("in the dev loop, which runs electrobun directly but strips the env first", () => {
+	it("routes desktop development through the verified wrapper", () => {
 		const dev = readFileSync(join(REPO, "scripts", "dev.ts"), "utf-8");
-		expect(dev).toMatch(/stripPowerShell7ModulePathsInPlace\("dev"\)/);
+		expect(dev).toContain('"scripts/electrobun.ts"');
+		expect(dev).not.toContain("electrobun/bin/electrobun.cjs");
 	});
 });

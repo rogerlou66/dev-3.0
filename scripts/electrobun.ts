@@ -1,19 +1,7 @@
-/**
- * The one way to run the electrobun CLI: `bun scripts/electrobun.ts <args>`.
- *
- * Identical to `electrobun <args>` except that:
- *  - on Windows the CLI never sees PowerShell 7's module directories, which break its
- *    `Expand-Archive` (see windows-powershell-env.ts);
- *  - a run that fails on the network (GitHub download 5xx, Apple stapler losing the connection)
- *    is retried after 30s, up to 5 attempts (see network-retry.ts). Any other failure is final.
- * Every package script and workflow goes through here; a guard test refuses a bare call.
- */
-
-import { resolve } from "node:path";
+import { PROVISION_FAILURE, provisionElectrobun } from "./provision-electrobun";
 import { type AttemptResult, ciWarning, retryOnNetworkFailure } from "./network-retry";
 import { stripPowerShell7ModulePathsInPlace } from "./windows-powershell-env";
 
-const ELECTROBUN_CLI = resolve(import.meta.dir, "..", "node_modules", "electrobun", "bin", "electrobun.cjs");
 /** Enough for the CLI's final error and its stack; the network line is always near the end. */
 const TAIL_BYTES = 64 * 1024;
 
@@ -25,8 +13,8 @@ async function tee(stream: ReadableStream<Uint8Array>, sink: NodeJS.WriteStream,
 	}
 }
 
-async function runOnce(): Promise<AttemptResult> {
-	const child = Bun.spawn([process.execPath, ELECTROBUN_CLI, ...process.argv.slice(2)], {
+async function runOnce(cliPath: string): Promise<AttemptResult> {
+	const child = Bun.spawn([cliPath, ...process.argv.slice(2)], {
 		stdin: "inherit",
 		stdout: "pipe",
 		stderr: "pipe",
@@ -38,7 +26,22 @@ async function runOnce(): Promise<AttemptResult> {
 }
 
 stripPowerShell7ModulePathsInPlace("electrobun");
-const exitCode = await retryOnNetworkFailure("electrobun", runOnce, {
+let cliPath: string;
+try {
+	const signing = process.platform === "darwin" && process.argv[2] === "build" && !!process.env.ELECTROBUN_DEVELOPER_ID;
+	({ cliPath } = await provisionElectrobun(signing));
+} catch (error) {
+	console.error("[electrobun] Provisioning failed:", error);
+	process.exit(PROVISION_FAILURE);
+}
+
+if (process.argv[2] === "dev") {
+	const child = Bun.spawn([cliPath, ...process.argv.slice(2)], {
+		stdin: "inherit", stdout: "inherit", stderr: "inherit",
+	});
+	process.exit(await child.exited);
+}
+const exitCode = await retryOnNetworkFailure("electrobun", () => runOnce(cliPath), {
 	sleep: (ms) => Bun.sleep(ms),
 	warn: (message) => console.log(ciWarning(message)),
 });

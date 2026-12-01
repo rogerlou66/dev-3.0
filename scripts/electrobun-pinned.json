@@ -1,0 +1,83 @@
+{
+  "electrobunVersion": "1.18.1",
+  "bunVersion": "1.3.14",
+  "targets": {
+    "darwin-arm64": {
+      "cli": {
+        "archive": "1ef4a4b42a957d3349f491f7fbe53153d1d5f427bacbda340c8d7fadce6b58d9",
+        "binary": "bdd366630b6437e3ce346d6f4881500ea2e671b465806d50a7e1d3e5de2f3663"
+      },
+      "core": {
+        "archive": "474c24f3af26eb5d59ce9fa90483fef2a35974fcdedebb8df969aebc4350e62f",
+        "tree": "185e501e7b1a9e06e3d7b1f52af080dda72f724e661e0376b215ae386e6c1769",
+        "signedBuildTree": "185e501e7b1a9e06e3d7b1f52af080dda72f724e661e0376b215ae386e6c1769"
+      },
+      "bun": {
+        "archive": "d8b96221828ad6f97ac7ac0ab7e95872341af763001e8803e8267652c2652620",
+        "binary": "e0c90ec15d33363e6b70713d56bc3b2c7585c17f40a0fe0f8fd9305901d4e233",
+        "asset": "bun-darwin-aarch64.zip"
+      }
+    },
+    "darwin-x64": {
+      "cli": {
+        "archive": "2aecce6e03d0bcaec5c7133f311bca0589f91fc15344af34cc243575992e6e33",
+        "binary": "5c213c0fa1f372b0c97665c3e482ffe36236878b1bf15aa9f79ec5225e5a2586"
+      },
+      "core": {
+        "archive": "8049f08f7d1dde0d7f536a5f03fec11e2ecd90c7b7edaf33d5e21910846e4df1",
+        "tree": "43d4a4348b4c5113e16404b87d5586769d3bf7d67c707a9d466102c35eb5f158",
+        "signedBuildTree": "537ccfd4cf9fa747d4f415643584b933016870f7682554617c2f4040242d9c87"
+      },
+      "bun": {
+        "archive": "4183df3374623e5bab315c547cfa0974533cd457d86b73b639f7a87974cd6633",
+        "binary": "ea2f223e94bb2f4bf3050895113c3cf346438f6fa0501c8532284e063f72f7a0",
+        "asset": "bun-darwin-x64.zip"
+      }
+    },
+    "linux-arm64": {
+      "cli": {
+        "archive": "5400656eb636c215d68fce57acbbd4a0180dd2caa0064a58f1e7ac8045e56cc8",
+        "binary": "b4fc77bcd4045ffa71c8d5ad83676b7f3774ca9362c9f5ec5d358d45b4580b98"
+      },
+      "core": {
+        "archive": "b2ebdb8b372cb5a612299c35bfaea884845c49c187023d3508ee2e56a6de4b20",
+        "tree": "defb470d69df15c483d8d56d606efcf92506ffb29613cf5335869a3cfe97b05e"
+      },
+      "bun": {
+        "archive": "a27ffb63a8310375836e0d6f668ae17fa8d8d18b88c37c821c65331973a19a3b",
+        "binary": "37141662ebed915a2ab89313156e455e2a1374395f5f6760d06407f49406f086",
+        "asset": "bun-linux-aarch64.zip"
+      }
+    },
+    "linux-x64": {
+      "cli": {
+        "archive": "7748fdff2a6cb1195bce6d053021700809f6c7e25f261feebd47b57848b2a08a",
+        "binary": "22b413ca843f4a1c4861797edf9ddcd80721871421c36286be5e98fde6bf6bc6"
+      },
+      "core": {
+        "archive": "e4ed7f151b8e0f89271e1714cc6adb01f295d0472b84d4f592827a8d9a6e14e6",
+        "tree": "7eefe65dc783a8028c774e01efc967ac33e710170494fb6efcc24af20ae9be64"
+      },
+      "bun": {
+        "archive": "951ee2aee855f08595aeec6225226a298d3fea83a3dcd6465c09cbccdf7e848f",
+        "binary": "9fd36f87e4b90b07632b987a2e4ec81ca15a62c81bf983190cea6d715be2ad74",
+        "asset": "bun-linux-x64.zip"
+      }
+    },
+    "win-x64": {
+      "cli": {
+        "archive": "374eeeb98efa6caf5b5515a67ae587d0b53af690282dc8fb4283e928bdd026a8",
+        "binary": "f995e70f8982643974ff0cd069122fb5286a4c9e23479ddb9e35d0a0499a29d1"
+      },
+      "core": {
+        "archive": "d9621b9152a92910b8a499a44b412b43fe3bd59c223b774ba54c3fee346d8e7f",
+        "tree": "6ae587bca263cf66e550101eed3ca1c05c4936a140bdea18fc53fe71f8f0a99c"
+      },
+      "bun": {
+        "archive": "538f9c846355d9e847b2671bc00c47da4229a0befb24df3282b739770f3b475f",
+        "binary": "9005d0d585d80425e9b715690de3e614651124c94458ef3d3a302ca1a6d3d813",
+        "asset": "bun-windows-x64-baseline.zip"
+      }
+    }
+  }
+}

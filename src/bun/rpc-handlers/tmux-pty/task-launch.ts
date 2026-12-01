@@ -747,7 +747,8 @@ async function launchTaskPtyOnce(
 	const nativeBackend = taskTerminalBackendIdentity(task) === "native";
 
 	let isSetupWrapper = false;
-	if (runSetup && project.setupScript.trim()) {
+	// Even a trusted setup command can load scripts from its working directory.
+	if (runSetup && !task.foreignCode && project.setupScript.trim()) {
 		const setupScriptLaunchMode = project.setupScriptLaunchMode ?? "parallel";
 		const prefix = dev3TaskTempPath(task.id);
 		const ext = dialect.scriptExtension;
