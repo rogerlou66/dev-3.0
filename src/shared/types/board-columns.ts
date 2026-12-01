@@ -1,5 +1,5 @@
 import type { TaskStatus } from "./task-status";
-import type { Project } from "./project";
+import { hasGitWorkflow, type Project } from "./project";
 import type { CustomColumn } from "./labels-columns";
 
 // ---- Board columns (single source of truth for column ordering + visibility) ----
@@ -43,7 +43,7 @@ export function normalizeLaneName(name: string): string {
 /** The projects a board's columns are computed from. */
 export type BoardProject = Pick<
 	Project,
-	"id" | "customColumns" | "columnOrder" | "peerReviewEnabled" | "builtinColumnAgents" | "kind"
+	"id" | "customColumns" | "columnOrder" | "peerReviewEnabled" | "builtinColumnAgents" | "kind" | "gitWorkflow"
 >;
 
 /**
@@ -72,7 +72,7 @@ export function laneKey(lane: BoardColumnSlot): string {
  * `user-questions` is projected into Agent is Working by the board, while AI
  * Review appears only while it contains tasks. PR Review remains visible for
  * git projects that use peer review. Single source of truth for the board's
- * column layout — see [[KanbanBoard]].
+ * column layout — see [[KanbanView]].
  *
  * Pure function of the project plus `opts.occupiedStatuses` — the built-in
  * statuses that currently hold at least one card. Occupied review columns stay
@@ -89,7 +89,7 @@ function projectBoardColumns(
 		if (s === "user-questions") return true;
 		if (s === "review-by-ai") return !occupied?.has(s);
 		if (s === "review-by-colleague") {
-			return !occupied?.has(s) && (project.kind === "virtual" || project.peerReviewEnabled === false);
+			return !occupied?.has(s) && (!hasGitWorkflow(project) || project.peerReviewEnabled === false);
 		}
 		return false;
 	};

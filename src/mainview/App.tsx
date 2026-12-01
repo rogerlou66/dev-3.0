@@ -1,8 +1,13 @@
 import { syncAppearanceSettings } from "./appearance-preset";
+import AutoHibernateSuggestions from "./components/AutoHibernateSuggestions";
+import Dashboard from "./components/Dashboard";
 import InterfaceOnboarding from "./components/InterfaceOnboarding";
 import { useState, useEffect, useCallback, useRef, useMemo } from "react";
-import { useAppState, canGoBack, routeTaskId, routeShowsTaskWorkspace, projectIdForRoute, routeSpaceId, routeAfterTaskClosed, taskOpenRoute, getTaskOpenMode, OPEN_SETTINGS_SECTION_EVENT, type AppAction, type OpenSettingsSectionDetail, type Route } from "./state";
+import { useAppState, canGoBack, routeTaskId, routeShowsTaskWorkspace, routeIsTaskView, projectIdForRoute, routeSpaceId, routeAfterTaskClosed, taskOpenRoute, getTaskOpenMode, OPEN_SETTINGS_SECTION_EVENT, type AppAction, type NavigateOptions, type OpenSettingsSectionDetail, type Route } from "./state";
 import { lastProjectForSpace, rememberProjectForSpace } from "./utils/spaceBoardMemory";
+import { digitTargets, isDigitTargetOnScreen, mixedEntryId, type MixedEntry } from "./utils/digitOrder";
+import { digitCoordinator, hasListedActiveTask } from "./utils/coordinatorFinder";
+import { useDigitSpacesFile } from "./mixed-order-store";
 import { api, isElectrobun, getRpcConnectionState } from "./rpc";
 import { ignoreStartupReadFailure, startupRead } from "./startup-read";
 import { setWebNotificationsSuppressed, showWebNotificationOrToast, type WebNotificationDetail } from "./utils/webNotification";
@@ -11,9 +16,10 @@ import { useStreamerMode } from "./streamer-mode";
 import { isProjectSilencedForDisplay, setSensitiveProjectIds } from "./sensitive-projects";
 import { statusKey } from "./i18n/status";
 import { columnAgentFailureCopy } from "./utils/columnAgentFailureToast";
+import { preparationFailureMessage } from "./utils/preparationFailureMessage";
 import { handleMenuAction } from "./menuRouter";
-import type { AgentLaunchChoice, AgentLaunchRequest, AppRPCSchema, BoardCopyFailureReason, GlobalSettings as GlobalSettingsType, Project, RemoteAccessStatus, RemoteNetInterface, RequirementCheckResult, RosettaWarningInfo, LiveArtifact, SharedArtifact, SharedImage, Task, TaskDialogSubject, TaskStatus } from "../shared/types";
-import { ACTIVE_STATUSES, orderProjectsForDisplay, getTaskTitle } from "../shared/types";
+import type { AgentLaunchChoice, AgentsStoreNotice, CliToastMessageKey, AgentLaunchRequest, AppRPCSchema, BoardCopyFailureReason, GlobalSettings as GlobalSettingsType, Project, RemoteAccessStatus, RemoteNetInterface, LaunchLocationIssue, RequirementCheckResult, RosettaWarningInfo, LiveArtifact, SharedArtifact, SharedImage, StaleTmuxServer, Task, TaskDialogSubject, TaskStatus } from "../shared/types";
+import { ACTIVE_STATUSES, DEFAULT_COMPLETION_OFFER_STYLE, hasGitWorkflow, orderProjectsForDisplay, getTaskTitle } from "../shared/types";
 import { useGlobalShortcut } from "./hooks/useGlobalShortcut";
 import { useAgents } from "./hooks/useAgents";
 import { isRemote } from "./utils/platform";
@@ -24,13 +30,12 @@ import { setShortcutOverrides } from "./keymap-store";
 import { syncTerminalBidiFromGlobalSettings } from "./terminal-bidi/flag";
 import { adjustZoom, applyZoom, mobileDensityForRoute, setMobileDensity, ZOOM_STEP, DEFAULT_ZOOM } from "./zoom";
 import { useViewport } from "./hooks/useViewport";
-import { useMobile } from "./hooks/useMobile";
+import { useMobileBrowser } from "./hooks/useMobileBrowser";
 import { useAndroidBackGuard } from "./hooks/useAndroidBackGuard";
 import { isAndroidAppHost } from "./android-client-bridge";
 import GlobalHeader from "./components/GlobalHeader";
 import AppMenuBar from "./components/AppMenuBar";
 import GlobalSettings from "./components/GlobalSettings";
-import Dashboard from "./components/Dashboard";
 import AddProjectModal from "./components/AddProjectModal";
 import ImportConversationsModal from "./components/ImportConversationsModal";
 import CreateTaskModal from "./components/CreateTaskModal";
@@ -42,17 +47,18 @@ import ProjectTerminal from "./components/ProjectTerminal";
 import ProjectSettings from "./components/ProjectSettings";
 import RequirementsCheck from "./components/RequirementsCheck";
 import GhWarningBanner, { isGhWarningDismissed } from "./components/GhWarningBanner";
-import Changelog from "./components/Changelog";
 import GaugeDemo from "./components/gauges/GaugeDemo";
-import ProductivityStatsView from "./components/ProductivityStatsView";
-import SessionsScreen from "./components/SessionsScreen";
+import { DestinationBody } from "./destination-bodies/DestinationBody";
 import ViewportLab from "./components/ViewportLab";
 import NativePaneLayoutLab from "./labs/native-pane/NativePaneLayoutLab";
 import { setToastSuppressed, taskToastContext, ToastHost, toast, type ToastEntry, type ToastOrigin } from "./toast";
 import { toastClearanceRef } from "./toast-clearance";
+import { getCompletionOfferStyle, hasCompletionOffer, isCompletionStripMounted, offerCompletion, setCompletionOfferStyle } from "./completion-offers";
+import CompletionOfferDialogHost from "./components/CompletionOfferDialogHost";
 import { agentMessageToast, type AgentMessageDetail, type AgentToastEnd } from "./agent-message-toast";
+import { showStaleAgentPathToast, type StaleAgentPathDetail } from "./stale-agent-path-toast";
+import { showAgentsStoreNoticeToast } from "./agents-store-notice-toast";
 import { useSpaces } from "./useSpaces";
-import AgentTrafficScreen from "./components/agent-traffic/AgentTrafficScreen";
 import { noteTrafficArrival } from "./agent-traffic";
 import {
 	OPEN_AGENT_TRAFFIC_LOG_EVENT,
@@ -62,6 +68,7 @@ import {
 import { getAgentTrafficEnabled, syncAgentTrafficFromGlobalSettings } from "./agent-traffic-flag";
 import { useAgentTrafficEnabled } from "./hooks/useAgentTrafficEnabled";
 import { isControlHidden, syncHiddenControlsFromGlobalSettings } from "./hidden-controls";
+import { syncTaskHeaderLayout } from "./task-header/layout";
 import { useIsControlHidden } from "./hooks/useIsControlHidden";
 import { syncGlobalSettingsCache } from "./global-settings-cache";
 import { DEFAULT_GLOBAL_SETTINGS } from "./components/global-settings/utils";
@@ -73,6 +80,7 @@ import RemoteAccessDownNotice from "./components/RemoteAccessDownNotice";
 import RemoteSignIn from "./components/RemoteSignIn";
 import RemoteAccessExposedPorts from "./components/RemoteAccessExposedPorts";
 import { ConfirmHost, confirm, whenConfirmHostMounted } from "./confirm";
+import { STALE_TMUX_SERVER_MESSAGE, describeTmuxRestartImpact } from "./tmux-restart-impact";
 import SecretRequestModal from "./components/SecretRequestModal";
 import type { SecretRequest } from "../shared/secret-request";
 import AgentLaunchRequestModal from "./components/AgentLaunchRequestModal";
@@ -80,9 +88,11 @@ import AboutModal from "./components/AboutModal";
 import FilePreviewModal from "./components/FilePreviewModal";
 import { OPEN_FILE_PREVIEW_EVENT, type OpenFilePreviewDetail } from "./terminal-path-open";
 import RosettaWarningModal from "./components/RosettaWarningModal";
+import LaunchLocationGate from "./components/LaunchLocationGate";
 import { initTaskSoundPlayback, playTaskCompletionSound, playTaskSoundFromPush, setTaskCompletionSoundEnabled } from "./task-sounds";
 import { offerMergeCompletion } from "./utils/offerMergeCompletion";
 import { taskDialogInfoFromSubject } from "./utils/taskDialogInfo";
+import type { ApprovalReason } from "../shared/approval-reason";
 import { unsavedWorkWarning } from "./utils/confirmTaskCompletion";
 import { createAgentRequestAbort } from "./utils/agentRequestAbort";
 import { getRecentProjectIds, orderByRecency, recordProjectJump } from "./utils/recentProjects";
@@ -93,10 +103,13 @@ import { useTaskSwitcher } from "./hooks/useTaskSwitcher";
 import TaskSwitcherOverlay from "./components/TaskSwitcherOverlay";
 import GoToPalette, { type GoToMode } from "./components/GoToPalette";
 import CommandPaletteModal from "./components/CommandPaletteModal";
+import { runCommandSafely, type CommandItem } from "./commands/registry";
+import { isBoardMounted, runBoardViewCommand } from "./board-views/view-commands";
 import CoordinatorFinderModal from "./components/CoordinatorFinderModal";
 import OpenInPickerModal from "./components/OpenInPickerModal";
 import TaskImageViewer from "./components/TaskImageViewer";
-import TaskArtifactViewer from "./components/TaskArtifactViewer";
+import TaskPanelInstances from "./task-panels/TaskPanelInstances";
+import { isArtifactViewerShowing, setArtifactPopupPreference, showArtifactViewer } from "./task-panels/artifact-panel";
 import HintOverlay from "./components/HintOverlay";
 import HelpOverlay from "./components/HelpOverlay";
 import TourOverlay from "./components/TourOverlay";
@@ -114,9 +127,12 @@ import { getAdjacentAliveVariant } from "./utils/variantGroups";
 import { isTaskTerminalRoute } from "./utils/terminalFullscreen";
 import WorkspaceTaskOverlay from "./components/WorkspaceTaskOverlay";
 import { closeTopBackLayer } from "./back-navigation";
+import { restoreFocusAfterViewer } from "./utils/viewer-focus";
 import { sharedArrivalNoun, type SharedArrivalKind } from "./utils/sharedArrivalNoun";
 import PushEnrollmentInvite from "./components/PushEnrollmentInvite";
 import ArtifactFreezeNotice from "./components/ArtifactFreezeNotice";
+import { setTabCloseGuardEnabled } from "./tab-close-guard";
+import { setDesktopAutoFullscreen } from "./fullscreen";
 
 /** Command shown when cloudflared is missing (Cloudflare Tunnel remote access). */
 const CLOUDFLARED_INSTALL_CMD = "brew install cloudflared";
@@ -163,7 +179,7 @@ interface WorkspaceTaskTarget {
 }
 
 type PendingTransition =
-	| { kind: "route"; route: Route }
+	| { kind: "route"; route: Route; options?: NavigateOptions }
 	| { kind: "dismiss-workspace" };
 
 function reduceWorkspaceTasks(target: WorkspaceTaskTarget, action: AppAction): WorkspaceTaskTarget {
@@ -225,6 +241,11 @@ function findVisibleSearchInput(): HTMLElement | null {
 	return null;
 }
 
+// An opaque band touching the top edge makes Safari 26+ extend a solid colour under its
+// Liquid Glass status bar instead of blurring the header. Nothing here scrolls: `sticky`
+// only satisfies WebKit's fixed/sticky heuristic. It also carries the status-bar inset.
+const MOBILE_BROWSER_TOP_BAND = "sticky top-0 z-30 w-full shrink-0 bg-base pt-[env(safe-area-inset-top,0px)]";
+
 function App() {
 	const [state, dispatch] = useAppState();
 	const [workspaceTaskTarget, setWorkspaceTaskTarget] = useState<WorkspaceTaskTarget | null>(null);
@@ -239,9 +260,9 @@ function App() {
 		setWorkspaceTaskTarget((target) => target ? reduceWorkspaceTasks(target, action) : target);
 		dispatch(action);
 	}, [dispatch]);
-	const addBellUnlessFocused = useCallback((taskId: string, reason?: string) => {
+	const addBellUnlessFocused = useCallback((taskId: string, reason?: string, questions?: boolean) => {
 		if (workspaceTaskTargetRef.current?.taskId === taskId) return;
-		dispatch({ type: "addBell", taskId, reason });
+		dispatch({ type: "addBell", taskId, reason, questions });
 	}, [dispatch]);
 	const handleToastOverflow = useCallback((entry: ToastEntry) => {
 		if (!entry.taskId) return;
@@ -300,11 +321,11 @@ function App() {
 	// Android hardware/gesture Back drives in-app navigation in mobile remote
 	// mode: close the topmost layer → route back → double-back-to-exit toast.
 	// Reads history depth through a ref so the popstate handler stays stable.
-	const isMobileDevice = useMobile();
+	const mobileBrowser = useMobileBrowser();
 	const historyIndexRef = useRef(state.historyIndex);
 	historyIndexRef.current = state.historyIndex;
 	useAndroidBackGuard({
-		enabled: !isElectrobun && (isMobileDevice || isAndroidAppHost()),
+		enabled: mobileBrowser,
 		routeBack: () => {
 			if (historyIndexRef.current <= 0) return false;
 			dispatch({ type: "goBack" });
@@ -481,7 +502,7 @@ function App() {
 	const toggleNavPalette = useCallback((kind: NavPalette) => setNavPalette((open) => (open === kind ? null : kind)), []);
 	const [workspaceBoardRequest, setWorkspaceBoardRequest] = useState(0);
 	const [dashboardHeaderSlot, setDashboardHeaderSlot] = useState<HTMLDivElement | null>(null);
-	const { spaces: appSpaces } = useSpaces();
+	const { spaces: appSpaces, file: spacesFile } = useSpaces();
 	// Cmd/Ctrl+O picker when no app is chosen yet (or the chosen one is gone).
 	const [openInPicker, setOpenInPicker] = useState<{ path: string; taskId?: string } | null>(null);
 	// Vimium-style task hint navigation overlay (toggled with `f` on the board).
@@ -505,13 +526,12 @@ function App() {
 	const [createTaskProjectId, setCreateTaskProjectId] = useState<string | null>(null);
 	// The guided tour prefills its sandbox task; closing the modal clears it.
 	const [createTaskInitialText, setCreateTaskInitialText] = useState<string>("");
-	const [launchModal, setLaunchModal] = useState<{ task: Task; targetStatus: TaskStatus; project: Project } | null>(null);
+	const [launchModal, setLaunchModal] = useState<LaunchRequestedDetail | null>(null);
 	// Surfaces that only know "move to status" (context menu, native menu) start a
 	// To Do card through the same launch modal the board uses.
 	useEffect(() => {
 		const onLaunchRequested = (e: Event) => {
-			const { task, project, targetStatus } = (e as CustomEvent<LaunchRequestedDetail>).detail;
-			setLaunchModal({ task, project, targetStatus });
+			setLaunchModal((e as CustomEvent<LaunchRequestedDetail>).detail);
 		};
 		window.addEventListener(LAUNCH_REQUESTED_EVENT, onLaunchRequested);
 		return () => window.removeEventListener(LAUNCH_REQUESTED_EVENT, onLaunchRequested);
@@ -522,13 +542,6 @@ function App() {
 	// vanish on the same tick. It only ever grows while the viewer stays open.
 	const [imageViewer, setImageViewer] = useState<{ taskId: string; projectId: string; images: SharedImage[]; index: number; newIds: string[] } | null>(null);
 	const [filePreview, setFilePreview] = useState<OpenFilePreviewDetail | null>(null);
-	// Lightbox for artifacts an agent surfaced via `dev3 show-artifact`. Hosted
-	// here — never inside a task pane — so every surface that can open one (task
-	// workspace, archived task modal, a toast) gets the identical popup.
-	// `paneless`: opened from a surface that has no workspace pane behind it (the
-	// task detail modal). Such a viewer is a popup for its whole life — it neither
-	// docks nor hides with the route, because there is no task screen it belongs to.
-	const [artifactViewer, setArtifactViewer] = useState<{ taskId: string; projectId?: string; taskStatus?: TaskStatus; artifacts: SharedArtifact[]; index: number; paneless?: boolean; live?: LiveArtifact } | null>(null);
 	const markSharedItemsRead = useCallback((
 		projectId: string,
 		taskId: string,
@@ -570,34 +583,20 @@ function App() {
 			};
 		});
 	}, [markSharedItemsRead]);
-	const closeArtifactViewer = useCallback(() => {
-		setArtifactViewer(null);
-		requestAnimationFrame(() => {
-			document.querySelector<HTMLButtonElement>("[data-testid='shared-artifacts-badge']")?.focus();
-		});
+	const closeImageViewer = useCallback(() => {
+		const taskId = imageViewerRef.current?.taskId;
+		setImageViewer(null);
+		if (taskId) restoreFocusAfterViewer(() => routeRef.current, taskId);
 	}, []);
 	// Live for the app's lifetime: the launch dialog this state feeds outlives
 	// every visit to Settings and every provider connect, so a fetch-once
 	// snapshot hid presets seeded or renamed after the first New Task modal.
 	const agents = useAgents();
 	const [globalSettings, setGlobalSettings] = useState<GlobalSettingsType>(DEFAULT_GLOBAL_SETTINGS);
-	// Which task's workspace pane may dock the artifact panel. Docking is the
-	// default; the popup is the explicit opt-in. Every surface with no pane of its
-	// own — the archived task modal, immersive fullscreen, a toast for a task that
-	// is not on screen — falls back to the popup because nothing publishes a slot
-	// there, and so does a narrow viewport, which the pane itself refuses.
-	const artifactDockTaskId = artifactViewer && !artifactViewer.paneless && globalSettings.openArtifactsInPopup !== true
-		? artifactViewer.taskId
-		: null;
-	// A docked panel belongs to its task's screen. Leaving that screen — or covering
-	// it with the inline diff — used to clear the dock slot and re-host the same
-	// viewer as a centred popup; instead it waits offscreen — still mounted, so the
-	// document, the version pick and an unsent draft come back with it — until the
-	// task's workspace is on screen again or the user closes it.
-	const artifactOffscreen = artifactViewer !== null
-		&& !artifactViewer.paneless
-		&& globalSettings.openArtifactsInPopup !== true
-		&& !(workspaceTaskTarget?.taskId === artifactViewer.taskId || routeShowsTaskWorkspace(state.route, artifactViewer.taskId));
+	// The artifact viewer lives in the task dock's artifact panel; it only needs the popup preference.
+	useEffect(() => {
+		setArtifactPopupPreference(globalSettings.openArtifactsInPopup === true);
+	}, [globalSettings.openArtifactsInPopup]);
 	// Auth failure for browser remote access (expired/invalid session).
 	// Seeded from the transport: with a dead session the expired verdict lands
 	// BEFORE React mounts (the boot probe on localhost beats the app bootstrap),
@@ -795,15 +794,71 @@ function App() {
 			.catch((err) => console.error("Failed to check Rosetta status:", err));
 	}, []);
 
-	// A tmux server an older dev3 started outside launchd can still lose folder
-	// access (decisions/2026/10/26/tmux-server-as-launchd-job.md). Once per launch.
+	// macOS: running from a DMG / translocated / read-only copy that can never update.
+	// Blocking by design; a remote browser never sees it (the desktop owner has to act).
+	const [launchLocationIssue, setLaunchLocationIssue] = useState<LaunchLocationIssue>(null);
+	useEffect(() => {
+		if (isRemote()) return;
+		api.request
+			.getLaunchLocationIssue()
+			.then(setLaunchLocationIssue)
+			.catch((err) => console.error("Failed to check the launch location:", err));
+	}, []);
+
+	// A tmux server started outside launchd, or running a tmux from another or a
+	// deleted bundle, loses folder access (decisions/2026/10/26/tmux-server-as-launchd-job.md). Once per launch.
 	useEffect(() => {
 		api.request
 			.getTmuxServerNotice()
-			.then(({ predatesLaunchd }) => {
-				if (predatesLaunchd) toast.warning(t("terminal.legacyTmuxServer"), { source: "terminal", durationMs: 15_000 });
+			.then(({ predatesLaunchd, staleBinary }) => {
+				if (staleBinary) {
+					showStaleServerNotice(staleBinary);
+				} else if (predatesLaunchd) {
+					toast.warning(t("terminal.legacyTmuxServer"), { source: "terminal", durationMs: 15_000 });
+				}
 			})
 			.catch((err) => console.error("Failed to check the tmux server:", err));
+
+		function showStaleServerNotice(staleBinary: StaleTmuxServer) {
+			toast.warning(t(STALE_TMUX_SERVER_MESSAGE[staleBinary]), {
+				source: "terminal",
+				// A coming access loss or an undrivable server waits for the user: a timed toast went
+				// unseen at launch. Another running copy legitimately shares the server, so that one must not nag forever.
+				durationMs: staleBinary === "elsewhere" ? 15_000 : Infinity,
+				actions: [{ label: t("terminal.restartTerminals"), emphasis: true, onClick: () => void restartTmuxServer(staleBinary) }],
+			});
+		}
+
+		// The action dismisses the toast before the dialog answers, so Cancel or a failure brings it back.
+		async function restartTmuxServer(staleBinary: StaleTmuxServer) {
+			const ok = await confirm({
+				title: t("terminal.restartTerminalsTitle"),
+				message: t("terminal.restartTerminalsMessage"),
+				confirmLabel: t("terminal.restartNow"),
+				cancelLabel: t("terminal.restartLater"),
+				danger: true,
+				focusCancel: true,
+				deferred: {
+					pending: t("terminal.restartImpactPending"),
+					promise: api.request.getTmuxRestartImpact().then((impact) => describeTmuxRestartImpact(impact, t)),
+					unknown: t("terminal.restartImpactUnknown"),
+					// The user decides on what is listed, so it must be on screen before Restart now works.
+					gateConfirm: true,
+					gateTimeoutMs: 5_000,
+				},
+			});
+			if (!ok) {
+				showStaleServerNotice(staleBinary);
+				return;
+			}
+			try {
+				await api.request.restartTmuxServer();
+				toast.success(t("terminal.restartTerminalsDone"), { source: "terminal" });
+			} catch (err) {
+				toast.error(t("terminal.restartTerminalsFailed", { error: String(err) }), { source: "terminal" });
+				showStaleServerNotice(staleBinary);
+			}
+		}
 	}, []);
 
 	// Navigation guard for unsaved-changes prompts (e.g. ProjectSettings, diff viewer)
@@ -824,6 +879,26 @@ function App() {
 	useEffect(() => {
 		if (state.route.screen !== "dashboard") setWorkspaceTaskTarget(null);
 	}, [state.route.screen]);
+
+	// On the task, an offer waits on its task's strip. Where no strip is on screen
+	// (another task, the board, immersive fullscreen) the bell and a toast carry it.
+	// The Dialog style is the modal alone, as before the setting: no bell, no toast.
+	// The toast carries its own source line and click: the resolver only knows the open project's tasks.
+	// Returns the bell's withdrawal, for once the offer settles - possibly on another client.
+	const announceCompletionOffer = (offer: {
+		taskId: string; projectId: string; taskTitle?: string; subject?: TaskDialogSubject; reason: string;
+	}): (() => void) => {
+		const { taskId, projectId, taskTitle, subject, reason } = offer;
+		// A sensitive project on camera gets neither, like every other toast and bell here.
+		if (getCompletionOfferStyle() !== "inline" || isProjectSilencedForDisplay(projectId)) return () => {};
+		dispatch({ type: "addBell", taskId, reason });
+		const withdrawBell = () => dispatch({ type: "removeBellReason", taskId, reason });
+		if (isCompletionStripMounted(taskId)) return withdrawBell;
+		const context = subject ? [`#${subject.seqLabel}`, subject.projectName, taskTitle].filter(Boolean).join(" · ") : taskTitle;
+		// The toast asks the bar's own question, so the two never read as different asks.
+		toast.info(reason, { taskId, context, onClick: () => openTaskFromNotification(taskId, projectId) });
+		return withdrawBell;
+	};
 
 	// Drive document.title from the current route so the browser tab shows the
 	// project/task name — the only orientation cue in remote (browser) mode. The
@@ -922,11 +997,11 @@ function App() {
 	// the palette, the `g`-prefix go-to, terminal toggles, future ones…) is
 	// covered automatically — they all funnel through here.
 	const commitNavigation = useCallback(
-		(route: Route) => {
+		(route: Route, options?: NavigateOptions) => {
 			setWorkspaceTaskTarget(null);
 			const projectId = projectIdForRoute(route);
 			if (projectId) recordProjectJump(projectId);
-			dispatch({ type: "navigate", route });
+			dispatch({ type: "navigate", route, inheritSpace: options?.inheritSpace });
 		},
 		[dispatch],
 	);
@@ -950,7 +1025,7 @@ function App() {
 		dismissWorkspaceTask();
 	}, [dismissWorkspaceTask]);
 	const navigate = useCallback(
-		(route: Route) => {
+		(route: Route, options?: NavigateOptions) => {
 			// One guard for every entry point into a sensitive project (card, Cmd+1..9,
 			// Cmd+Shift+K, palette, deep link, notification click, hint overlay). Checked
 			// before the dirty-form guard: a refused route must not prompt to save.
@@ -959,10 +1034,10 @@ function App() {
 				return;
 			}
 			if (navigationGuardRef.current?.isDirty()) {
-				setPendingNavigation({ kind: "route", route });
+				setPendingNavigation({ kind: "route", route, options });
 				return;
 			}
-			commitNavigation(route);
+			commitNavigation(route, options);
 		},
 		[commitNavigation, isRouteLocked, t],
 	);
@@ -1027,6 +1102,12 @@ function App() {
 
 	const projectsRef = useRef(state.projects);
 	projectsRef.current = state.projects;
+	/** True when finishing this task keeps its folder: it has no worktree of its own to destroy. */
+	const keepsTaskFolder = useCallback((projectId: string | undefined, subject: TaskDialogSubject | undefined) => {
+		if (subject?.keepsFolder !== undefined) return subject.keepsFolder;
+		const project = projectId ? projectsRef.current.find((p) => p.id === projectId) : undefined;
+		return !!project && !hasGitWorkflow(project);
+	}, []);
 
 	// One end of an agent-message toast, looked up at click time: the toast can
 	// outlive the task. A task that is gone says so instead of opening an empty
@@ -1093,16 +1174,15 @@ function App() {
 	// (no task selected); otherwise land on its Kanban board. Shared by the
 	// Cmd+1..9 index shortcuts and the Cmd+Shift+K quick-switch palette.
 	const navigateToProject = useCallback(
-		(projectId: string) => {
+		(projectId: string, spaceId?: string) => {
 			const route = state.route;
 			const taskOpenMode = getTaskOpenMode();
-			const inTaskView =
-				route.screen === "task" ||
-				(route.screen === "project" && (Boolean(route.activeTaskId) || Boolean(route.taskView)));
+			const inTaskView = routeIsTaskView(route);
 			navigate(
 				inTaskView && taskOpenMode === "split"
-					? { screen: "project", projectId, taskView: true }
-					: { screen: "project", projectId },
+					? { screen: "project", projectId, ...(spaceId ? { spaceId } : {}), taskView: true }
+					: { screen: "project", projectId, ...(spaceId ? { spaceId } : {}) },
+				{ inheritSpace: false },
 			);
 		},
 		[navigate, state.route],
@@ -1207,26 +1287,83 @@ function App() {
 		}
 	}, []);
 	const goToProjectView = useCallback(
-		(projectId: string, view: "project" | "task") =>
-			navigate(view === "task" ? { screen: "project", projectId, taskView: true } : { screen: "project", projectId }),
+		(projectId: string, view: "project" | "task", spaceId?: string) =>
+			navigate(
+				{ screen: "project", projectId, ...(spaceId ? { spaceId } : {}), ...(view === "task" ? { taskView: true } : {}) },
+				{ inheritSpace: false },
+			),
 		[navigate],
 	);
+	// ⌘1..9, ⇧⌘1..9 and `g` + digit share this list; a space target opens its board
+	// anchored on the member last used there, else the first one.
+	const followSpaces = globalSettings.digitsFollowSpaces === true;
+	const digitSpacesFile = useDigitSpacesFile(spacesFile);
+	const digitTargetList = useMemo(
+		() => digitTargets(state.projects, digitSpacesFile, followSpaces),
+		[state.projects, digitSpacesFile, followSpaces],
+	);
+	const digitTargetBoard = useCallback((target: MixedEntry): { projectId: string; spaceId?: string } => {
+		if (target.kind === "project") return { projectId: target.project.id };
+		const remembered = lastProjectForSpace(target.space.id);
+		const anchor = target.projects.find((p) => p.id === remembered) ?? target.projects[0];
+		return { projectId: anchor.id, spaceId: target.space.id };
+	}, []);
 	const goToCurrentProject = useCallback(
 		(view: "project" | "task") => {
 			const projectId = "projectId" in state.route ? state.route.projectId : state.projects.find((p) => !p.deleted)?.id;
 			if (!projectId) return navigate({ screen: "dashboard" });
-			goToProjectView(projectId, view);
+			// Changing the view of the board on screen keeps its space.
+			goToProjectView(projectId, view, routeSpaceId(state.route) ?? undefined);
 		},
 		[navigate, state.route, state.projects, goToProjectView],
 	);
+	// From a task view (Active Tasks or a full-page task) the digit opens the target's
+	// most recent coordinator; with none, or when it is the task already open, it keeps the
+	// view, and a target with no listed active task lands on its board. A lookup is dropped once a
+	// later digit press or any navigation since the press has overtaken it.
+	const digitJumpRef = useRef(0);
+	const goToProjectBoardIndex = useCallback(
+		(target: MixedEntry, view: "project" | "task" | "preserve") => {
+			if (view === "preserve" && isDigitTargetOnScreen(target, state.route)) return;
+			const { projectId, spaceId } = digitTargetBoard(target);
+			if (view === "preserve") navigateToProject(projectId, spaceId);
+			else goToProjectView(projectId, view, spaceId);
+		},
+		[digitTargetBoard, navigateToProject, goToProjectView, state.route],
+	);
 	const goToProjectIndex = useCallback(
 		(n: number, view: "project" | "task" | "preserve") => {
-			const project = state.projects.filter((p) => !p.deleted)[n - 1];
-			if (!project) return; // out of range — no-op
-			if (view === "preserve") navigateToProject(project.id);
-			else goToProjectView(project.id, view);
+			const target = digitTargetList[n - 1];
+			if (!target) return; // out of range — no-op
+			const token = ++digitJumpRef.current;
+			const pressedRoute = state.route;
+			if (view !== "preserve" || !routeIsTaskView(pressedRoute)) return goToProjectBoardIndex(target, view);
+			const projectIds = target.kind === "project" ? [target.project.id] : target.projects.map((p) => p.id);
+			const currentTaskId = routeTaskId(pressedRoute);
+			const mru = state.taskMru;
+			const loadActiveTasks = async (): Promise<Task[] | null> => {
+				try {
+					return (await api.request.getAllProjectTasks()).flatMap((r) => r.tasks);
+				} catch {
+					return null; // unreadable boards: keep the view, as before the lookup existed
+				}
+			};
+			void loadActiveTasks().then((tasks) => {
+				if (token !== digitJumpRef.current || routeRef.current !== pressedRoute) return;
+				if (!tasks) return goToProjectBoardIndex(target, view);
+				const coordinator = digitCoordinator(tasks, projectIds, currentTaskId, mru);
+				if (!coordinator || coordinator.id === currentTaskId) {
+					// Nothing the task view would list on the target: show its board instead.
+					const hasSomethingToPick = hasListedActiveTask(tasks, projectIds) || isDigitTargetOnScreen(target, pressedRoute);
+					const landingView = hasSomethingToPick ? view : "project";
+					return goToProjectBoardIndex(target, landingView);
+				}
+				const route = taskOpenRoute(coordinator.id, coordinator.projectId, getTaskOpenMode(), false);
+				const spaceId = target.kind === "space" ? target.space.id : undefined;
+				navigate(spaceId && (route.screen === "task" || route.screen === "project") ? { ...route, spaceId } : route, { inheritSpace: false });
+			});
 		},
-		[state.projects, navigateToProject, goToProjectView],
+		[digitTargetList, goToProjectBoardIndex, navigate, state.route, state.taskMru],
 	);
 	const armGoToVerb = useCallback(() => {
 		goToModeRef.current = { stage: "verb" };
@@ -1246,6 +1383,23 @@ function App() {
 		},
 		[goToCurrentProject],
 	);
+
+	// `v`-prefix board-view sequence: `v 1..9` picks the Nth view, `v v` the previous
+	// one. Armed only while a board is on screen, so a stray `v` elsewhere stays inert.
+	const viewChordRef = useRef(false);
+	const viewChordTimerRef = useRef<number | null>(null);
+	const clearViewChord = useCallback(() => {
+		viewChordRef.current = false;
+		if (viewChordTimerRef.current !== null) {
+			window.clearTimeout(viewChordTimerRef.current);
+			viewChordTimerRef.current = null;
+		}
+	}, []);
+	const armViewChord = useCallback(() => {
+		viewChordRef.current = true;
+		if (viewChordTimerRef.current !== null) window.clearTimeout(viewChordTimerRef.current);
+		viewChordTimerRef.current = window.setTimeout(clearViewChord, 1500);
+	}, [clearViewChord]);
 
 	// Option+Tab (project) / Option+Shift+Tab (global) task switcher.
 	const switcher = useTaskSwitcher({
@@ -1267,13 +1421,11 @@ function App() {
 	// order); the ⌘N badge stays keyed to the stable board index.
 	const quickSwitch = useMemo(() => {
 		const boardProjects = state.projects.filter((p) => !p.deleted);
-		// ⌘1..9 address ordinary projects only — the builtin Operations board owns
-		// ⌘0 (see the keydown handler). The ⌘N badge index must mirror that same
-		// builtin-excluded ordering, or the badge would disagree with the shortcut.
-		const ordinary = boardProjects.filter((p) => !(p.builtin && p.kind === "virtual"));
+		// The ⌘N badges come from the same list the digit handlers walk, or a badge
+		// would disagree with its shortcut. Spaces carry a badge too (mixed mode).
 		const shortcutIndexById: Record<string, number> = {};
-		ordinary.forEach((p, i) => {
-			shortcutIndexById[p.id] = i;
+		digitTargetList.forEach((target, i) => {
+			if (target) shortcutIndexById[mixedEntryId(target)] = i;
 		});
 		// Pin the builtin Operations board first (consistent with the dashboard,
 		// header switcher, and sidebar), then recency, then board order. Any "Go to"
@@ -1282,7 +1434,7 @@ function App() {
 			isGoToMode(navPalette) ? orderByRecency(boardProjects, getRecentProjectIds()) : boardProjects,
 		);
 		return { projects: ordered, shortcutIndexById };
-	}, [state.projects, navPalette]);
+	}, [state.projects, navPalette, digitTargetList]);
 
 	const getProjectIdForRoute = useCallback((route: Route): string | null => projectIdForRoute(route), []);
 
@@ -1327,21 +1479,17 @@ function App() {
 		navigate({ screen: "dashboard" });
 	}, [navigate, state.route.screen]);
 
-	// Run a command from the Cmd+Shift+P action palette. Every command dispatches
-	// through the same `handleMenuAction` router the native menu uses, so the
-	// palette is a DOM mirror of the menu rather than a second command runner.
+	// Run a command from the Cmd+Shift+P action palette against the current route.
 	const runCommand = useCallback(
-		(actionId: string) => {
+		(command: CommandItem) => {
 			closeNavPalette("command");
-			handleMenuAction(actionId, { state: effectiveMenuState, dispatch: workspaceDispatch, setLocale, t }).catch((err) => {
-				console.error("[App] runCommand failed", err);
-			});
+			runCommandSafely(command, { state: effectiveMenuState, dispatch: workspaceDispatch, setLocale, t });
 		},
 		[effectiveMenuState, setLocale, workspaceDispatch, closeNavPalette],
 	);
 
 	// Browser-mode menu bar (`AppMenuBar`) dispatches through the same router as
-	// the native menu and the command palette.
+	// the native menu.
 	const handleMenuBarAction = useCallback(
 		(actionId: string) => {
 			handleMenuAction(actionId, { state: effectiveMenuState, dispatch: workspaceDispatch, setLocale, t }).catch((err) => {
@@ -1398,7 +1546,7 @@ function App() {
 		const projectId = projectIdForRoute(state.route);
 		if (!projectId || offeredThisSession.current.has(projectId)) return;
 		const project = state.projects.find((p) => p.id === projectId);
-		if (!project || project.kind === "virtual" || project.conversationImportOfferedAt) return;
+		if (!project || !hasGitWorkflow(project) || project.conversationImportOfferedAt) return;
 		offeredThisSession.current.add(projectId);
 		enqueueImportOffer(project, true);
 	}, [state.route, state.projects, enqueueImportOffer]);
@@ -1484,6 +1632,15 @@ function App() {
 				const n = digitFromCode(e.code);
 				if (n !== null) goToProjectIndex(n, mode.view);
 				else goToCurrentProject(mode.view);
+				return;
+			}
+			if (viewChordRef.current && !e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey && !isTypingContext()) {
+				clearViewChord();
+				const n = digitFromCode(e.code);
+				if (n === null && e.code !== "KeyV") return; // anything else cancels
+				e.preventDefault();
+				e.stopPropagation();
+				runBoardViewCommand(n === null ? { kind: "previous" } : { kind: "nth", n });
 				return;
 			}
 			// In browser remote mode the native menu is gone and the browser claims
@@ -1668,21 +1825,21 @@ function App() {
 				// the explicit Shift means "give me the other view" regardless of the
 				// `dev3-task-open-mode` preference. Note: macOS reserves Cmd+Shift+3/4/5
 				// for screenshots, so those may be swallowed by the OS before reaching us.
-				const idx = parseInt(e.code.slice(5), 10) - 1;
-				// The built-in Operations board owns Cmd+0, so it is excluded here —
-				// Cmd+1..9 address ordinary projects only.
-				const available = state.projects.filter((p) => !p.deleted && !(p.builtin && p.kind === "virtual"));
-				if (idx < available.length) {
+				const target = digitTargetList[parseInt(e.code.slice(5), 10) - 1];
+				if (target) {
 					e.preventDefault();
 					e.stopPropagation();
 					const { route } = state;
-					const inTaskView =
-						route.screen === "task" ||
-						(route.screen === "project" && (Boolean(route.activeTaskId) || Boolean(route.taskView)));
+					const inTaskView = routeIsTaskView(route);
+					const { projectId, spaceId } = digitTargetBoard(target);
 					navigate(
-						inTaskView
-							? { screen: "project", projectId: available[idx].id }
-							: { screen: "project", projectId: available[idx].id, taskView: true },
+						{
+							screen: "project",
+							projectId,
+							...(spaceId ? { spaceId } : {}),
+							...(inTaskView ? {} : { taskView: true }),
+						},
+						{ inheritSpace: false },
 					);
 				}
 			} else if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key >= "1" && e.key <= "9") {
@@ -1698,13 +1855,15 @@ function App() {
 				//  - "fullscreen" users have no task to show full-page after a switch, so
 				//                 dropping them into a split they never use is jarring —
 				//                 land on the Kanban board instead (pre-#619 behavior).
-				const idx = parseInt(e.key, 10) - 1;
+				// From a task view the digit first tries the target's coordinator
+				// (`goToProjectIndex`); otherwise the board already on screen is a no-op,
+				// so the selection stays, and a full-page task's own digit leads to a board.
 				// Built-in Operations board is reached via Cmd+0, not Cmd+1..9.
-				const available = state.projects.filter((p) => !p.deleted && !(p.builtin && p.kind === "virtual"));
-				if (idx < available.length) {
+				const n = parseInt(e.key, 10);
+				if (digitTargetList[n - 1]) {
 					e.preventDefault();
 					e.stopPropagation();
-					navigateToProject(available[idx].id);
+					goToProjectIndex(n, "preserve");
 				}
 			} else if (matchesShortcut(e, "task-hints")) {
 				// Vimium-style hint navigation. Works on any screen that has hint
@@ -1730,10 +1889,14 @@ function App() {
 					e.preventDefault();
 					e.stopPropagation();
 					armGoToVerb();
+				} else if (e.code === "KeyV" && isBoardMounted()) {
+					e.preventDefault();
+					e.stopPropagation();
+					armViewChord();
 				}
 			}
 		},
-		[armGoToIndex, armGoToVerb, clearGoTo, createTaskProjectId, cycleVariant, dispatch, goToCurrentProject, goToProjectIndex, handleMenuBarAction, hintMode, navigate, navigateToProject, openAddProject, openCreateTaskModal, openInCurrent, openQuickShell, openWorkspaceBoard, requestWorkspaceDismiss, showAddProjectModal, showQuitDialog, state.projects, state.route, terminalImmersiveVisible, toggleTerminalImmersive, workspaceTaskTarget],
+		[armGoToIndex, armGoToVerb, armViewChord, clearGoTo, clearViewChord, createTaskProjectId, cycleVariant, digitTargetBoard, digitTargetList, dispatch, goToCurrentProject, goToProjectIndex, handleMenuBarAction, hintMode, navigate, navigateToProject, openAddProject, openCreateTaskModal, openInCurrent, openQuickShell, openWorkspaceBoard, requestWorkspaceDismiss, showAddProjectModal, showQuitDialog, state.projects, state.route, terminalImmersiveVisible, toggleTerminalImmersive, workspaceTaskTarget],
 		{ capture: true },
 	);
 
@@ -1866,8 +2029,17 @@ function App() {
 		return () => window.removeEventListener("rpc:taskUpdated", onTaskUpdated);
 	}, [workspaceDispatch]);
 
-	// A task left a project's board (moved to another project). Scoped to the
-	// source project so a window viewing the TARGET keeps the just-added card.
+	useEffect(() => {
+		const onAutoHibernate = (event: Event) => {
+			const { taskId, projectId } = (event as CustomEvent).detail;
+			toast.info(t("task.autoHibernated"), { taskId, projectId });
+		};
+		window.addEventListener("rpc:taskAutoHibernated", onAutoHibernate);
+		return () => window.removeEventListener("rpc:taskAutoHibernated", onAutoHibernate);
+	}, [t]);
+
+	// A task left a project's board (deleted, or moved to another project). Scoped to
+	// the source project so a window viewing a move's TARGET keeps the just-added card.
 	useEffect(() => {
 		function onTaskRemoved(e: Event) {
 			const { taskId, projectId } = (e as CustomEvent).detail;
@@ -1876,6 +2048,21 @@ function App() {
 		window.addEventListener("rpc:taskRemoved", onTaskRemoved);
 		return () => window.removeEventListener("rpc:taskRemoved", onTaskRemoved);
 	}, [workspaceDispatch]);
+
+	const confirmTabClose = globalSettings.remoteConfirmTabClose !== false;
+	useEffect(() => {
+		setTabCloseGuardEnabled(confirmTabClose);
+	}, [confirmTabClose]);
+
+	const autoFullscreen = globalSettings.remoteAutoFullscreen !== false;
+	useEffect(() => {
+		setDesktopAutoFullscreen(autoFullscreen);
+	}, [autoFullscreen]);
+
+	const completionOfferStyle = globalSettings.completionOfferStyle ?? DEFAULT_COMPLETION_OFFER_STYLE;
+	useEffect(() => {
+		setCompletionOfferStyle(completionOfferStyle);
+	}, [completionOfferStyle]);
 
 	useEffect(() => {
 		function onGlobalSettingsUpdated(e: Event) {
@@ -1906,6 +2093,7 @@ function App() {
 		// The cache is a save base, so it never holds the pre-load placeholder.
 		if (settingsLoaded) syncGlobalSettingsCache(globalSettings);
 		syncHiddenControlsFromGlobalSettings(globalSettings);
+		syncTaskHeaderLayout(globalSettings.taskHeaderLayout);
 	}, [globalSettings, settingsLoaded]);
 
 	useEffect(() => {
@@ -1936,20 +2124,11 @@ function App() {
 		return () => window.removeEventListener("rpc:taskSound", onTaskSound);
 	}, []);
 
-	useEffect(() => {
-		function onTerminalBell(e: Event) {
-			const { taskId } = (e as CustomEvent).detail;
-			addBellUnlessFocused(taskId);
-		}
-		window.addEventListener("rpc:terminalBell", onTerminalBell);
-		return () => window.removeEventListener("rpc:terminalBell", onTerminalBell);
-	}, [addBellUnlessFocused]);
-
-	// CLI-initiated attention badge (`dev3 attention "reason"`). Same red badge as
-	// the terminal bell, but carries a hoverable reason.
+	// Attention badge: `dev3 attention "reason"` or a task newly entering User
+	// questions (`kind: "questions"`). Carries a hoverable reason.
 	useEffect(() => {
 		function onCliAttention(e: Event) {
-			const { taskId, projectId, reason, clear } = (e as CustomEvent).detail as { taskId: string; projectId?: string; reason: string; clear?: boolean };
+			const { taskId, projectId, reason, kind, clear } = (e as CustomEvent).detail as { taskId: string; projectId?: string; reason: string; kind?: "questions"; clear?: boolean };
 			if (!taskId) return;
 			// Clearing shows nothing, so a silenced project must not keep a stale
 			// badge lit; only raising a badge is gated on display silencing.
@@ -1958,11 +2137,27 @@ function App() {
 				return;
 			}
 			if (isProjectSilencedForDisplay(projectId)) return;
-			addBellUnlessFocused(taskId, reason ?? "");
+			addBellUnlessFocused(taskId, kind === "questions" ? t("kanban.badge.waitingForAnswer") : reason ?? "", kind === "questions");
 		}
 		window.addEventListener("rpc:cliAttention", onCliAttention);
 		return () => window.removeEventListener("rpc:cliAttention", onCliAttention);
-	}, [addBellUnlessFocused]);
+	}, [addBellUnlessFocused, t]);
+
+	useEffect(() => {
+		const onStaleAgentPath = (e: Event) => showStaleAgentPathToast((e as CustomEvent).detail as StaleAgentPathDetail, t);
+		window.addEventListener("rpc:staleAgentPath", onStaleAgentPath);
+		return () => window.removeEventListener("rpc:staleAgentPath", onStaleAgentPath);
+	}, [t]);
+
+	useEffect(() => {
+		const onAgentsStoreNotice = (e: Event) => showAgentsStoreNoticeToast((e as CustomEvent).detail as AgentsStoreNotice, t);
+		window.addEventListener("rpc:agentsStoreNotice", onAgentsStoreNotice);
+		// The host may have hit the problem before this page mounted.
+		Promise.resolve().then(() => api.request.getAgentsStoreNotice()).then((notice) => {
+			if (notice) showAgentsStoreNoticeToast(notice, t);
+		}).catch(() => {});
+		return () => window.removeEventListener("rpc:agentsStoreNotice", onAgentsStoreNotice);
+	}, [t]);
 
 	// CLI-initiated in-app toast (`dev3 notify`). When a task is attached the toast
 	// is clickable and opens that task, honoring the user's task-open-mode.
@@ -1972,7 +2167,7 @@ function App() {
 				taskId: string | null;
 				projectId: string | null;
 				message: string;
-				messageKey?: "kanban.launchAccountRemoved";
+				messageKey?: CliToastMessageKey;
 				level: "info" | "success" | "error";
 				durationMs?: number;
 				taskSeq?: number;
@@ -2104,10 +2299,6 @@ function App() {
 	// re-subscribing it every time the viewer opens/closes.
 	const imageViewerRef = useRef(imageViewer);
 	imageViewerRef.current = imageViewer;
-	const artifactViewerRef = useRef(artifactViewer);
-	artifactViewerRef.current = artifactViewer;
-	const artifactOffscreenRef = useRef(artifactOffscreen);
-	artifactOffscreenRef.current = artifactOffscreen;
 
 	// CLI-shared images (`dev3 show-image`). Always raise the attention badge; auto-open
 	// the lightbox ONLY when the user is already looking at this task (never steal focus).
@@ -2188,12 +2379,12 @@ function App() {
 			// A viewer waiting offscreen is not "already open" — republishing into it
 			// would update a panel nobody can see and swallow the toast that is the
 			// only signal left.
-			const alreadyOpenForTask = artifactViewerRef.current?.taskId === taskId && !artifactOffscreenRef.current;
+			const alreadyOpenForTask = isArtifactViewerShowing(taskId);
 			if (alreadyOpenForTask || (viewingThisTask && foreground)) {
 				markSharedItemsRead(projectId, taskId, "artifacts", artifacts);
 				// A republish keeps the presentation the open viewer already had; a
 				// fresh one lands on the task the user is looking at, so it can dock.
-				setArtifactViewer((prev) => ({
+				showArtifactViewer((prev) => ({
 					taskId,
 					projectId,
 					artifacts,
@@ -2210,7 +2401,7 @@ function App() {
 					// in its pane rather than as a popup over the board it came from.
 					openTaskFromNotification(taskId, projectId);
 					markSharedItemsRead(projectId, taskId, "artifacts", artifacts);
-					setArtifactViewer({ taskId, projectId, artifacts, index: artifacts.length - 1, paneless: false });
+					showArtifactViewer({ taskId, projectId, artifacts, index: artifacts.length - 1, paneless: false });
 				},
 			});
 		}
@@ -2235,7 +2426,7 @@ function App() {
 			// pane offers a slot for it, so it lives as a popup — only a viewer that
 			// started docked may later hide itself when the route walks away from it.
 			const noPane = paneless === true || !(workspaceTaskTargetRef.current?.taskId === taskId || routeShowsTaskWorkspace(routeRef.current, taskId));
-			setArtifactViewer({ taskId, projectId, taskStatus, artifacts: artifacts ?? [], index: index ?? (artifacts?.length ?? 0) - 1, paneless: noPane, live });
+			showArtifactViewer({ taskId, projectId, taskStatus, artifacts: artifacts ?? [], index: index ?? artifacts.length - 1, paneless: noPane, live });
 		}
 		window.addEventListener("dev3:openArtifactViewer", onOpenArtifactViewer);
 		return () => window.removeEventListener("dev3:openArtifactViewer", onOpenArtifactViewer);
@@ -2288,89 +2479,125 @@ function App() {
 	// Listen for branch merge detection — offer to complete the task
 	useEffect(() => {
 		async function onBranchMerged(e: Event) {
-			const { taskId, projectId, taskTitle, branchName, fingerprint, subject, shouldPrompt, shouldNotify } = (e as CustomEvent).detail as {
-				taskId: string;
-				projectId: string;
-				taskTitle: string;
-				branchName: string;
-				fingerprint?: string | null;
-				subject?: TaskDialogSubject;
-				shouldPrompt?: boolean;
-				shouldNotify?: boolean;
-			};
+			await offerMerged((e as CustomEvent).detail);
+		}
+
+		async function offerMerged(detail: {
+			taskId: string;
+			projectId: string;
+			taskTitle: string;
+			branchName: string;
+			fingerprint?: string | null;
+			subject?: TaskDialogSubject;
+			shouldPrompt?: boolean;
+			shouldNotify?: boolean;
+		}) {
+			const { taskId, projectId, taskTitle, branchName, fingerprint, subject, shouldPrompt, shouldNotify } = detail;
 			// Reservation + shouldPrompt/shouldNotify were decided server-side in the
 			// poller before pushing, so this path does not re-reserve. The shared
 			// primitive owns the dialog copy, context card, notify/suppress gate,
 			// cross-client abort, once-guard de-dup, manual opt-out and dismiss.
-			await offerMergeCompletion({
-				context: { taskId, projectId, taskTitle, branchName, subject },
-				t,
-				fingerprint: fingerprint ?? null,
-				shouldPrompt,
-				shouldNotify,
-				onOpenTask: () => openTaskFromNotification(taskId, projectId),
-				onComplete: () => {
-					// Sound first, exactly like `moveTaskToStatus` does for the board
-					// surfaces — this handler is a hand-rolled move and used to leave the
-					// chime to the backend push, which lands after the whole teardown.
-					const playedLocally = playTaskCompletionSound("completed");
-					// If the user is currently inside this task's view, leave it BEFORE
-					// the worktree is destroyed (otherwise TaskTerminal reacts to
-					// ptyDied / missing worktree and shows the "session ended / restart
-					// session" screen). routeAfterTaskClosed sends the user back to their
-					// configured home surface: fullscreen open-mode → the board, split
-					// open-mode → the split task view (task deselected). A Kanban board is
-					// left untouched.
-					const openMode = getTaskOpenMode();
-					const dest = routeAfterTaskClosed(routeRef.current, taskId, openMode);
-					if (dest) navigate(dest);
-					dispatch({
-						type: "updateTask",
-						task: {
-							id: taskId,
-							projectId,
-							status: "completed",
-							worktreePath: null,
-							branchName: null,
-							movedAt: new Date().toISOString(),
-						} as any,
-					});
-					dispatch({ type: "clearBell", taskId });
-					api.request.moveTask({
-						taskId,
-						projectId,
-						newStatus: "completed",
-						clientPlayedSound: playedLocally,
-					}).catch(() => {
+			let withdrawBell: (() => void) | undefined;
+			try {
+				await offerMergeCompletion({
+					context: { taskId, projectId, taskTitle, branchName, subject },
+					t,
+					fingerprint: fingerprint ?? null,
+					shouldPrompt,
+					shouldNotify,
+					onOpenTask: () => openTaskFromNotification(taskId, projectId),
+					onOffered: () => {
+						withdrawBell = announceCompletionOffer({
+							taskId, projectId, taskTitle, subject,
+							reason: t("completionStrip.mergedTitle"),
+						});
+					},
+					onComplete: () => {
+						// Sound first, exactly like `moveTaskToStatus` does for the board
+						// surfaces — this handler is a hand-rolled move and used to leave the
+						// chime to the backend push, which lands after the whole teardown.
+						const playedLocally = playTaskCompletionSound("completed");
+						// If the user is currently inside this task's view, leave it BEFORE
+						// the worktree is destroyed (otherwise TaskTerminal reacts to
+						// ptyDied / missing worktree and shows the "session ended / restart
+						// session" screen). routeAfterTaskClosed sends the user back to their
+						// configured home surface: fullscreen open-mode → the board, split
+						// open-mode → the split task view (task deselected). A Kanban board is
+						// left untouched.
+						const openMode = getTaskOpenMode();
+						const dest = routeAfterTaskClosed(routeRef.current, taskId, openMode);
+						if (dest) navigate(dest);
+						dispatch({
+							type: "updateTask",
+							task: {
+								id: taskId,
+								projectId,
+								status: "completed",
+								worktreePath: null,
+								branchName: null,
+								movedAt: new Date().toISOString(),
+							} as any,
+						});
+						dispatch({ type: "clearBell", taskId });
 						api.request.moveTask({
 							taskId,
 							projectId,
 							newStatus: "completed",
-							force: true,
 							clientPlayedSound: playedLocally,
-						}).catch((err) => console.error("moveTask (branch-merged) failed:", err));
-					});
-				},
-			});
+						}).catch(() => {
+							api.request.moveTask({
+								taskId,
+								projectId,
+								newStatus: "completed",
+								force: true,
+								clientPlayedSound: playedLocally,
+							}).catch((err) => console.error("moveTask (branch-merged) failed:", err));
+						});
+					},
+				});
+			} finally {
+				withdrawBell?.();
+			}
 		}
 		window.addEventListener("rpc:branchMerged", onBranchMerged);
-		return () => window.removeEventListener("rpc:branchMerged", onBranchMerged);
-	}, [dispatch, navigate, openTaskFromNotification, t]);
+
+		// On the task, `branchMerged` is one-shot, so a reload or a reconnect asks what is
+		// still unanswered. The offer store and the once-guard drop what is already shown.
+		// The Dialog style does not replay, as before the setting.
+		function replayPendingMergeOffers() {
+			if (getCompletionOfferStyle() !== "inline") return;
+			api.request.listPendingMergeOffers({}).then((pending) => {
+				for (const offer of pending) void offerMerged(offer);
+			}).catch((err) => console.error("listPendingMergeOffers failed:", err));
+		}
+		if (settingsLoaded) replayPendingMergeOffers();
+		const onRpcStatus = (e: Event) => {
+			if ((e as CustomEvent).detail?.state === "connected") replayPendingMergeOffers();
+		};
+		window.addEventListener(RPC_STATUS_EVENT, onRpcStatus);
+		return () => {
+			window.removeEventListener("rpc:branchMerged", onBranchMerged);
+			window.removeEventListener(RPC_STATUS_EVENT, onRpcStatus);
+		};
+	}, [dispatch, navigate, openTaskFromNotification, t, settingsLoaded, completionOfferStyle]);
 
 	// Agent-initiated changes are intentionally visible because they change how
 	// future merge events behave; user toggles in the inspector stay silent.
 	useEffect(() => {
 		function onManualCompletionChanged(e: Event) {
-			const { taskId, projectId, manualCompletion, taskSeq, taskTitle, projectName } = (e as CustomEvent).detail as {
+			const { taskId, projectId, manualCompletion, selfCompletion, taskSeq, taskTitle, projectName } = (e as CustomEvent).detail as {
 				taskId: string;
 				projectId: string;
 				manualCompletion: boolean;
+				selfCompletion?: boolean;
 				taskSeq?: number;
 				taskTitle?: string;
 				projectName?: string;
 			};
 			toast.info(
-				t(manualCompletion ? "app.manualCompletionAgentEnabled" : "app.manualCompletionAgentDisabled"),
+				selfCompletion !== undefined
+					? t(selfCompletion ? "app.selfCompletionAgentEnabled" : "app.selfCompletionAgentDisabled")
+					: t(manualCompletion ? "app.manualCompletionAgentEnabled" : "app.manualCompletionAgentDisabled"),
 				{
 					taskId,
 					context: taskToastContext(taskSeq, projectName, taskTitle),
@@ -2384,6 +2611,8 @@ function App() {
 
 	// Listen for agent-initiated completion requests — the CLI is blocked on a
 	// socket waiting for the user's decision, so always respond, even on cancel.
+	// The request becomes a completion offer (completion-offers.ts): the modal by
+	// default, a bar on its task with the "On the task" style.
 	useEffect(() => {
 		// One dialog per request on this client. The push and the on-connect replay
 		// can both name the same request (a reload that raced the push), and two
@@ -2395,30 +2624,57 @@ function App() {
 		async function showCompletionDialog(request: {
 			requestId: string;
 			taskId: string;
+			projectId: string;
 			taskTitle: string;
 			subject?: TaskDialogSubject;
+			reason?: ApprovalReason;
+			noTaskView?: boolean;
 		}) {
-			const { requestId, taskId, taskTitle, subject } = request;
+			const { requestId, taskId, projectId, taskTitle, subject, reason, noTaskView } = request;
 			if (showing.has(requestId)) return;
 			showing.add(requestId);
 			let approved = false;
 			// The same dialog is up on every connected client; the first answer
 			// closes the rest (see createAgentRequestAbort).
 			const abort = createAgentRequestAbort(requestId);
+			// Already settled (answered elsewhere, or its task finished meanwhile).
+			if (abort.signal.aborted) {
+				abort.cleanup();
+				showing.delete(requestId);
+				return;
+			}
+			let withdrawBell: (() => void) | undefined;
+			// The repo the check covered: only it is reported back as approved, and none if the check never succeeded.
+			let checkedAttachedRepo: string | null = null;
 			try {
-				approved = await confirm({
-					title: t("app.agentCompletionTitle"),
-					message: t("app.agentCompletionMessage"),
-					info: taskDialogInfoFromSubject(taskTitle, subject),
-					confirmLabel: t("app.agentCompletionConfirm"),
-					cancelLabel: t("app.agentCompletionCancel"),
-					danger: true,
-					agentInitiated: true,
+				const isNew = !hasCompletionOffer(taskId, "agent");
+				const answer = offerCompletion({
+					taskId, projectId, kind: "agent", ...(reason ? { reason } : {}),
+					dialogInfo: taskDialogInfoFromSubject(taskTitle, subject),
+					// Without its own worktree nothing is deleted: the folder outlives the task.
+					keepsFolder: keepsTaskFolder(projectId, subject),
+					...(noTaskView ? { noTaskView } : {}),
+					// A linked worktree in the task's own folder is removed on completion: the ask checks it first.
+					...(subject?.attachedRepoInFolder
+						? { attachedWorktree: { repo: subject.attachedRepo ?? null, onChecked: (repo: string | null) => { checkedAttachedRepo = repo; } } }
+						: {}),
 					signal: abort.signal,
 				});
+				// A dialog ask raises no bell or toast, in either style.
+				if (isNew && !noTaskView) withdrawBell = announceCompletionOffer({
+					taskId, projectId, taskTitle, subject,
+					reason: t("completionStrip.agentTitle"),
+				});
+				const result = await answer;
+				// Unanswered on purpose: answering would decide an ask the user never saw. The
+				// server joins retries into one pending ask per task, so this needs a stale offer
+				// still on the task; the next replay asks again, and the CLI times out otherwise.
+				if (result === null) return;
+				approved = result === true;
 			} catch (err) {
-				console.error("[App] confirm (agent-completion) failed:", err);
+				console.error("[App] agent completion offer failed:", err);
 			} finally {
+				withdrawBell?.();
 				abort.cleanup();
 				showing.delete(requestId);
 			}
@@ -2435,7 +2691,7 @@ function App() {
 				if (dest) navigate(dest);
 				dispatch({ type: "clearBell", taskId });
 			}
-			api.request.respondToAgentCompletionRequest({ requestId, approved }).catch((err) =>
+			api.request.respondToAgentCompletionRequest({ requestId, approved, attachedRepo: checkedAttachedRepo }).catch((err) =>
 				console.error("respondToAgentCompletionRequest failed:", err),
 			);
 		}
@@ -2448,20 +2704,11 @@ function App() {
 		// The push above is a one-shot event, so a client that was not listening for
 		// it — starting up, or a transport that dropped and came back without a
 		// page reload — would never see that dialog. Ask what is still pending on
-		// connect and on every reconnect. `showing` dedups, so a dialog already on
-		// screen is untouched.
+		// connect and on every reconnect. `showing` dedups, so an offer already on
+		// its task is untouched.
 		function replayPending() {
-			api.request.listPendingCompletionRequests({}).then(async (pending) => {
-				if (pending.length === 0) return;
-				// `confirm()` is fail-closed, and this runs during startup: calling it
-				// before ConfirmHost has mounted would resolve `false` with no dialog on
-				// screen and answer "declined" for a user who was never asked. Rather
-				// than auto-decline, leave the request pending — the next window to
-				// connect replays it again.
-				if (!await whenConfirmHostMounted()) {
-					console.error("[App] pending completion dialogs skipped — ConfirmHost never mounted");
-					return;
-				}
+			api.request.listPendingCompletionRequests({}).then((pending) => {
+				// No host to wait for: an offer lives in a store, not in ConfirmHost.
 				for (const request of pending) void showCompletionDialog(request);
 			}).catch((err) => console.error("listPendingCompletionRequests failed:", err));
 		}
@@ -2475,7 +2722,7 @@ function App() {
 			window.removeEventListener("rpc:agentCompletionRequested", onAgentCompletionRequested);
 			window.removeEventListener(RPC_STATUS_EVENT, onRpcStatus);
 		};
-	}, [dispatch, navigate, t]);
+	}, [dispatch, navigate, t, keepsTaskFolder]);
 
 	// Agent-initiated CANCELLATION and RESET requests. Same blocked-CLI contract as the
 	// completion effect above, deliberately its own dialog: cancelling throws the
@@ -2492,15 +2739,17 @@ function App() {
 				event: "rpc:agentCancellationRequested",
 				toStatus: "cancelled" as const,
 				copy: { title: "app.agentCancellationTitle", message: "app.agentCancellationMessage", confirm: "app.agentCancellationConfirm", cancel: "app.agentCancellationCancel" } as const,
+				folderCopy: { title: "app.agentCancellationTitle", message: "app.agentCancellationMessageFolder", confirm: "app.agentCancellationConfirmFolder", cancel: "app.agentCancellationCancel" } as const,
 				listPending: () => api.request.listPendingCancellationRequests({}),
-				respond: (params: { requestId: string; approved: boolean }) => api.request.respondToAgentCancellationRequest(params),
+				respond: (params: { requestId: string; approved: boolean; attachedRepo: string | null }) => api.request.respondToAgentCancellationRequest(params),
 			},
 			{
 				event: "rpc:agentResetRequested",
 				toStatus: "todo" as const,
 				copy: { title: "app.agentResetTitle", message: "app.agentResetMessage", confirm: "app.agentResetConfirm", cancel: "app.agentResetCancel" } as const,
+				folderCopy: { title: "app.agentResetTitle", message: "task.confirmResetMessageVirtual", confirm: "app.agentResetConfirm", cancel: "app.agentResetCancel" } as const,
 				listPending: () => api.request.listPendingResetRequests({}),
-				respond: (params: { requestId: string; approved: boolean }) => api.request.respondToAgentResetRequest(params),
+				respond: (params: { requestId: string; approved: boolean; attachedRepo: string | null }) => api.request.respondToAgentResetRequest(params),
 			},
 		];
 		type DialogKind = (typeof kinds)[number];
@@ -2511,20 +2760,37 @@ function App() {
 			projectId: string;
 			taskTitle: string;
 			subject?: TaskDialogSubject;
+			branchKept?: boolean;
+			reason?: ApprovalReason;
 		}) {
-			const { requestId, taskId, projectId, taskTitle, subject } = request;
+			const { requestId, taskId, projectId, taskTitle, subject, branchKept } = request;
 			if (showing.has(requestId)) return;
 			showing.add(requestId);
 			let approved = false;
 			const abort = createAgentRequestAbort(requestId);
+			if (abort.signal.aborted) {
+				abort.cleanup();
+				showing.delete(requestId);
+				return;
+			}
+			// Without the git workflow nothing is deleted: the folder outlives the task.
+			const copy = keepsTaskFolder(projectId, subject) ? kind.folderCopy : kind.copy;
+			// The repo the check covered: only it is reported back as approved, and none if the check never succeeded.
+			let checkedAttachedRepo: string | null = null;
 			try {
-				const unsaved = api.request.getUnsavedWork({ taskId, projectId });
+				const expectedAttachedRepo = subject?.attachedRepo ?? null;
+				const unsaved = api.request.getUnsavedWork({ taskId, projectId, expectedAttachedRepo }).then((status) => {
+					checkedAttachedRepo = expectedAttachedRepo;
+					return status;
+				});
 				approved = await confirm({
-					title: t(kind.copy.title),
-					message: t(kind.copy.message),
+					title: t(copy.title),
+					message: t(branchKept && copy === kind.copy && kind.toStatus === "todo" ? "app.agentResetMessageBranchKept" : copy.message)
+						+ (subject?.attachedRepoInFolder ? `\n\n${t("task.attachedWorktreeNote")}` : ""),
 					info: taskDialogInfoFromSubject(taskTitle, subject),
-					confirmLabel: t(kind.copy.confirm),
-					cancelLabel: t(kind.copy.cancel),
+					...(request.reason ? { reason: request.reason } : {}),
+					confirmLabel: t(copy.confirm),
+					cancelLabel: t(copy.cancel),
 					danger: true,
 					tone: "danger",
 					agentInitiated: true,
@@ -2551,7 +2817,7 @@ function App() {
 				if (dest) navigate(dest);
 				dispatch({ type: "clearBell", taskId });
 			}
-			kind.respond({ requestId, approved }).catch((err) =>
+			kind.respond({ requestId, approved, attachedRepo: checkedAttachedRepo }).catch((err) =>
 				console.error(`[App] answering ${kind.event} failed:`, err),
 			);
 		}
@@ -2587,7 +2853,7 @@ function App() {
 			for (const { kind, onRequested } of listeners) window.removeEventListener(kind.event, onRequested);
 			window.removeEventListener(RPC_STATUS_EVENT, onRpcStatus);
 		};
-	}, [dispatch, navigate, t]);
+	}, [dispatch, navigate, t, keepsTaskFolder]);
 
 	// An agent wants to set another task running. Queued, never stacked: two
 	// agents can ask at once, and overlapping dialogs would make the user answer
@@ -2682,8 +2948,8 @@ function App() {
 
 	useEffect(() => {
 		function onOpenTaskNavigation(e: Event) {
-			const { taskId, projectId } = (e as CustomEvent<{ taskId: string; projectId: string }>).detail;
-			openTaskFromNotification(taskId, projectId);
+			const { taskId, projectId, archived } = (e as CustomEvent<{ taskId: string; projectId: string; archived?: boolean }>).detail;
+			openTaskFromNotification(taskId, projectId, { archived });
 		}
 		window.addEventListener("rpc:openTaskNavigation", onOpenTaskNavigation);
 		return () => window.removeEventListener("rpc:openTaskNavigation", onOpenTaskNavigation);
@@ -2695,7 +2961,7 @@ function App() {
 		if (!pending) return;
 		pending
 			.then((nav) => {
-				if (nav) openTaskFromNotification(nav.taskId, nav.projectId);
+				if (nav) openTaskFromNotification(nav.taskId, nav.projectId, { archived: nav.archived });
 			})
 			.catch(() => {});
 		// eslint-disable-next-line react-hooks/exhaustive-deps
@@ -2728,6 +2994,7 @@ function App() {
 	useEffect(() => {
 		void api.request.setActiveContext?.({ projectId: effectiveProjectId, taskId: effectiveTaskId })?.catch?.(() => { /* best-effort */ });
 	}, [effectiveProjectId, effectiveTaskId]);
+
 
 	// Publish the sensitive ids so surfaces that only know a projectId (tmux
 	// sessions, notification payloads) can ask for the privacy verdict.
@@ -2801,7 +3068,7 @@ function App() {
 				taskTitle: string;
 				error: string;
 			};
-			toast.error(t("kanban.taskPreparationFailed", { taskTitle, error }), { taskId });
+			toast.error(t("kanban.taskPreparationFailed", { taskTitle, error: preparationFailureMessage(error, t) }), { taskId });
 		}
 		window.addEventListener("rpc:taskPreparationFailed", onTaskPreparationFailed);
 		return () => window.removeEventListener("rpc:taskPreparationFailed", onTaskPreparationFailed);
@@ -3131,6 +3398,7 @@ function App() {
 			case "changelog": return t("changelog.screenTitle");
 			case "stats": return t("stats.title");
 			case "sessions": return t("sessions.title");
+			case "library": return t("library.title");
 			case "agent-traffic": return t("traffic.label");
 			default: return "";
 		}
@@ -3163,10 +3431,14 @@ function App() {
 
 	return (
 		<div className="h-full w-full flex flex-col">
+			{/* Elsewhere this reserves the iOS status-bar inset (viewport-fit=cover); zero height on desktop. */}
+			{!mobileBrowser && <div aria-hidden className="shrink-0 bg-base" style={{ height: "env(safe-area-inset-top, 0px)" }} />}
 			{terminalImmersiveVisible ? (
-				<TerminalImmersiveChrome onExit={() => setTerminalImmersiveActive(false)} />
+				<div className={mobileBrowser ? MOBILE_BROWSER_TOP_BAND : undefined}>
+					<TerminalImmersiveChrome onExit={() => setTerminalImmersiveActive(false)} />
+				</div>
 			) : (
-					<header ref={toastClearanceRef} aria-label={t("nav.appHeader")} inert={workspaceTaskTarget ? true : undefined}>
+					<header ref={toastClearanceRef} aria-label={t("nav.appHeader")} inert={workspaceTaskTarget ? true : undefined} className={mobileBrowser ? MOBILE_BROWSER_TOP_BAND : undefined}>
 					{!isElectrobun && <AppMenuBar context={menuContext} onAction={handleMenuBarAction} />}
 					<GlobalHeader
 						route={route}
@@ -3184,6 +3456,7 @@ function App() {
 						helpDiscovered={globalSettings.helpModeDiscovered}
 						suppressHelpCallout={invitationVisible}
 						tourRunning={!!tour}
+						digitsFollowSpaces={followSpaces}
 					/>
 					{ghWarning && (
 						<GhWarningBanner
@@ -3209,7 +3482,6 @@ function App() {
 				<WorkspaceTaskOverlay
 					projectId={workspaceTaskTarget.projectId}
 					taskId={workspaceTaskTarget.taskId}
-					dockArtifact={artifactDockTaskId === workspaceTaskTarget.taskId}
 					tasks={workspaceTaskTarget.tasks}
 					projects={state.projects}
 					dispatch={workspaceDispatch}
@@ -3285,6 +3557,10 @@ function App() {
 							hasProject: Boolean(effectiveProjectId),
 							hasTask: Boolean(effectiveTaskId),
 							isVirtual: state.projects.find((p) => p.id === effectiveProjectId)?.kind === "virtual",
+						gitless: (() => {
+							const project = state.projects.find((p) => p.id === effectiveProjectId);
+							return !!project && !hasGitWorkflow(project);
+						})(),
 						remote: isRemote(),
 						androidApp: isAndroidAppHost(),
 					}}
@@ -3357,6 +3633,8 @@ function App() {
 					globalSettings={globalSettings}
 					dispatch={dispatch}
 					onClose={() => setLaunchModal(null)}
+					mode={launchModal.mode}
+					initialStartAfter={launchModal.startAfter}
 					onGlobalSettingsChange={setGlobalSettings}
 				/>
 			)}
@@ -3382,7 +3660,7 @@ function App() {
 									const transition = pendingNavigation;
 									navigationGuardRef.current = null;
 									setPendingNavigation(null);
-									if (transition.kind === "route") commitNavigation(transition.route);
+									if (transition.kind === "route") commitNavigation(transition.route, transition.options);
 									else dismissWorkspaceTask();
 								}}
 								className="px-4 py-2 text-sm rounded-lg text-danger hover:bg-danger/10 transition-colors"
@@ -3397,7 +3675,7 @@ function App() {
 									}
 									navigationGuardRef.current = null;
 									setPendingNavigation(null);
-									if (transition.kind === "route") commitNavigation(transition.route);
+									if (transition.kind === "route") commitNavigation(transition.route, transition.options);
 									else dismissWorkspaceTask();
 								}}
 								className="px-4 py-2 text-sm rounded-lg bg-accent-fill text-white hover:bg-accent-fill-hover transition-colors"
@@ -3471,7 +3749,7 @@ function App() {
 								}}
 								disabled={qrConsumed || tunnelUrlPending || remoteUrlCopyState === "copying"}
 								aria-label={t(remoteCopyLabel)}
-								className={`inline-flex min-w-[7.25rem] items-center justify-center gap-1.5 px-4 py-2 text-sm rounded-lg transition-[background-color,color,transform] active:scale-[0.98] ${qrConsumed || tunnelUrlPending ? "bg-elevated text-fg-3 cursor-not-allowed" : remoteUrlCopyState === "copying" ? "bg-accent/80 text-white cursor-wait" : remoteUrlCopyState === "copied" ? "bg-success-fill text-white hover:bg-success-fill-hover" : "bg-accent-fill text-white hover:bg-accent-fill-hover"}`}
+								className={`inline-flex min-w-[7.25rem] items-center justify-center gap-1.5 px-4 py-2 text-sm rounded-lg transition-[background-color,color,transform] active:scale-[0.98] ${qrConsumed || tunnelUrlPending ? "bg-elevated text-fg-3 cursor-not-allowed" : remoteUrlCopyState === "copying" ? "bg-accent-fill text-white cursor-wait" : remoteUrlCopyState === "copied" ? "bg-success-fill text-white hover:bg-success-fill-hover" : "bg-accent-fill text-white hover:bg-accent-fill-hover"}`}
 							>
 								{remoteUrlCopyState === "copying" && (
 									<svg
@@ -3809,30 +4087,6 @@ function App() {
 				onTabChange={(tab) => setShortcutsModal((s) => ({ ...s, tab }))}
 				onClose={() => setShortcutsModal((s) => ({ ...s, open: false }))}
 			/>
-			<ConfirmHost onBusyChange={setConfirmBusy} />
-			{!confirmBusy && pendingAgentRequest && ("env" in pendingAgentRequest ? (
-				<SecretRequestModal key={pendingAgentRequest.requestId} request={pendingAgentRequest}
-					onDone={() => setAgentRequests((queue) => queue.filter((request) => request.requestId !== pendingAgentRequest.requestId))} />
-			) : (
-				<AgentLaunchRequestModal
-					key={pendingAgentRequest.requestId}
-					request={pendingAgentRequest}
-					onRespond={(approved, launch) => respondToLaunchRequest(pendingAgentRequest, approved, launch)}
-				/>
-			))}
-			{artifactViewer && (
-				<TaskArtifactViewer
-					taskId={artifactViewer.taskId}
-					projectId={artifactViewer.projectId}
-					task={findViewerTask(artifactViewer.taskId)}
-					taskStatus={artifactViewer.taskStatus}
-					live={state.currentProjectTasks.find((candidate) => candidate.id === artifactViewer.taskId)?.liveArtifact ?? artifactViewer.live}
-					artifacts={artifactViewer.artifacts}
-					initialIndex={artifactViewer.index}
-					offscreen={artifactOffscreen}
-					onClose={closeArtifactViewer}
-				/>
-			)}
 			{imageViewer && (
 				<TaskImageViewer
 					taskId={imageViewer.taskId}
@@ -3841,7 +4095,7 @@ function App() {
 					images={imageViewer.images}
 					initialIndex={imageViewer.index}
 					newIds={imageViewer.newIds}
-					onClose={() => setImageViewer(null)}
+					onClose={closeImageViewer}
 				/>
 			)}
 			{aboutVersion && (
@@ -3860,6 +4114,24 @@ function App() {
 			)}
 			</>
 			)}
+			{launchLocationIssue && <LaunchLocationGate issue={launchLocationIssue} />}
+			{/* Task panels outlive immersive fullscreen: there they wait parked, still mounted. */}
+			<TaskPanelInstances tasks={workspaceTaskTarget ? [...workspaceTaskTarget.tasks, ...state.currentProjectTasks] : state.currentProjectTasks} />
+			{/* Agents block on these answers, and confirm() declines when no host is
+			    mounted — so the hosts stay up in immersive fullscreen too. */}
+			<ConfirmHost onBusyChange={setConfirmBusy} />
+			<AutoHibernateSuggestions minutes={globalSettings.autoHibernateMinutes} blocked={!settingsLoaded || confirmBusy || !!pendingAgentRequest} />
+			<CompletionOfferDialogHost ready={settingsLoaded} />
+			{!confirmBusy && pendingAgentRequest && ("env" in pendingAgentRequest ? (
+				<SecretRequestModal key={pendingAgentRequest.requestId} request={pendingAgentRequest}
+					onDone={() => setAgentRequests((queue) => queue.filter((request) => request.requestId !== pendingAgentRequest.requestId))} />
+			) : (
+				<AgentLaunchRequestModal
+					key={pendingAgentRequest.requestId}
+					request={pendingAgentRequest}
+					onRespond={(approved, launch) => respondToLaunchRequest(pendingAgentRequest, approved, launch)}
+				/>
+			))}
 			{/* File preview opens from Cmd/Ctrl+Click in ANY terminal, including the
 			    immersive fullscreen one, so it lives outside the chrome conditional. */}
 			{filePreview && (
@@ -3898,8 +4170,7 @@ function App() {
 				navigate={workspaceTaskTarget ? navigateFromWorkspace : navigate}
 				dispatch={workspaceTaskTarget ? workspaceDispatch : dispatch}
 				navigationGuardRef={navigationGuardRef}
-					presentation="immersive"
-					dockArtifact={artifactDockTaskId === taskId}
+					immersive
 				isTerminalFullscreen
 				onToggleTerminalFullscreen={toggleTerminalImmersive}
 				skipCopyModeReset={skipTerminalCopyReset}
@@ -3921,12 +4192,16 @@ function App() {
 						taskPorts={state.taskPorts}
 						taskDevServers={state.taskDevServers}
 						taskResourceUsage={state.taskResourceUsage}
-							onOpenAddProject={() => setShowAddProjectModal(true)}
+						onOpenAddProject={(spaceIds) => {
+							setAddProjectSpaceIds(spaceIds ?? []);
+							setShowAddProjectModal(true);
+						}}
 							onOpenCreateTask={(projectId) => openCreateTaskModal(projectId)}
 							onOpenWorkspaceTask={openWorkspaceTask}
 							workspaceBoardRequest={workspaceBoardRequest}
 							headerSlot={dashboardHeaderSlot}
 							headerDisabled={!!workspaceTaskTarget}
+						digitsFollowSpaces={followSpaces}
 					/>
 				);
 			case "project":
@@ -3936,6 +4211,7 @@ function App() {
 						spaceId={route.spaceId}
 						projects={state.projects}
 						tasks={state.currentProjectTasks}
+						taskSnapshots={state.taskSnapshots}
 						dispatch={dispatch}
 						route={state.route}
 						navigate={navigate}
@@ -3947,7 +4223,6 @@ function App() {
 						activeTaskId={route.activeTaskId}
 						taskView={route.taskView}
 						navigationGuardRef={navigationGuardRef}
-						dockArtifact={artifactDockTaskId !== null && artifactDockTaskId === route.activeTaskId}
 						isTerminalFullscreen={terminalImmersiveVisible}
 						onToggleTerminalFullscreen={toggleTerminalImmersive}
 						skipCopyModeReset={skipTerminalCopyReset}
@@ -3964,6 +4239,7 @@ function App() {
 							projectPath={proj.path}
 							projectName={proj.name}
 							onBack={() => navigate({ screen: "project", projectId: route.projectId })}
+							onEditFolders={() => navigate({ screen: "project-settings", projectId: route.projectId, tab: "project" })}
 						/>
 					</div>
 				) : null;
@@ -3979,7 +4255,6 @@ function App() {
 						navigate={navigate}
 						dispatch={dispatch}
 						navigationGuardRef={navigationGuardRef}
-						dockArtifact={artifactDockTaskId !== null && artifactDockTaskId === route.taskId}
 						isTerminalFullscreen={terminalImmersiveVisible}
 						onToggleTerminalFullscreen={toggleTerminalImmersive}
 						skipCopyModeReset={skipTerminalCopyReset}
@@ -4003,28 +4278,37 @@ function App() {
 				return <GlobalSettings section={route.section} anchor={route.anchor} preset={route.preset} />;
 			case "changelog":
 				return (
-					<Changelog
-						navigate={navigate}
-						goBack={() => dispatch({ type: "goBack" })}
-						canGoBack={state.historyIndex > 0}
+					<DestinationBody
+						destination="changelog"
+						props={{ navigate, goBack: () => dispatch({ type: "goBack" }), canGoBack: state.historyIndex > 0 }}
 					/>
 				);
 			case "stats":
 				return (
-					<ProductivityStatsView
-						navigate={navigate}
-						goBack={() => dispatch({ type: "goBack" })}
-						canGoBack={state.historyIndex > 0}
+					<DestinationBody
+						destination="stats"
+						props={{ navigate, goBack: () => dispatch({ type: "goBack" }), canGoBack: state.historyIndex > 0 }}
 					/>
 				);
 			case "sessions":
 				return (
-					<SessionsScreen
+					<DestinationBody
 						// A new entry is a new scope: remount so the old scope state does not survive it.
 						key={route.scopeProjectId ?? "all"}
-						projectId={route.scopeProjectId ?? null}
-						projectName={state.projects.find((p) => p.id === route.scopeProjectId)?.name ?? null}
-						onOpenTask={openTaskFromNotification}
+						destination="sessions"
+						props={{
+							projectId: route.scopeProjectId ?? null,
+							projectName: state.projects.find((p) => p.id === route.scopeProjectId)?.name ?? null,
+							onOpenTask: openTaskFromNotification,
+						}}
+					/>
+				);
+			case "library":
+				return (
+					<DestinationBody
+						key={route.scopeProjectId ?? "all"}
+						destination="library"
+						props={{ projectId: route.scopeProjectId ?? null, onOpenTask: openTaskFromNotification }}
 					/>
 				);
 			case "agent-traffic":
@@ -4032,14 +4316,16 @@ function App() {
 				// nothing here keeps that single frame from showing a screen the user
 				// just switched off.
 				return agentTrafficOn ? (
-					<AgentTrafficScreen
-						projectId={route.scopeProjectId ?? null}
-						focus={
-							route.focusTaskId && route.focusProjectId
-								? { taskId: route.focusTaskId, projectId: route.focusProjectId }
-								: null
-						}
-						onOpenTask={openTaskFromNotification}
+					<DestinationBody
+						destination="agent-traffic"
+						props={{
+							projectId: route.scopeProjectId ?? null,
+							focus:
+								route.focusTaskId && route.focusProjectId
+									? { taskId: route.focusTaskId, projectId: route.focusProjectId }
+									: null,
+							onOpenTask: openTaskFromNotification,
+						}}
 					/>
 				) : null;
 			case "gauge-demo":

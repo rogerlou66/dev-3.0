@@ -9,11 +9,11 @@
  * renamed build of Claude Code is Claude Code and must run through the very
  * same adapter.
  */
+import { agyAdapter } from "./agy";
 import { claudeAdapter } from "./claude";
 import { codexAdapter } from "./codex";
 import { copilotAdapter } from "./copilot";
 import { cursorAdapter } from "./cursor";
-import { antigravityAdapter } from "./antigravity";
 import { agentKey } from "./families";
 import { geminiAdapter } from "./gemini";
 import { genericAdapter } from "./generic";
@@ -30,11 +30,11 @@ const REGISTRY: Record<string, AgentAdapter> = {
 	[codexAdapter.command]: codexAdapter,
 	[copilotAdapter.command]: copilotAdapter,
 	[geminiAdapter.command]: geminiAdapter,
-	[antigravityAdapter.command]: antigravityAdapter,
 	[cursorAdapter.command]: cursorAdapter,
 	[opencodeAdapter.command]: opencodeAdapter,
 	[ompAdapter.command]: ompAdapter,
 	[piAdapter.command]: piAdapter,
+	[agyAdapter.command]: agyAdapter,
 };
 
 /** The adapter for an agent; GenericAdapter for unknown/custom commands. */

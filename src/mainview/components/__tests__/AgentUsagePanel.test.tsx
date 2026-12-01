@@ -314,6 +314,7 @@ describe("AgentUsagePanel", () => {
 							configDir: "/mnt/e/Projects/app/.claude",
 							identity: { email: "pin@corp.com", organization: null, plan: null, planLabel: null, accountId: null },
 							projectNames: ["app"],
+							accountId: null,
 						},
 					]}
 					interactive
@@ -328,6 +329,23 @@ describe("AgentUsagePanel", () => {
 		expect(system?.textContent).not.toContain("77%");
 		await userEvent.click(pinned as HTMLElement);
 		expect(setActive).not.toHaveBeenCalled();
+	});
+
+	it("shows no project row for a folder signed in to a managed account", () => {
+		render(
+			<I18nProvider>
+				<AgentUsagePanel
+					report={{ generatedAt: Date.now(), snapshots: [] }}
+					accounts={accounts()}
+					pinnedLogins={[{ configDir: "/p/app/.claude", identity: null, projectNames: ["app"], accountId: "home" }]}
+					interactive
+					onOpenSettings={() => {}}
+				/>
+			</I18nProvider>,
+		);
+		const rows = screen.getAllByRole("radio").map((r) => r.textContent ?? "");
+		expect(rows.some((text) => text.includes("Home Claude"))).toBe(true);
+		expect(rows.some((text) => text.includes("…/app/.claude"))).toBe(false);
 	});
 
 	it("still shows a reading from a dir no project pins any more, named by its dir", () => {
@@ -368,7 +386,7 @@ describe("AgentUsagePanel", () => {
 				<AgentUsagePanel
 					report={report()}
 					accounts={state}
-					pinnedLogins={[{ configDir: "/p/app/.claude", identity: null, projectNames: ["app"] }]}
+					pinnedLogins={[{ configDir: "/p/app/.claude", identity: null, projectNames: ["app"], accountId: null }]}
 					interactive
 					onOpenSettings={() => {}}
 				/>
@@ -400,7 +418,7 @@ describe("AgentUsagePanel", () => {
 						],
 					}}
 					accounts={state}
-					pinnedLogins={[{ configDir: "/p/app/.claude", identity: null, projectNames: ["app"] }]}
+					pinnedLogins={[{ configDir: "/p/app/.claude", identity: null, projectNames: ["app"], accountId: null }]}
 					interactive
 					onOpenSettings={() => {}}
 				/>
@@ -423,6 +441,7 @@ describe("AgentUsagePanel", () => {
 							configDir: "/p/app/.claude",
 							identity: { email: "pin@corp.com", organization: null, plan: null, planLabel: null, accountId: null },
 							projectNames: ["app"],
+							accountId: null,
 						},
 					]}
 					interactive
@@ -543,6 +562,17 @@ describe("AgentUsagePanel — ~/.codex beside a managed Codex account (#1964)", 
 		);
 	}
 
+	it("formats a raw Codex credits balance as a number", () => {
+		const base = defaultLoginReport();
+		const withCredits = { ...base, snapshots: [{ ...base.snapshots[0], creditsBalance: "38357.4391350000" }] };
+		render(
+			<I18nProvider>
+				<AgentUsagePanel report={withCredits} accounts={codexState({ ...dana })} interactive onOpenSettings={() => {}} />
+			</I18nProvider>,
+		);
+		expect(screen.getByText(/credits: 38,357\.44/)).toBeTruthy();
+	});
+
 	it("folds the same person's default-login reading into the managed row", () => {
 		renderCodex(codexState({ ...dana, organization: null }));
 		const radios = screen.getAllByRole("radio");
@@ -597,5 +627,126 @@ describe("AgentUsagePanel — ~/.codex beside a managed Codex account (#1964)", 
 		renderCodex(codexState({ ...dana, email: null, userId: undefined }));
 		const unmanaged = screen.getAllByRole("radio").find((r) => r.textContent?.includes("Unmanaged login"));
 		expect(unmanaged?.textContent).toContain("37% used");
+	});
+});
+
+describe("AgentUsagePanel Kimi group", () => {
+	const kimiSnap = (providerId: string, usedPercent: number) => ({
+		source: "kimi" as const,
+		providerId,
+		capturedAt: Date.now(),
+		windows: [
+			{ id: "five_hour", usedPercent, resetsAt: Date.now() + 3_600_000, windowMinutes: 300 },
+			{ id: "monthly", usedPercent: 7, resetsAt: Date.now() + 86_400_000, windowMinutes: null },
+		],
+		creditsBalance: null,
+		monthlyCredits: null,
+		planType: null,
+	});
+	const renderKimi = (over: Partial<AgentRateLimitsReport>) =>
+		render(
+			<I18nProvider>
+				<AgentUsagePanel report={{ ...report(), ...over }} accounts={accounts()} interactive onOpenSettings={() => {}} />
+			</I18nProvider>,
+		);
+
+	it("shows one row per opted-in provider, with its limits", () => {
+		const base = report();
+		renderKimi({
+			usageProviders: [
+				{ id: "k1", label: "Kimi A", source: "kimi-code" },
+				{ id: "k2", label: "Kimi B", source: "kimi-code" },
+			],
+			snapshots: [...base.snapshots, kimiSnap("k1", 64)],
+		});
+		const a = screen.getByText("Kimi A").closest(".rounded-md")!;
+		expect(a.textContent).toContain("64% used");
+		expect(a.textContent).toContain("1mo");
+		expect(screen.getByText("Kimi B").closest(".rounded-md")!.textContent).toContain("no recent data");
+	});
+
+	it("tells a keyless provider's row to add a key instead of waiting for data", () => {
+		renderKimi({ usageProviders: [{ id: "k1", label: "Kimi A", source: "kimi-code", missingKey: true }] });
+		const row = screen.getByText("Kimi A").closest(".rounded-md")!;
+		expect(row.textContent).toContain("no API key");
+		expect(row.textContent).toContain("Settings → API models");
+		expect(row.textContent).not.toContain("no recent data");
+	});
+
+	it("leaves a reading of a provider that is no longer tracked without a row", () => {
+		const base = report();
+		renderKimi({ usageProviders: [], snapshots: [...base.snapshots, kimiSnap("gone", 90)] });
+		expect(screen.queryByText("Kimi")).toBeNull();
+	});
+
+	it("never offers to make a Kimi row the default", async () => {
+		renderKimi({ usageProviders: [{ id: "k1", label: "Kimi A", source: "kimi-code" }] });
+		await userEvent.click(screen.getByText("Kimi A"));
+		expect(setActive).not.toHaveBeenCalled();
+	});
+
+	it("is a plain group of readings, not a radio group", () => {
+		renderKimi({ usageProviders: [{ id: "k1", label: "Kimi A", source: "kimi-code" }] });
+		const group = screen.getByRole("group", { name: "Kimi" });
+		expect(group.querySelector('[role="radio"], button, [aria-checked]')).toBeNull();
+		expect(group.querySelector('[aria-label*="default account"]')).toBeNull();
+		expect(screen.getAllByRole("radiogroup").map((g) => g.getAttribute("aria-label"))).not.toContain("Kimi");
+	});
+});
+
+
+describe("AgentUsagePanel Antigravity group", () => {
+	const agySnap = (accountId: string, email: string, used: number) => ({
+		source: "agy" as const,
+		accountId,
+		accountLabel: email,
+		capturedAt: Date.now(),
+		windows: [{ id: "gemini-weekly", usedPercent: used, resetsAt: Date.now() + 3 * 86_400_000, windowMinutes: 10080 }],
+		creditsBalance: null,
+		monthlyCredits: null,
+		planType: "Pro",
+	});
+	const renderAgy = (snapshots: AgentRateLimitsReport["snapshots"]) =>
+		render(
+			<I18nProvider>
+				<AgentUsagePanel report={{ ...report(), snapshots: [...report().snapshots, ...snapshots] }} accounts={accounts()} interactive onOpenSettings={() => {}} />
+			</I18nProvider>,
+		);
+
+	it("shows one read-only row per account: its email, plan, and a weekly bar", () => {
+		renderAgy([agySnap("k1", "me@example.com", 25), agySnap("k2", "other@example.com", 90)]);
+		const group = screen.getByRole("group", { name: "Antigravity" });
+		const rows = group.querySelectorAll(".rounded-md");
+		expect(rows).toHaveLength(2);
+		const mine = screen.getByText("me@example.com").closest(".rounded-md")!;
+		expect(mine.textContent).toContain("Pro");
+		expect(mine.textContent).toContain("7d");
+		expect(mine.textContent).toContain("25% used");
+		expect(group.querySelector('[role="radio"], button')).toBeNull();
+	});
+
+	it("spells all four buckets in order, the other models' ones included", () => {
+		const windows = ["gemini-5h", "gemini-weekly", "3p-5h", "3p-weekly"].map((id, i) => ({
+			id,
+			usedPercent: 10 * (i + 1),
+			resetsAt: Date.now() + 3_600_000,
+			windowMinutes: id.endsWith("5h") ? 300 : 10080,
+		}));
+		renderAgy([{ ...agySnap("k1", "me@example.com", 0), windows }]);
+		const text = screen.getByText("me@example.com").closest(".rounded-md")!.textContent!;
+		const at = ["5h", "7d", "other 5h", "other 7d"].map((label) => text.indexOf(label));
+		expect(at.every((i) => i >= 0)).toBe(true);
+		expect([...at].sort((a, b) => a - b)).toEqual(at);
+	});
+
+	it("never offers to make an Antigravity row the default", async () => {
+		renderAgy([agySnap("k1", "me@example.com", 25)]);
+		await userEvent.click(screen.getByText("me@example.com"));
+		expect(setActive).not.toHaveBeenCalled();
+	});
+
+	it("draws no group before the first reading", () => {
+		renderAgy([]);
+		expect(screen.queryByRole("group", { name: "Antigravity" })).toBeNull();
 	});
 });

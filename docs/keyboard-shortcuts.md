@@ -23,6 +23,7 @@ this page and the website all read from it.
 | Keyboard shortcuts panel | ⌘/ | Ctrl+/ |
 | Agent traffic screen (beta — Settings → System → Advanced Experience) | ⇧⌘M | Ctrl+Shift+M |
 | Play or pause the traffic replay (inside the traffic log) | Space | Space |
+| Board view: Nth view / back to the previous one (on a board) | V then 1–9 / V then V | V then 1–9 / V then V |
 | Help mode (explain this screen) | ⇧⌘/ | Ctrl+Shift+/ |
 | Open current project/worktree in an app (picker) | ⌘O | Ctrl+O |
 | Terminal immersive fullscreen | F11 / ⇧⌘F | F11 / Ctrl+Shift+F |
@@ -31,6 +32,10 @@ this page and the website all read from it.
 | Find in an HTML artifact | ⌘F | Ctrl+F |
 | Find in an open file preview | ⌘F | Ctrl+F |
 | Send a review comment to the agent (in the comment box) | ⌘Enter | Ctrl+Enter |
+| Media viewer, video: previous / next frame | , / . | , / . |
+| Media viewer, video: back / forward 15 seconds | J / L | J / L |
+| Media viewer, video: slower / faster playback | ⇧, / ⇧. | Shift+, / Shift+. |
+| Media viewer, video: comment on the current moment | C | C |
 | Split pane vertically / horizontally | ⌘D / ⇧⌘D | Ctrl+Shift+E / Ctrl+Shift+O |
 | Zoom the focused pane (toggle) | ⇧⌘Enter | Ctrl+Shift+Enter |
 | Swap pane with previous / next | ⇧⌘, / ⇧⌘. | Ctrl+Shift+, / Ctrl+Shift+. |
@@ -39,8 +44,8 @@ this page and the website all read from it.
 | Send the tmux prefix (⌃B) — rebind it to ⌘A to make ⌘A your prefix | ⌘B | Ctrl+Shift+B |
 | Back / Forward | ⌘[ / ⌘] | Ctrl+[ / Ctrl+] |
 | Previous / next live variant | ⇧⌘[ / ⇧⌘] | Ctrl+Shift+[ / Ctrl+Shift+] |
-| Switch to project 1–9 (keep view) | ⌘1–9 | Ctrl+1–9 |
-| Switch to project 1–9 (flip view) | ⇧⌘1–9 | Ctrl+Shift+1–9 |
+| Switch to project 1–9 (keep view); with Settings → Keyboard → "Number keys follow spaces" on, to space or standalone project 1–9. Pin any space or project to a key by clicking its ⌘N chip on the Dashboard. From Active Tasks or a task, opens that project's most recently used active coordinator task instead, if it has one, and its board if it has no running, visible active task | ⌘1–9 | Ctrl+1–9 |
+| Switch to project 1–9 (flip view); same setting | ⇧⌘1–9 | Ctrl+Shift+1–9 |
 | Cycle active tasks (this project / all) | ⌥Tab / ⌥⇧Tab | Ctrl+Tab / Ctrl+Shift+Tab |
 | New task | ⌘N | Ctrl+N |
 | Add project | ⌘P | Ctrl+P |

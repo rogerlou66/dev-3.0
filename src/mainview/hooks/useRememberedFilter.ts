@@ -1,7 +1,7 @@
 import { useCallback, useState } from "react";
 
-// In memory only, by design: a filter survives navigation but never an app restart,
-// so a fresh launch cannot open on a board that silently hides tasks.
+// In memory only, so a stray search word never outlives the app; the board's
+// Active | All choice is persisted separately (`useTaskVisibility`).
 const rememberedFilters = new Map<string, string>();
 
 /** Board filter key; a space board keeps its own filter apart from its anchor project. */

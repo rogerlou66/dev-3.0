@@ -1,8 +1,21 @@
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { I18nProvider } from "../../i18n";
 import ActiveTasksSidebar from "../ActiveTasksSidebar";
+import { COORDINATOR_TITLE } from "../TaskRoleBand";
 import type { CodingAgent, Project, Task } from "../../../shared/types";
+import { installTaskMenuBuiltins } from "../../task-menu/__tests__/install-builtins";
+import { installTaskMarkerBuiltins } from "../../task-markers/__tests__/install-builtins";
+import { getTaskMarkerRegistry } from "../../task-markers/registry";
+import { getAppRoot } from "../../plugins/root";
+import type { Context } from "cordis";
+
+// The menu's rows come from the taskMenu slot; every test starts on a fresh root with its built-ins,
+// and the identity glyphs from the taskMarkers slot.
+beforeEach(async () => {
+	await installTaskMenuBuiltins();
+	await installTaskMarkerBuiltins();
+});
 
 const terminalPreview = vi.hoisted(() => ({
 	close: vi.fn(),
@@ -24,6 +37,20 @@ const terminalPreview = vi.hoisted(() => ({
 vi.mock("../../hooks/useTerminalPreview", () => ({
 	useTerminalPreview: () => terminalPreview,
 }));
+
+// Counts row renders: every ActiveTaskRow renders exactly one PriorityBadge.
+const priorityBadgeRenders = vi.hoisted(() => ({ count: 0 }));
+vi.mock("../PriorityBadge", async (importOriginal) => {
+	const actual = await importOriginal<typeof import("../PriorityBadge")>();
+	const Real = actual.default;
+	return {
+		...actual,
+		default: (props: React.ComponentProps<typeof Real>) => {
+			priorityBadgeRenders.count++;
+			return <Real {...props} />;
+		},
+	};
+});
 
 vi.mock("../../utils/confirmTaskCompletion", () => ({
 	confirmTaskCompletion: vi.fn(() => Promise.resolve(false)),
@@ -332,6 +359,22 @@ function makeTask(overrides?: Partial<Task>): Task {
 			expect(screen.getByText("Dead session")).toBeInTheDocument();
 		});
 
+		it("treats a task whose agent exited like a disconnected one: out by default, back with the eye", async () => {
+			const user = userEvent.setup();
+			renderTasks([
+				makeTask({ id: "live", title: "Live task", groupId: null, variantIndex: null }),
+				makeTask({
+					id: "exited", title: "Shell only", groupId: null, variantIndex: null,
+					runtimeState: { runtime: "running", updatedAt: 1 }, agentExitedAt: "2026-11-13T10:00:00.000Z",
+				}),
+			]);
+
+			expect(screen.queryByText("Shell only")).not.toBeInTheDocument();
+			await user.click(screen.getByTestId("sidebar-show-hidden"));
+			expect(screen.getByText("Shell only")).toBeInTheDocument();
+			expect(screen.getByTestId("sidebar-no-agent-badge")).toHaveAttribute("title", expect.stringContaining("terminal now runs only a shell"));
+		});
+
 		it("counts hidden and hibernated tasks apart on the eye", async () => {
 			renderTasks([
 				makeTask({ id: "live", title: "Live task", groupId: null, variantIndex: null }),
@@ -343,7 +386,7 @@ function makeTask(overrides?: Partial<Task>): Task {
 			]);
 
 			fireEvent.mouseEnter(screen.getByTestId("sidebar-show-hidden"));
-			expect(await screen.findByText("2 hidden tasks · 2 hibernated or disconnected tasks")).toBeInTheDocument();
+			expect(await screen.findByText("2 hidden tasks · 2 hibernated or no-agent tasks")).toBeInTheDocument();
 		});
 
 		it("flags a hibernated task that waits on the user and says when everything is out", () => {
@@ -386,7 +429,7 @@ function makeTask(overrides?: Partial<Task>): Task {
 			await user.click(rail("sleep").getByRole("button", { name: "Cancel task" }));
 
 			expect(vi.mocked(confirmTaskCompletion)).toHaveBeenCalledWith(
-				expect.objectContaining({ id: "sleep" }), expect.anything(), "cancelled", expect.anything(), expect.anything(), { alwaysConfirm: true },
+				expect.objectContaining({ id: "sleep" }), expect.anything(), "cancelled", expect.anything(), expect.anything(), expect.objectContaining({ alwaysConfirm: true, anchor: expect.any(HTMLElement) }),
 			);
 			expect(vi.mocked(api.request.moveTask)).not.toHaveBeenCalled();
 			expect(view.container.querySelector('[data-task-id="sleep"]')).not.toBeNull();
@@ -458,7 +501,8 @@ function makeTask(overrides?: Partial<Task>): Task {
 			</I18nProvider>,
 		);
 
-		expect(screen.getByTestId("sidebar-disconnected-badge")).toHaveTextContent(/disconnected/i);
+		expect(screen.getByTestId("sidebar-no-agent-badge")).toHaveTextContent("No agent");
+		expect(screen.getByTestId("sidebar-no-agent-badge")).toHaveAttribute("title", expect.stringContaining("did not survive the last shutdown"));
 		const live = screen.getByText("Live session");
 		const dead = screen.getByText("Dead session");
 		expect(live.compareDocumentPosition(dead) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
@@ -753,6 +797,78 @@ function makeTask(overrides?: Partial<Task>): Task {
 		});
 	});
 
+	it("drops a deleted task from the global list, but keeps one moved to another project", async () => {
+		const user = userEvent.setup();
+		const { api } = await import("../../rpc");
+		const deleted = makeTask({ id: "t-del", seq: 801, title: "Doomed task", description: "Doomed task" });
+		const moved = makeTask({ id: "t-mov", seq: 802, title: "Moving task", description: "Moving task" });
+		(api.request.getAllProjectTasks as ReturnType<typeof vi.fn>).mockResolvedValue([
+			{ projectId: "p1", tasks: [makeTask(), deleted, moved] },
+		]);
+		render(
+			<I18nProvider>
+				<ActiveTasksSidebar
+					project={project}
+					tasks={[makeTask()]}
+					allProjects={[project]}
+					activeTaskId="t1"
+					dispatch={vi.fn()}
+					navigate={vi.fn()}
+					agents={[claudeAgent]}
+					bellCounts={new Map()}
+					taskPorts={new Map()}
+				/>
+			</I18nProvider>,
+		);
+		await user.click(screen.getByTestId("sidebar-scope-global"));
+		await waitFor(() => expect(screen.getByText("Doomed task")).toBeInTheDocument());
+
+		act(() => {
+			window.dispatchEvent(new CustomEvent("rpc:taskRemoved", { detail: { projectId: "p1", taskId: "t-del" } }));
+			// A move re-homes the row first, then removes it from the source project.
+			window.dispatchEvent(new CustomEvent("rpc:taskUpdated", { detail: { projectId: "p2", task: { ...moved, projectId: "p2" } } }));
+			window.dispatchEvent(new CustomEvent("rpc:taskRemoved", { detail: { projectId: "p1", taskId: "t-mov" } }));
+		});
+
+		expect(screen.queryByText("Doomed task")).not.toBeInTheDocument();
+		expect(screen.getByText("Moving task")).toBeInTheDocument();
+	});
+
+	it("keeps a task removed while the global list was loading out of that list", async () => {
+		const user = userEvent.setup();
+		const { api } = await import("../../rpc");
+		const deleted = makeTask({ id: "t-race", seq: 803, title: "Racing task", description: "Racing task" });
+		let resolve!: (value: { projectId: string; tasks: Task[] }[]) => void;
+		(api.request.getAllProjectTasks as ReturnType<typeof vi.fn>).mockImplementation(
+			() => new Promise((r) => { resolve = r; }),
+		);
+		render(
+			<I18nProvider>
+				<ActiveTasksSidebar
+					project={project}
+					tasks={[makeTask()]}
+					allProjects={[project]}
+					activeTaskId="t1"
+					dispatch={vi.fn()}
+					navigate={vi.fn()}
+					agents={[claudeAgent]}
+					bellCounts={new Map()}
+					taskPorts={new Map()}
+				/>
+			</I18nProvider>,
+		);
+		await user.click(screen.getByTestId("sidebar-scope-global"));
+
+		act(() => {
+			window.dispatchEvent(new CustomEvent("rpc:taskRemoved", { detail: { projectId: "p1", taskId: "t-race" } }));
+		});
+		await act(async () => resolve([{ projectId: "p1", tasks: [makeTask(), deleted] }]));
+
+		await waitFor(() => expect(screen.getByText("Привет! как сам?")).toBeInTheDocument());
+		expect(screen.queryByText("Racing task")).not.toBeInTheDocument();
+		(api.request.getAllProjectTasks as ReturnType<typeof vi.fn>).mockImplementation(() => Promise.resolve([]));
+	});
+
 	it("falls back to the project scope when localStorage holds the removed attention value", () => {
 		localStorage.setItem("dev3-sidebar-scope", "attention");
 		render(
@@ -962,14 +1078,15 @@ function makeTask(overrides?: Partial<Task>): Task {
 		expect(screen.queryByTestId("sidebar-hide")).not.toBeInTheDocument();
 	});
 
-	it("shows a compact status-age badge with a descriptive tooltip", async () => {
+	it("shows the creation and last-status-change stamps with descriptive tooltips", async () => {
 		const user = userEvent.setup();
+		const createdAt = new Date(Date.now() - 3 * 86_400_000).toISOString();
 		const movedAt = new Date(Date.now() - 5 * 60_000).toISOString();
 		render(
 			<I18nProvider>
 				<ActiveTasksSidebar
 					project={project}
-					tasks={[makeTask({ movedAt })]}
+					tasks={[makeTask({ createdAt, movedAt })]}
 					activeTaskId="t1"
 					dispatch={vi.fn()}
 					navigate={vi.fn()}
@@ -980,20 +1097,88 @@ function makeTask(overrides?: Partial<Task>): Task {
 			</I18nProvider>,
 		);
 
-		const badge = screen.getByTestId("sidebar-status-age-t1");
-		expect(badge).toHaveTextContent("5m");
-		await user.hover(badge);
+		expect(screen.getByTestId("sidebar-age-t1-created")).toHaveTextContent("3d");
+		const activity = screen.getByTestId("sidebar-age-t1-activity");
+		expect(activity).toHaveTextContent("5m");
+		expect(activity).toHaveAttribute("data-freshness", "live");
+		await user.hover(activity);
 		const tooltip = await screen.findByRole("tooltip");
 		expect(tooltip).toHaveTextContent("Status changed");
 		expect(tooltip).toHaveTextContent("5m ago");
 	});
 
-	it("omits the status-age badge when movedAt is absent", () => {
+	it("ticks the seconds stamp every second without re-rendering any row", async () => {
+		vi.useFakeTimers({ shouldAdvanceTime: false, toFake: ["setInterval", "clearInterval", "Date"] });
+		try {
+			const day = 86_400_000;
+			const tasks = Array.from({ length: 10 }, (_, i) => makeTask({
+				id: `t${i + 1}`, seq: i + 1, groupId: null, variantIndex: null,
+				createdAt: new Date(Date.now() - 3 * day).toISOString(),
+				movedAt: new Date(Date.now() - (i === 0 ? 5_000 : 2 * day)).toISOString(),
+			}));
+			render(
+				<I18nProvider>
+					<ActiveTasksSidebar project={project} tasks={tasks} dispatch={vi.fn()}
+						navigate={vi.fn()} agents={[claudeAgent]} bellCounts={new Map()} taskPorts={new Map()} />
+				</I18nProvider>,
+			);
+			await act(async () => {});
+			expect(screen.getByTestId("sidebar-age-t1-activity")).toHaveTextContent("5s");
+
+			priorityBadgeRenders.count = 0;
+			await act(async () => { vi.advanceTimersByTime(3_000); });
+
+			expect(screen.getByTestId("sidebar-age-t1-activity")).toHaveTextContent("8s");
+			// A row-level clock re-renders all 10 rows on each of the 3 ticks.
+			expect(priorityBadgeRenders.count).toBe(0);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("re-renders only the renamed row, including next to labelled rows and variants", async () => {
+		const labelled = { ...project, labels: [{ id: "l1", name: "Bug", color: "#f00" }] };
+		const tasks = Array.from({ length: 10 }, (_, i) => makeTask({ id: `t${i + 1}`, seq: i + 1, title: `task ${i + 1}`, groupId: null, variantIndex: null, labelIds: i < 3 ? ["l1"] : [] }));
+		Object.assign(tasks[4], { seq: 5, groupId: "g5", variantIndex: 1 });
+		Object.assign(tasks[5], { seq: 5, groupId: "g5", variantIndex: 2 });
+		const props = { project: labelled, dispatch: vi.fn(), navigate: vi.fn(), agents: [claudeAgent], bellCounts: new Map<string, number>(), taskPorts: new Map() };
+		const { rerender } = render(<I18nProvider><ActiveTasksSidebar {...props} tasks={tasks} /></I18nProvider>);
+		await act(async () => {});
+		expect(screen.getAllByText("Bug")).toHaveLength(3);
+		expect(screen.getByTestId("variant-indicator-t5")).toBeInTheDocument();
+
+		priorityBadgeRenders.count = 0;
+		rerender(<I18nProvider><ActiveTasksSidebar {...props} tasks={tasks.map((task) => (task.id === "t8" ? { ...task, title: "renamed" } : task))} /></I18nProvider>);
+		await act(async () => {});
+
+		expect(screen.getByText("renamed")).toBeInTheDocument();
+		// Inline per-row handlers, a fresh labels array or a rebuilt variant group re-render every row.
+		expect(priorityBadgeRenders.count).toBe(1);
+	});
+
+	it("re-renders a variant's sibling row when it changes, so its dot follows", async () => {
+		const tasks = Array.from({ length: 6 }, (_, i) => makeTask({ id: `t${i + 1}`, seq: i + 1, title: `task ${i + 1}`, groupId: null, variantIndex: null }));
+		Object.assign(tasks[4], { seq: 5, groupId: "g5", variantIndex: 1 });
+		Object.assign(tasks[5], { seq: 5, groupId: "g5", variantIndex: 2 });
+		const props = { project, dispatch: vi.fn(), navigate: vi.fn(), agents: [claudeAgent], bellCounts: new Map<string, number>(), taskPorts: new Map() };
+		const { rerender } = render(<I18nProvider><ActiveTasksSidebar {...props} tasks={tasks} /></I18nProvider>);
+		await act(async () => {});
+		const siblingDot = () => screen.getByTestId("variant-indicator-t5-dot-t6").style.background;
+		const before = siblingDot();
+
+		rerender(<I18nProvider><ActiveTasksSidebar {...props} tasks={tasks.map((task) => (task.id === "t6" ? { ...task, status: "user-questions" } : task))} /></I18nProvider>);
+		await act(async () => {});
+
+		expect(siblingDot()).not.toBe(before);
+	});
+
+	it("falls back to the creation time when the task never changed status", () => {
+		const createdAt = new Date(Date.now() - 3 * 86_400_000).toISOString();
 		render(
 			<I18nProvider>
 				<ActiveTasksSidebar
 					project={project}
-					tasks={[makeTask({ movedAt: undefined })]}
+					tasks={[makeTask({ createdAt, movedAt: undefined })]}
 					activeTaskId="t1"
 					dispatch={vi.fn()}
 					navigate={vi.fn()}
@@ -1004,7 +1189,10 @@ function makeTask(overrides?: Partial<Task>): Task {
 			</I18nProvider>,
 		);
 
-		expect(screen.queryByTestId("sidebar-status-age-t1")).not.toBeInTheDocument();
+		const activity = screen.getByTestId("sidebar-age-t1-activity");
+		expect(activity).toHaveTextContent("3d");
+		expect(activity).toHaveAttribute("data-freshness", "stale");
+		expect(activity).toHaveTextContent("In this column since it was created");
 	});
 
 	it("groups custom-column tasks under their own column, not their underlying status", () => {
@@ -1231,6 +1419,35 @@ function makeTask(overrides?: Partial<Task>): Task {
 		// The Your Review token now filters the list to the review task only.
 		expect(screen.getByText("Beta task")).toBeInTheDocument();
 		expect(screen.queryByText("Alpha task")).not.toBeInTheDocument();
+	});
+
+	it("offers statuses with no tasks, and only the custom columns of projects in scope", async () => {
+		const user = userEvent.setup();
+		const other: Project = {
+			...project,
+			id: "other-project",
+			name: "Other",
+			customColumns: [{ id: "col-else", name: "Elsewhere", color: "#abcdef", llmInstruction: "" }],
+		};
+		render(
+			<I18nProvider>
+				<ActiveTasksSidebar
+					project={project}
+					allProjects={[project, other]}
+					tasks={[makeTask({ id: "a", title: "Alpha task", description: "Alpha", status: "in-progress", groupId: null as unknown as string, variantIndex: null })]}
+					activeTaskId="none"
+					dispatch={vi.fn()}
+					navigate={vi.fn()}
+					agents={[claudeAgent]}
+					bellCounts={new Map()}
+					taskPorts={new Map()}
+				/>
+			</I18nProvider>,
+		);
+
+		await user.click(screen.getByTestId("filter-funnel-button"));
+		expect(screen.getByRole("checkbox", { name: "Has Questions" })).toBeInTheDocument();
+		expect(screen.queryByRole("checkbox", { name: "Elsewhere" })).not.toBeInTheDocument();
 	});
 
 	it("keeps an unchecked custom column's tasks out of a built-in status selection (#1804)", async () => {
@@ -1531,6 +1748,28 @@ describe("ActiveTasksSidebar — native terminal backend mark", () => {
 		expect(
 			screen.getByRole("button", { name: "Привет! как сам? — Native terminal backend" }),
 		).toBeInTheDocument();
+	});
+
+	it("keeps the row and its other markers when one marker's label throws", async () => {
+		const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+		getAppRoot().plugin({
+			name: "bad-label-marker",
+			inject: ["taskMarkers"],
+			apply(ctx: Context) {
+				ctx.taskMarkers.register({
+					id: "builtin:bad-label",
+					when: () => true,
+					label: () => { throw new Error("boom"); },
+					component: () => <span data-testid="bad-label-glyph" />,
+				});
+			},
+		});
+		await waitFor(() => expect(getTaskMarkerRegistry().get("builtin:bad-label")).toBeTruthy());
+		renderSidebar(makeTask({ terminalBackend: "native" }));
+		expect(screen.getByRole("button", { name: "Привет! как сам? — Native terminal backend" })).toBeInTheDocument();
+		expect(screen.getByTestId("sidebar-native-backend-t1")).toBeInTheDocument();
+		expect(screen.queryByTestId("bad-label-glyph")).toBeNull();
+		errors.mockRestore();
 	});
 
 	it("stays quiet for an explicit tmux task and for a legacy unmarked one", () => {
@@ -2144,7 +2383,7 @@ describe("ActiveTasksSidebar — revealing the selected task", () => {
 });
 
 describe("ActiveTasksSidebar — row context menu", () => {
-	function renderRow(task: Task = makeTask()) {
+	function renderRow(task: Task = makeTask(), navigate = vi.fn()) {
 		return render(
 			<I18nProvider>
 				<ActiveTasksSidebar
@@ -2152,7 +2391,7 @@ describe("ActiveTasksSidebar — row context menu", () => {
 					tasks={[task]}
 					activeTaskId="t1"
 					dispatch={vi.fn()}
-					navigate={vi.fn()}
+					navigate={navigate}
 					agents={[claudeAgent]}
 					bellCounts={new Map()}
 					taskPorts={new Map()}
@@ -2168,6 +2407,19 @@ describe("ActiveTasksSidebar — row context menu", () => {
 		expect(await screen.findByTestId("sidebar-task-menu-t1")).toBeInTheDocument();
 		expect(screen.getByTestId("task-menu-labels")).toBeInTheDocument();
 		expect(terminalPreview.close).toHaveBeenCalled();
+	});
+
+	it("opens only the menu on a macOS Ctrl+click, not the task", async () => {
+		const platform = vi.spyOn(navigator, "platform", "get").mockReturnValue("MacIntel");
+		onTestFinished(() => platform.mockRestore());
+		const navigate = vi.fn();
+		renderRow(makeTask(), navigate);
+		const row = screen.getByTestId("sidebar-identity-t1");
+		fireEvent.contextMenu(row, { clientX: 30, clientY: 40, ctrlKey: true });
+		fireEvent.click(row, { ctrlKey: true });
+
+		expect(await screen.findByTestId("sidebar-task-menu-t1")).toBeInTheDocument();
+		expect(navigate).not.toHaveBeenCalled();
 	});
 
 	it("opens the same menu from the keyboard (Shift+F10)", async () => {
@@ -2225,4 +2477,79 @@ describe("ActiveTasksSidebar port badges", () => {
 		expect(within(screen.getByTestId("sidebar-ports-t1")).getAllByRole("button")).toHaveLength(3);
 		expect(screen.queryByTestId("sidebar-ports-t1-toggle")).not.toBeInTheDocument();
 	});
+
+	it("renders the coordinators group on top without a header row", () => {
+		render(
+			<I18nProvider>
+				<ActiveTasksSidebar project={project} tasks={[makeTask({ id: "plain", title: "Plain task", groupId: null, variantIndex: null }), makeTask({ id: "coord", title: "Coordinate", taskType: "coordinator", groupId: null, variantIndex: null })]}
+					dispatch={vi.fn()} navigate={vi.fn()} agents={[claudeAgent]}
+					bellCounts={new Map<string, number>()} taskPorts={new Map<string, never[]>()} />
+			</I18nProvider>,
+		);
+
+		const tiers = document.querySelectorAll("[data-sidebar-tier]");
+		expect(tiers).toHaveLength(2);
+		expect(tiers[0].querySelector('[data-task-id="coord"]')).not.toBeNull();
+		expect(tiers[0].querySelector("[data-sidebar-tier-header]")).toBeNull();
+		expect(tiers[1].querySelector("[data-sidebar-tier-header]")).not.toBeNull();
+	});
+
+	it("marks a coordinator row with a filled role chip and names the role, leaving an ordinary row plain", () => {
+		render(
+			<I18nProvider>
+				<ActiveTasksSidebar project={project} tasks={[makeTask({ id: "coord", title: "Coordinate", taskType: "coordinator", groupId: null, variantIndex: null }), makeTask({ id: "plain", title: "Plain task", groupId: null, variantIndex: null })]}
+					dispatch={vi.fn()} navigate={vi.fn()} agents={[claudeAgent]}
+					bellCounts={new Map<string, number>()} taskPorts={new Map<string, never[]>()} />
+			</I18nProvider>,
+		);
+
+		const chips = screen.getAllByTestId("sidebar-coordinator-badge");
+		expect(chips).toHaveLength(1);
+		expect(chips[0].className).toContain("bg-accent-fill");
+		expect(chips[0].className).toContain("text-white");
+		expect(screen.getByRole("button", { name: /^Coordinate — Coordinator/ })).toContainElement(chips[0]);
+		expect(screen.getByRole("button", { name: /^Plain task/ }).getAttribute("aria-label")).not.toMatch(/Coordinator/);
+	});
+
+	it("paints only a coordinator's title in the accent ink, with no filled bar; board cleanup and ordinary rows stay neutral", () => {
+		render(
+			<I18nProvider>
+				<ActiveTasksSidebar project={project} tasks={[
+					makeTask({ id: "coord", title: "Coordinate", taskType: "coordinator", groupId: null, variantIndex: null }),
+					makeTask({ id: "cleanup", title: "Tidy board", taskType: "board-cleanup", groupId: null, variantIndex: null }),
+					makeTask({ id: "plain", title: "Plain task", groupId: null, variantIndex: null }),
+				]}
+					dispatch={vi.fn()} navigate={vi.fn()} agents={[claudeAgent]}
+					bellCounts={new Map<string, number>()} taskPorts={new Map<string, never[]>()} />
+			</I18nProvider>,
+		);
+
+		const coordTitle = screen.getByTestId("sidebar-task-title-coord");
+		expect(coordTitle.className).toContain(COORDINATOR_TITLE);
+		expect(coordTitle.className).not.toContain("bg-accent-fill");
+		expect(coordTitle.querySelector("[data-testid='sidebar-coordinator-badge']")).toBeNull();
+		for (const id of ["cleanup", "plain"]) {
+			expect(screen.getByTestId(`sidebar-task-title-${id}`).className).not.toContain(COORDINATOR_TITLE);
+		}
+	});
+
+	it("drops the hide-from-sidebar eye from a coordinator row; board cleanup and ordinary rows keep it", () => {
+		render(
+			<I18nProvider>
+				<ActiveTasksSidebar project={project} tasks={[
+					makeTask({ id: "coord", title: "Coordinate", taskType: "coordinator", groupId: null, variantIndex: null }),
+					makeTask({ id: "cleanup", title: "Tidy board", taskType: "board-cleanup", groupId: null, variantIndex: null }),
+					makeTask({ id: "plain", title: "Plain task", groupId: null, variantIndex: null }),
+				]}
+					dispatch={vi.fn()} navigate={vi.fn()} agents={[claudeAgent]}
+					bellCounts={new Map<string, number>()} taskPorts={new Map<string, never[]>()} />
+			</I18nProvider>,
+		);
+
+		expect(screen.queryByTestId("sidebar-task-hidden-toggle-coord")).not.toBeInTheDocument();
+		for (const id of ["cleanup", "plain"]) {
+			expect(screen.getByTestId(`sidebar-task-hidden-toggle-${id}`)).toBeInTheDocument();
+		}
+	});
+
 });

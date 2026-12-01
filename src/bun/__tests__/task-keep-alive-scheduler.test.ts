@@ -16,6 +16,9 @@ const H = vi.hoisted(() => ({
 }));
 
 vi.mock("../data", () => ({
+	loadProjects: vi.fn(async () => [{ id: "proj-1" }]),
+	loadVirtualProjects: vi.fn(async () => []),
+	loadTasks: vi.fn(async () => [H.task]),
 	updateTaskWith: vi.fn(async (_p: unknown, _id: unknown, mutator: (t: Task) => { updates: Partial<Task>; result: unknown }) => {
 		const { updates } = await mutator(H.task);
 		if (updates.keepAlive !== undefined) {
@@ -28,8 +31,9 @@ vi.mock("../data", () => ({
 vi.mock("../rpc-handlers/tmux-pty", () => ({
 	resumeTaskSession: vi.fn(async () => ({ kind: "resumed", url: "ws://x", result: {} })),
 	taskTerminalAlive: vi.fn(async () => true),
-	tearDownTaskTerminal: vi.fn(async () => {}),
-	ResumeUnavailableError: class ResumeUnavailableError extends Error {},
+	ResumeUnavailableError: class ResumeUnavailableError extends Error {
+		constructor(readonly reason: string, message?: string) { super(message); }
+	},
 }));
 // Liveness is the agent PROCESS, not the tmux session — mock it at that seam so a
 // test cannot pass by treating "session alive" (a leftover shell) as "agent alive".
@@ -42,11 +46,11 @@ vi.mock("../rpc-handlers", () => ({
 }));
 vi.mock("../logger", () => ({ createLogger: () => ({ debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() }) }));
 
-import { resumeTaskSession, ResumeUnavailableError, taskTerminalAlive, tearDownTaskTerminal } from "../rpc-handlers/tmux-pty";
+import { resumeTaskSession, ResumeUnavailableError, taskTerminalAlive } from "../rpc-handlers/tmux-pty";
 import { taskMainAgentLiveness } from "../scheduled-message-author";
 import { getCachedRateLimitsReport } from "../rate-limit-monitor";
 import { pushCliAttention, pushCliToast } from "../rpc-handlers";
-import { evaluateTask } from "../task-keep-alive-scheduler";
+import { evaluateTask, startTaskKeepAliveScheduler, stopTaskKeepAliveScheduler } from "../task-keep-alive-scheduler";
 
 const project = { id: "proj-1", name: "Proj", path: "/x/repo" } as never;
 const NOW = 2_000_000;
@@ -83,10 +87,7 @@ describe("evaluateTask", () => {
 		const task = makeTask({ enabled: true, status: "watching", attempts: 0 });
 		H.task = task;
 		await evaluateTask(project, task, NOW);
-		expect(tearDownTaskTerminal).toHaveBeenCalledWith(task);
-		expect(vi.mocked(tearDownTaskTerminal).mock.invocationCallOrder[0])
-			.toBeLessThan(vi.mocked(resumeTaskSession).mock.invocationCallOrder[0]);
-		expect(resumeTaskSession).toHaveBeenCalledWith(task.id, { refuseLive: true });
+		expect(resumeTaskSession).toHaveBeenCalledWith(task.id, { restart: "if-exited" });
 		expect(lastPatch()).toMatchObject({ status: "reviving", attempts: 1, lastVerdict: "revived" });
 		expect(lastPatch().nextAttemptAt).toBeGreaterThan(NOW);
 	});
@@ -97,7 +98,6 @@ describe("evaluateTask", () => {
 		const task = makeTask({ enabled: true, status: "watching", attempts: 0 });
 		H.task = task;
 		await evaluateTask(project, task, NOW);
-		expect(tearDownTaskTerminal).not.toHaveBeenCalled();
 		expect(resumeTaskSession).toHaveBeenCalledWith(task.id, { refuseLive: true });
 	});
 
@@ -106,12 +106,11 @@ describe("evaluateTask", () => {
 		const task = makeTask({ enabled: true, status: "watching", attempts: 0 });
 		H.task = task;
 		await evaluateTask(project, task, NOW);
-		expect(tearDownTaskTerminal).not.toHaveBeenCalled();
 		expect(resumeTaskSession).not.toHaveBeenCalled();
 		expect(H.patches).toHaveLength(0);
 	});
 
-	it("counts the attempt as an error when the leftover terminal would not go away", async () => {
+	it("leaves a terminal alone when the shared resume path cannot confirm the agent exited", async () => {
 		vi.mocked(resumeTaskSession).mockResolvedValue({ kind: "already-running", backend: "tmux" } as never);
 		const task = makeTask({ enabled: true, status: "watching", attempts: 0 });
 		H.task = task;
@@ -125,7 +124,6 @@ describe("evaluateTask", () => {
 		H.task = task;
 		await evaluateTask(project, task, NOW);
 		expect(resumeTaskSession).not.toHaveBeenCalled();
-		expect(tearDownTaskTerminal).not.toHaveBeenCalled();
 		expect(lastPatch()).toMatchObject({ status: "watching", attempts: 0, lastVerdict: "healthy" });
 	});
 
@@ -141,15 +139,20 @@ describe("evaluateTask", () => {
 		expect(lastPatch()).toMatchObject({ status: "reviving", lastVerdict: "rate-limited", nextAttemptAt: NOW + 10_000 + KEEP_ALIVE_RATE_LIMIT_BUFFER_MS });
 	});
 
-	it("holds during the backoff window", async () => {
-		const task = makeTask({ enabled: true, status: "reviving", attempts: 1, nextAttemptAt: NOW + 50_000 });
-		H.task = task;
-		await evaluateTask(project, task, NOW);
+	it("holds during the backoff window, and does nothing once it has already given up", async () => {
+		for (const keepAlive of [
+			{ enabled: true, status: "reviving", attempts: 1, nextAttemptAt: NOW + 50_000 },
+			{ enabled: true, status: "gave-up", attempts: KEEP_ALIVE_MAX_ATTEMPTS + 1 },
+		] as KeepAliveState[]) {
+			const task = makeTask(keepAlive);
+			H.task = task;
+			await evaluateTask(project, task, NOW);
+		}
 		expect(resumeTaskSession).not.toHaveBeenCalled();
 		expect(H.patches).toHaveLength(0);
 	});
 
-	it("gives up and escalates after the retry cap", async () => {
+	it("gives up and escalates after the retry cap, naming unreadable history when that was the last verdict", async () => {
 		const task = makeTask({ enabled: true, status: "reviving", attempts: KEEP_ALIVE_MAX_ATTEMPTS });
 		H.task = task;
 		await evaluateTask(project, task, NOW);
@@ -157,6 +160,11 @@ describe("evaluateTask", () => {
 		expect(lastPatch()).toMatchObject({ status: "gave-up", lastVerdict: "gave-up" });
 		expect(pushCliAttention).toHaveBeenCalledTimes(1);
 		expect(pushCliToast).toHaveBeenCalledTimes(1);
+
+		const unreadable = makeTask({ enabled: true, status: "reviving", attempts: KEEP_ALIVE_MAX_ATTEMPTS, lastVerdict: "history-unreadable" });
+		H.task = unreadable;
+		await evaluateTask(project, unreadable, NOW);
+		expect(lastPatch()).toMatchObject({ status: "gave-up", gaveUpReason: expect.stringContaining("history could not be read") });
 	});
 
 	it("gives up when the conversation cannot be resumed", async () => {
@@ -168,11 +176,48 @@ describe("evaluateTask", () => {
 		expect(pushCliAttention).toHaveBeenCalledTimes(1);
 	});
 
-	it("does nothing once it has already given up", async () => {
-		const task = makeTask({ enabled: true, status: "gave-up", attempts: KEEP_ALIVE_MAX_ATTEMPTS + 1 });
+	it("keeps retrying with the armed backoff when the conversation history cannot be read right now", async () => {
+		vi.mocked(resumeTaskSession).mockRejectedValue(new ResumeUnavailableError("history-unreadable", "cannot read history"));
+		const task = makeTask({ enabled: true, status: "watching", attempts: 0 });
 		H.task = task;
 		await evaluateTask(project, task, NOW);
+		expect(lastPatch()).toMatchObject({ lastVerdict: "history-unreadable" });
+		expect(H.patches.some((patch) => patch.status === "gave-up")).toBe(false);
+		expect(pushCliAttention).not.toHaveBeenCalled();
+	});
+});
+
+// Closing the last agent pane parks its entry (no pane id) instead of dropping it,
+// so the watchdog still sees a launched task with a conversation to resume.
+describe("a task whose last agent pane closed", () => {
+	const parkedTask = () => makeTask({ enabled: true, status: "watching", attempts: 0 }, {
+		sessionState: { panes: [{ main: true, agentCmd: "claude", sessionId: "s1", agentId: "a", configId: null, agentFamily: "claude", accountId: null, paneId: null, parked: true }] },
+	} as Partial<Task>);
+
+	async function runOneTick(): Promise<void> {
+		startTaskKeepAliveScheduler();
+		try {
+			await vi.waitFor(() => expect(taskTerminalAlive).toHaveBeenCalled());
+			await new Promise((resolve) => setTimeout(resolve, 0));
+		} finally {
+			stopTaskKeepAliveScheduler();
+		}
+	}
+
+	beforeEach(() => {
+		vi.mocked(taskMainAgentLiveness).mockResolvedValue("unknown");
+		H.task = parkedTask();
+	});
+
+	it("is revived into its saved conversation once the terminal is gone", async () => {
+		vi.mocked(taskTerminalAlive).mockResolvedValue(false);
+		await runOneTick();
+		await vi.waitFor(() => expect(resumeTaskSession).toHaveBeenCalledWith(H.task.id, { refuseLive: true }));
+	});
+
+	it("is left alone while another pane keeps the terminal alive", async () => {
+		vi.mocked(taskTerminalAlive).mockResolvedValue(true);
+		await runOneTick();
 		expect(resumeTaskSession).not.toHaveBeenCalled();
-		expect(H.patches).toHaveLength(0);
 	});
 });

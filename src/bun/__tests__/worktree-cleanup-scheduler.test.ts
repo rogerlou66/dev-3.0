@@ -10,6 +10,7 @@ import { projectStorageKey } from "../../shared/project-storage-key";
 import { runWorktreeCleanup, type WorktreeCleanupResult } from "../worktree-cleanup-job";
 import {
 	checkWorktreeCleanup,
+	claimRetentionStart,
 	cleanupDue,
 	INITIAL_DELAY_MS,
 	startWorktreeCleanupScheduler,
@@ -30,6 +31,7 @@ const EMPTY_RESULT: WorktreeCleanupResult = {
 	scannedDirs: 3,
 	bytesBefore: 100,
 	removedDirs: 1,
+	removedMediaFiles: 0,
 	freedBytes: 40,
 	skipped: 0,
 	failed: 0,
@@ -210,6 +212,7 @@ describe("runWorktreeCleanup (the real prune, 14 days)", () => {
 				return { status: 0, stdout: "" };
 			},
 			remove: (path) => removed.push(path),
+			walkFiles: () => [],
 		};
 	}
 
@@ -236,10 +239,51 @@ describe("runWorktreeCleanup (the real prune, 14 days)", () => {
 		expect(branchDeletes).toEqual([["branch", "-d", "dev3/task-0ddddddd"]]);
 	});
 
+	it("also deletes large shared media older than 60 days and counts it as freed", () => {
+		const removed: string[] = [];
+		const images = `${HOME}/worktrees/${SLUG}/shared-images`;
+		const base = deps(removed, []);
+		const result = runWorktreeCleanup({
+			...base,
+			exists: (path) => path === images || base.exists(path),
+			walkFiles: (dir) =>
+				dir === images
+					? [
+							{ path: `${images}/old.mp4`, bytes: 50 * 1024 * 1024, changedMs: T0 - 61 * DAY },
+							{ path: `${images}/recent.mp4`, bytes: 50 * 1024 * 1024, changedMs: T0 - 59 * DAY },
+						]
+					: [],
+		});
+		expect(removed).toContain(`${images}/old.mp4`);
+		expect(removed).not.toContain(`${images}/recent.mp4`);
+		expect(result.removedMediaFiles).toBe(1);
+		expect(result.freedBytes).toBeGreaterThanOrEqual(50 * 1024 * 1024);
+	});
+
 	it("hands the kept tree to the after-prune step", () => {
 		const afterPrune = vi.fn(() => "compressed");
 		const result = runWorktreeCleanup(deps([], []), { afterPrune });
-		expect(afterPrune).toHaveBeenCalledWith(`${HOME}/worktrees`);
+		expect(afterPrune).toHaveBeenCalledWith(expect.arrayContaining([`${root}/0ccccccc`]));
 		expect(result.afterPrune).toBe("compressed");
+	});
+});
+
+describe("claimRetentionStart", () => {
+	it("records the first retention run once and keeps it across later runs and versions", async () => {
+		const disk = sharedDisk();
+		const clock = { now: T0 };
+		expect(await claimRetentionStart({ now: () => clock.now, withState: disk.withState })).toBe(T0);
+		clock.now = T0 + 3 * DAY;
+		expect(await claimRetentionStart({ now: () => clock.now, withState: disk.withState })).toBe(T0);
+		expect(disk.read().retentionStartedAt).toBe(new Date(T0).toISOString());
+	});
+
+	it("keeps the recorded start when a daily run rewrites the rest of the state", async () => {
+		const disk = sharedDisk();
+		const clock = { now: T0 };
+		await claimRetentionStart({ now: () => clock.now, withState: disk.withState });
+		const { deps } = appVersion(disk, clock);
+		await checkWorktreeCleanup(deps);
+		expect(disk.read().retentionStartedAt).toBe(new Date(T0).toISOString());
 	});
 });

@@ -13,13 +13,14 @@
 import type { PaneInputStage } from "../pane-input";
 import type { AgentConfiguration, PermissionMode, TaskStatus } from "../types";
 import type { TemplateContext } from "./template";
+import type { SkillFamily } from "../agent-skill-content";
 
 export type { TemplateContext } from "./template";
 
 /** Agent-native trust routine a launch needs, in apply order (executor maps each
  *  to its ensure* function). Current dev3 applies Claude trust to *every* agent
  *  (harmless superset + MCP pre-approval), so most adapters include "claude". */
-export type TrustKind = "claude" | "codex" | "gemini" | "antigravity" | "copilot";
+export type TrustKind = "claude" | "codex" | "gemini" | "copilot";
 
 /** Declarative description of the agent-native lifecycle hooks to install. The
  *  backend executor dispatches on `kind`; the hook *content* is the pure
@@ -28,10 +29,10 @@ export type HooksSpec =
 	| { kind: "claude"; stopTarget?: TaskStatus; permissionMode?: PermissionMode }
 	| { kind: "codex" }
 	| { kind: "copilot" }
-	| { kind: "antigravity" }
 	| { kind: "cursor" }
 	| { kind: "omp" }
-	| { kind: "pi" };
+	| { kind: "pi" }
+	| { kind: "agy" };
 
 /** Codex-only launch runtime resolved by the backend (theme state + a
  *  `codex --help` probe are impure) and threaded into the pure CodexAdapter. */
@@ -42,6 +43,20 @@ export interface CodexLaunchRuntime {
 	theme: string;
 	/** Flag the installed codex accepts to select a profile file (see issue #611). */
 	profileLaunchFlag: "--profile" | "--profile-v2";
+}
+
+/** agy-only launch inputs resolved by the backend. */
+export interface AgyLaunchRuntime {
+	/** The worktree's realpath: agy trusts a workspace only by its resolved path
+	 *  (`/private/tmp`, not `/tmp`). Absent means the path as given. */
+	worktreeRealPath?: string;
+	/** The account's home directory. agy expands `~` against a launcher's HOME, so its
+	 *  statusLine command spells the CLI as `<accountHome>/.dev3.0/bin/dev3`. */
+	accountHome?: string;
+	/** Whether the statusLine hook may dump quota (the global rate-limit tracking setting). Absent means on. */
+	trackRateLimits?: boolean;
+	/** The task runs someone else's branch: agy's own trust dialog must face the user, so no workspace is pre-trusted. */
+	foreignCode?: boolean;
 }
 
 /** Pure inputs to `launchArgs`. The backend maps its public CommandOptions
@@ -62,6 +77,10 @@ export interface AdapterLaunchOptions {
 	 *  is ~34 000). Set by the backend; adapters that have a file-taking flag use
 	 *  it instead of the inline argument. */
 	systemPromptFile?: string;
+	/** The protocol text to inject instead of `skillBody`: the lean protocol, or
+	 *  the body rendered for the task's mode. Set by the backend; adapters that
+	 *  inject inline use it when present. */
+	protocolBody?: string;
 	/** True when a third-party backend delivers the model via env → omit --model. */
 	skipModelForProvider?: boolean;
 	/** Raw (unescaped) CLI args the active third-party backend adds to the launch
@@ -70,6 +89,8 @@ export interface AdapterLaunchOptions {
 	providerArgs?: string[];
 	/** Codex-only runtime (theme/profile/launch-flag); present only for codex. */
 	codex?: CodexLaunchRuntime;
+	/** agy-only facts the pure adapter cannot resolve itself. */
+	agy?: AgyLaunchRuntime;
 }
 
 /**
@@ -106,6 +127,9 @@ export interface AgentAdapter {
 	readonly supportsPreAssignedSessionId: boolean;
 	/** The dev3 skill / system-prompt body this agent delivers (data). */
 	readonly skillBody: string;
+	/** Which protocol family this agent injects at launch (full or lean, per task
+	 *  mode), or omitted when it injects none. */
+	readonly skillFamily?: SkillFamily;
 	/** Agent-native trust routines to run, in order. Empty when none. */
 	readonly trustKinds: readonly TrustKind[];
 	/** How to list the account's selectable models, or omitted when the CLI has no
@@ -144,6 +168,16 @@ export interface AgentAdapter {
 	 */
 	transcriptStore?(worktreePath: string, configDirs: readonly string[]): { dirs: string[]; ext: string };
 
+	/** Whether its hooks move the task to user-questions on a tool-approval wait, so a BEL adds nothing. */
+	readonly hooksReportPermissionWaits: boolean;
+
+	/**
+	 * What shows the agent has booted far enough to take typed input. Absent: the pane existing is enough.
+	 * `session-capture`: the session id its own hook wrote onto the pane - for an agent that cannot
+	 * pre-assign one, so the launch handoff waits for it instead of typing into a booting launcher.
+	 */
+	readonly readyEvidence?: "session-capture";
+
 	/** Agent-native lifecycle hooks to install, or null when the agent has none. */
 	hooksSpec(options?: { stopTarget?: TaskStatus; permissionMode?: PermissionMode }): HooksSpec | null;
 
@@ -153,4 +187,10 @@ export interface AgentAdapter {
 	 * run. Null when the CLI has no known quit command and only the kill remains.
 	 */
 	exitProgram(): readonly PaneInputStage[] | null;
+
+	/**
+	 * A prompt submitted while the agent is busy waits in a follow-up queue until the turn
+	 * ends, and one more Enter on the empty input steers it into the running turn instead.
+	 */
+	readonly enterSteersQueuedPrompt?: boolean;
 }

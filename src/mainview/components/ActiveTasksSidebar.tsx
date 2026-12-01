@@ -1,7 +1,7 @@
 import { useState, useRef, useEffect, useMemo, useCallback, type Dispatch } from "react";
 import { useEpics } from "../hooks/useEpics";
 import { useTaskSortOrder } from "../hooks/useTaskSortOrder";
-import type { CodingAgent, PortInfo, Project, Task, TaskPriority, TaskStatus } from "../../shared/types";
+import type { CodingAgent, Label, PortInfo, Project, Task, TaskPriority, TaskStatus } from "../../shared/types";
 import { ACTIVE_STATUSES, ALL_PRIORITIES } from "../../shared/types";
 import { isTaskBlocked } from "../../shared/task-blocking";
 import { PRIORITY_NAME_KEYS } from "./priorityStyles";
@@ -10,6 +10,8 @@ import { toast } from "../toast";
 import { useStatusColors } from "../hooks/useStatusColors";
 import { useTaskPrBadges } from "../hooks/useTaskPrBadges";
 import { useTerminalPreview } from "../hooks/useTerminalPreview";
+import { useLatestCallback } from "../hooks/useLatestCallback";
+import { useVariantGroups } from "../hooks/useStableMap";
 import { api } from "../rpc";
 import type { AppAction, Route } from "../state";
 import { useT } from "../i18n";
@@ -33,6 +35,8 @@ import SpaceIcon from "./SpaceIcon";
 import { spaceScopeProjectIds } from "../utils/spaceScope";
 
 type SidebarScope = "project" | "global" | "space";
+/** Shared so a project without labels hands every row the same array. */
+const NO_LABELS: Label[] = [];
 const LS_SIDEBAR_SCOPE = "dev3-sidebar-scope";
 const LS_SIDEBAR_SHOW_HIDDEN = "dev3-sidebar-show-hidden";
 
@@ -74,14 +78,16 @@ function writeShowHidden(showHidden: boolean) {
 }
 
 /** Out of the default list: hidden by the user, or not running (hibernated or
- *  disconnected). The reveal eye brings both back; nothing about the task changes. */
+ *  without an agent). The reveal eye brings both back; nothing about the task changes. */
 function isOutOfDefaultList(task: Task): boolean {
 	return task.hidden === true || isTaskNotRunning(task);
 }
 
-interface ActiveTasksSidebarProps {
-	/** Absent on the dashboard mount: no current project, so the scope locks to
-	 *  global ("across all spaces") and the scope switcher is not rendered. */
+const removedKey = (projectId: string, taskId: string) => `${projectId}\u0000${taskId}`;
+
+export interface ActiveTasksSidebarProps {
+	/** Absent means no current project: the scope locks to global ("across all
+	 *  spaces") and the scope switcher is not rendered. */
 	project?: Project;
 	/**
 	 * The space the user came through, when there is one. A project can sit in
@@ -192,12 +198,6 @@ function ActiveTasksSidebar({
 	const { tip: currentTip, tipState, applyTipState } = useTipRotation("terminal");
 	// One filter for the whole sidebar, like its scope: it follows the user across tasks and projects.
 	const [searchQuery, setSearchQuery] = useRememberedFilter("active-tasks");
-	// Re-render once per second so the status-age badges stay live.
-	const [now, setNow] = useState(() => Date.now());
-	useEffect(() => {
-		const id = setInterval(() => setNow(Date.now()), 1000);
-		return () => clearInterval(id);
-	}, []);
 	const [scope, setScopeState] = useState<SidebarScope | null>(readScope);
 	const [showHidden, setShowHiddenState] = useState(readShowHidden);
 	const [globalTasks, setGlobalTasks] = useState<Task[]>([]);
@@ -250,19 +250,26 @@ function ActiveTasksSidebar({
 		return () => window.removeEventListener("keydown", handleKeyDown);
 	}, [disableGlobalFindShortcut]);
 
+	const removedDuringFetch = useRef<Set<string>>(new Set());
+
 	// Always fetch global tasks and re-fetch when switching into global scope.
 	// Loading spinner only shows in scoped views so project-scope mounts are silent.
 	useEffect(() => {
 		let cancelled = false;
 		const isScoped = effectiveScope !== "project";
 		if (isScoped) setGlobalLoading(true);
+		removedDuringFetch.current = new Set();
 		(async () => {
 			try {
 				const results = await api.request.getAllProjectTasks();
 				if (cancelled) return;
+				// A removal pushed while the read was in flight must not come back with the snapshot.
+				const removed = removedDuringFetch.current;
 				const flat: Task[] = [];
 				for (const { tasks: projectTasks } of results) {
-					for (const task of projectTasks) flat.push(task);
+					for (const task of projectTasks) {
+						if (!removed.has(removedKey(task.projectId, task.id))) flat.push(task);
+					}
 				}
 				setGlobalTasks(flat);
 			} catch (err) {
@@ -302,8 +309,21 @@ function ActiveTasksSidebar({
 				return prev;
 			});
 		}
+		// Scoped to the project: a move to another project has already re-homed the row via `taskUpdated`.
+		function onTaskRemoved(e: Event) {
+			const { taskId, projectId } = (e as CustomEvent).detail as { taskId: string; projectId: string };
+			removedDuringFetch.current.add(removedKey(projectId, taskId));
+			setGlobalTasks((prev) => {
+				const next = prev.filter((t) => t.id !== taskId || t.projectId !== projectId);
+				return next.length === prev.length ? prev : next;
+			});
+		}
 		window.addEventListener("rpc:taskUpdated", onTaskUpdated);
-		return () => window.removeEventListener("rpc:taskUpdated", onTaskUpdated);
+		window.addEventListener("rpc:taskRemoved", onTaskRemoved);
+		return () => {
+			window.removeEventListener("rpc:taskUpdated", onTaskUpdated);
+			window.removeEventListener("rpc:taskRemoved", onTaskRemoved);
+		};
 	}, [effectiveScope]);
 
 	const sourceTasks = effectiveScope === "project" ? tasks : globalTasks;
@@ -365,22 +385,30 @@ function ActiveTasksSidebar({
 		() => ALL_PRIORITIES.map((p) => ({ facet: "priority" as const, value: p, label: `${p} — ${t(PRIORITY_NAME_KEYS[p])}` })),
 		[t],
 	);
+	// Projects whose custom columns the sidebar renders and filters: all in global
+	// scope, the space's members in space scope, just the current one otherwise.
+	const scopeProjects = useMemo(() => {
+		if (effectiveScope === "global") return Array.from(projectById.values());
+		if (effectiveScope === "space" && siblingIds) return Array.from(projectById.values()).filter((p) => siblingIds.has(p.id));
+		return project ? [project] : [];
+	}, [effectiveScope, siblingIds, projectById, project]);
+
 	// The sidebar offers only the active statuses it displays (STATUS_ORDER),
-	// plus any custom columns present across the projects in scope.
+	// plus the custom columns of the projects in scope.
 	const statusCandidates = useMemo<FilterFunnelOption[]>(() => {
 		const byValue = new Map<string, FilterFunnelOption>();
 		byValue.set("blocked", { facet: "status", value: "blocked", label: t("task.blocked") });
 		for (const status of STATUS_ORDER) {
 			byValue.set(status.toLowerCase(), { facet: "status", value: status, label: getStatusLabel(status, t, project) });
 		}
-		for (const proj of projectById.values()) {
+		for (const proj of scopeProjects) {
 			for (const col of proj.customColumns ?? []) {
 				const key = col.name.toLowerCase();
 				if (!byValue.has(key)) byValue.set(key, { facet: "status", value: col.name, label: col.name, color: col.color });
 			}
 		}
 		return [...byValue.values()];
-	}, [projectById, project, t]);
+	}, [scopeProjects, project, t]);
 
 	const filterGroups = useMemo(
 		() => buildFilterGroups(scopedTasks, resolver, {
@@ -408,19 +436,7 @@ function ActiveTasksSidebar({
 		activeTasks = activeTasks.filter((task) => matchesTaskQuery(task, searchQuery, taskQueryContext(task, resolver)));
 	}
 
-	const siblingMap = useMemo(() => {
-		const map = new Map<string, Task[]>();
-		for (const task of sourceTasks) {
-			if (!task.groupId) continue;
-			const existing = map.get(task.groupId);
-			if (existing) {
-				existing.push(task);
-			} else {
-				map.set(task.groupId, [task]);
-			}
-		}
-		return map;
-	}, [sourceTasks]);
+	const siblingMap = useVariantGroups(sourceTasks);
 
 	// Resolves a task's display color: its custom-column color when the task is
 	// parked in a custom column, otherwise its built-in status hue. Mirrors the
@@ -446,32 +462,30 @@ function ActiveTasksSidebar({
 		label: string;
 		color: string;
 		tasks: Task[];
+		/** The coordinators group: tasks only, no header row. */
+		headerless?: boolean;
 	}
 
 	const sortOrder = useTaskSortOrder();
 
-	// Custom columns in render order (project order). Scan all projects in global
-	// scope, just the current one otherwise — mirrors the kanban's column order.
+	// Custom columns in render order (project order) — mirrors the kanban's column order.
 	const orderedCustomColumns = useMemo(() => {
 		const cols: { projectId: string; columnId: string }[] = [];
-		const projectsToScan =
-			effectiveScope === "global"
-				? Array.from(projectById.values())
-				: effectiveScope === "space" && siblingIds
-					? Array.from(projectById.values()).filter((p) => siblingIds.has(p.id))
-					: project ? [project] : [];
-		for (const p of projectsToScan) {
+		for (const p of scopeProjects) {
 			for (const col of p.customColumns ?? []) cols.push({ projectId: p.id, columnId: col.id });
 		}
 		return cols;
-	}, [effectiveScope, siblingIds, projectById, project]);
+	}, [scopeProjects]);
 
-	// Readiness tiers: NEEDS YOU → custom columns → WAITING. Grouping +
+	// Readiness tiers: coordinators → NEEDS YOU → custom columns → WAITING. Grouping +
 	// within-tier ordering is a pure function so it is unit-tested without
 	// rendering; here we only map it to header chrome.
 	const tiers = groupTasksIntoTiers(activeTasks, { scope: effectiveScope, orderedCustomColumns, sortOrder });
 	const grouped: SidebarGroup[] = tiers.map((tier) => {
 		if (tier.kind === "blocked") return { key: tier.key, label: t("task.blocked"), color: statusColors.blocked, tasks: tier.tasks };
+		if (tier.kind === "coordinators") {
+			return { key: tier.key, label: "", color: statusColors["in-progress"], tasks: tier.tasks, headerless: true };
+		}
 		if (tier.kind === "needs-you") {
 			return {
 				key: tier.key,
@@ -547,7 +561,7 @@ function ActiveTasksSidebar({
 		[dispatch, t],
 	);
 
-	function handleTaskClick(task: Task) {
+	const handleTaskClick = useLatestCallback((task: Task) => {
 		if (task.shuttingDown) return;
 		preview.close();
 		const targetProjectId = task.projectId || project?.id;
@@ -561,9 +575,11 @@ function ActiveTasksSidebar({
 			projectId: targetProjectId,
 			activeTaskId: task.id,
 		});
-	}
+	});
+	const handlePreviewEnter = useLatestCallback(preview.handlers.onMouseEnter);
+	const handlePreviewLeave = useLatestCallback(preview.handlers.onMouseLeave);
 
-	const projectLabels = project?.labels ?? [];
+	const projectLabels = project?.labels ?? NO_LABELS;
 
 	return (
 		<nav className="h-full flex flex-col bg-base" aria-label={t("nav.activeTasks")}>
@@ -687,7 +703,7 @@ function ActiveTasksSidebar({
 								aria-label={t("sidebar.hide")}
 								data-testid="sidebar-hide"
 							>
-								{/* VS Code-style panel toggle; the counterpart lives in TaskInfoPanel (isFullPage) */}
+								{/* VS Code-style panel toggle; the counterpart lives in TaskHeader (isFullPage) */}
 								<PanelLeftIcon open className="w-3.5 h-3.5" />
 							</button>
 						</Tooltip>
@@ -739,7 +755,7 @@ function ActiveTasksSidebar({
 				    with spaces, a fifth header control truncates the "Active Tasks"
 				    title. It is the same axis as the funnel anyway — which tasks are
 				    in this list — and `is:hidden` lives one click away inside it.
-				    Hibernated and disconnected tasks are out of the list too, and come back with it.
+				    Hibernated tasks and tasks with no agent are out of the list too, and come back with it.
 				    Rendered only while there is something to bring back; the dot is
 				    the sole signal that an absent task is asking for the user, since
 				    hiding never silences a task. */}
@@ -805,7 +821,7 @@ function ActiveTasksSidebar({
 						)}
 					</div>
 				) : (
-					grouped.map(({ key: groupKey, label: groupLabel, color: groupColor, tasks: groupTasks }, groupIdx) => (
+					grouped.map(({ key: groupKey, label: groupLabel, color: groupColor, tasks: groupTasks, headerless }, groupIdx) => (
 						<div key={groupKey} data-sidebar-tier>
 							{/* Solid separator between readiness-tier blocks */}
 							{groupIdx > 0 && (
@@ -815,7 +831,7 @@ function ActiveTasksSidebar({
 							{/* Tier header with count. No spinner: the WAITING tier merges
 							    working + AI-review + PRs, so a tier-wide spinner would mislead;
 							    the per-card rail busy-flow animation remains the cue. */}
-							<div data-sidebar-tier-header className="relative px-3 py-1.5 flex items-center gap-2 sticky top-0 bg-base/95 backdrop-blur-sm z-10">
+							{!headerless && <div data-sidebar-tier-header className="relative px-3 py-1.5 flex items-center gap-2 sticky top-0 bg-base/95 backdrop-blur-sm z-10">
 								{/* Faint zone wash + left bar so the tier reads as one color zone */}
 								<span
 									className="absolute inset-0 pointer-events-none"
@@ -835,23 +851,17 @@ function ActiveTasksSidebar({
 								<span className="text-dense text-fg-muted" data-testid={`sidebar-tier-count-${groupKey}`}>
 									{groupTasks.length}
 								</span>
-							</div>
+							</div>}
 
 							{/* Tasks in this status */}
 							{groupTasks.map((task, idx) => {
 								const isActive = task.id === activeTaskId && task.projectId === project?.id;
 								const bellCount = bellCounts.get(task.id) ?? 0;
 								const { agent, configLabel } = getTaskAgentMeta(task, agents);
-								const taskLabelIds = task.labelIds ?? [];
 								const taskProject = projectById.get(task.projectId) ?? project;
 								// Dashboard mount: a task whose project is not in `allProjects`
 								// cannot be rendered (the row needs its project for labels).
 								if (!taskProject) return null;
-								const labelsPool = (taskProject?.labels ?? projectLabels) as typeof projectLabels;
-								const assignedLabels = taskLabelIds
-									.map((id) => labelsPool.find((l) => l.id === id))
-									.filter(Boolean) as typeof projectLabels;
-								const groupMembers = task.groupId ? siblingMap.get(task.groupId) ?? [task] : [task];
 								const showProjectBadge = effectiveScope !== "project" && task.projectId !== project?.id;
 
 								return (
@@ -868,22 +878,21 @@ function ActiveTasksSidebar({
 											agent={agent}
 											agents={agents}
 											configLabel={configLabel}
-											assignedLabels={assignedLabels}
-											groupMembers={groupMembers}
+											labelsPool={taskProject.labels ?? projectLabels}
+											groupMembers={task.groupId ? siblingMap.get(task.groupId) : undefined}
 											projectBadgeName={showProjectBadge ? taskProject?.name ?? t("sidebar.unknownProject") : undefined}
 											ports={taskPorts.get(task.id)}
 											prInfo={taskPrMap.get(task.id)}
 											statusColors={statusColors}
 											color={taskColor(task)}
-											now={now}
 											dispatch={dispatch}
 											navigate={navigate}
-											onOpen={() => handleTaskClick(task)}
-											onSetPriority={(p) => handleSetPriority(task, p)}
-											onSetHidden={() => handleSetHidden(task)}
+											onOpen={handleTaskClick}
+											onSetPriority={handleSetPriority}
+											onSetHidden={handleSetHidden}
 											animateOut={!task.hidden && !revealHidden}
-											onMouseEnter={(e) => preview.handlers.onMouseEnter(task.id, e.currentTarget)}
-											onMouseLeave={preview.handlers.onMouseLeave}
+											onMouseEnter={handlePreviewEnter}
+											onMouseLeave={handlePreviewLeave}
 											closePreview={preview.close}
 										/>
 									</div>

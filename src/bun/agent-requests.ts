@@ -1,5 +1,6 @@
 import type { AgentLaunchChoice, AgentLaunchRequest, TaskDialogSubject } from "../shared/types";
 import type { PendingApprovalSummary } from "../shared/agent-approval";
+import type { ApprovalReason } from "../shared/approval-reason";
 import { createLogger } from "./logger";
 import { getPushMessage } from "./rpc-handlers/shared-pure";
 
@@ -15,6 +16,8 @@ export interface AgentRequestDecision {
 	approved: boolean;
 	/** Present only for approved `launch` requests. */
 	launch?: AgentLaunchChoice;
+	/** Complete/cancel/reset: the attached repo the user's dialog checked; null when it checked none. */
+	attachedRepo?: string | null;
 	/** Set when nobody answered: the run the request was about ended first. */
 	stale?: boolean;
 }
@@ -27,8 +30,14 @@ export interface AgentRequestDecision {
 export interface AgentRequestDialog {
 	taskTitle: string;
 	subject: TaskDialogSubject;
+	/** `reset` only: the task's branch survives the reset. */
+	branchKept?: boolean;
 	/** `launch` only: who asked, for `dev3 approvals list`. */
 	requester?: AgentRequestRequester;
+	/** Why the agent asks (`--reason`); replayed with the dialog. */
+	reason?: ApprovalReason;
+	/** `complete` only: the task has no terminal view (To Do), so its ask can only be a dialog. */
+	noTaskView?: boolean;
 }
 
 /** A task asked (`taskId` set) or a registered external sender did (`senderId` set). */
@@ -275,6 +284,7 @@ export function listPendingApprovalSummaries(): PendingApprovalSummary[] {
 			requesterSeq: dialog?.requester?.seq ?? null,
 			requesterTitle: dialog?.requester?.title ?? null,
 			requesterSenderId: dialog?.requester?.senderId ?? null,
+			reason: dialog?.reason?.text ?? null,
 			createdAt: new Date(entry.createdAt).toISOString(),
 			autoApproveAt: entry.autoApproveAt === null ? null : new Date(entry.autoApproveAt).toISOString(),
 			heldByUser: entry.heldByUser === true,
@@ -292,6 +302,8 @@ export function pendingAgentLaunchDialogs(): AgentLaunchRequest[] {
 		if (!entry.launchDialog) return [];
 		const request = { ...entry.launchDialog, autoApproveAt: entry.autoApproveAt };
 		if (request.spawn && entry.launchChoice?.variants[0]) request.spawn = { ...request.spawn, choice: entry.launchChoice.variants[0] };
+		const resumeAccountId = entry.launchChoice?.resumeAccountId;
+		if (request.resume && resumeAccountId !== undefined) request.resume = { ...request.resume, accountId: resumeAccountId };
 		return [request];
 	});
 }
@@ -376,6 +388,19 @@ export function voidAgentRequest(kind: AgentRequestKind, taskId: string): boolea
 	if (!pendingId) return false;
 	log.info("Voiding agent request — its run ended", { kind, taskId: taskId.slice(0, 8), requestId: pendingId });
 	return resolveAgentRequest(pendingId, { approved: false, stale: true });
+}
+
+const AGENT_REQUEST_KINDS: readonly AgentRequestKind[] = ["reset", "complete", "cancel", "launch"];
+
+/**
+ * The task reached Completed/Cancelled, was reset, or was deleted — by ANY path:
+ * the board, a merged PR, another agent. Every request still asking about it is
+ * voided, so its dialog closes on every client and the blocked CLI gets an answer
+ * instead of waiting out its timeout. A request this run's own approval already
+ * settled is gone from the map, so voiding it again is a no-op.
+ */
+export function voidAgentRequestsForTask(taskId: string): void {
+	for (const kind of AGENT_REQUEST_KINDS) voidAgentRequest(kind, taskId);
 }
 
 export function _resetAgentRequestsForTests(): void {

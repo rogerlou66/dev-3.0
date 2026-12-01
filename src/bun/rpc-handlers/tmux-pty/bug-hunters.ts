@@ -1,6 +1,6 @@
 import { assertTaskWorkspacePresent } from "../../task-workspace-guard";
 import type { AgentFamily, Project, Task } from "../../../shared/types";
-import { getPrimaryStopTarget } from "../../../shared/types";
+import { getPrimaryStopTarget, taskProtocolMode } from "../../../shared/types";
 import * as data from "../../data";
 import * as git from "../../git";
 import * as pty from "../../pty-server";
@@ -21,7 +21,7 @@ import { deliverAgentPrompt } from "../../agent-prompt-delivery";
 import { agentPromptMayHaveLanded, type AgentPromptDelivery } from "../../../shared/agent-prompt-delivery";
 import { closeTaskPane, splitTaskPane, type AuxPaneHandle, type AuxPanePlacement } from "../../task-aux-panes";
 import { getPushMessage, AGENT_ENV_DEFAULTS, buildAgentEnv, buildCmdScript, generatedScriptLaunch, generatedScriptName, log, writeLaunchScript } from "../shared-pure";
-import { applyAgentHooksToCommand, ensureAgentTrust, handlePaneExited } from "./task-launch";
+import { applyAgentHooksToCommand, ensureAgentTrust, handlePaneExited, notifyBedrockProfileMissing } from "./task-launch";
 
 /** How long the hunter agents get to boot before their prompt is typed in. */
 const BUG_HUNTER_AUTOTYPE_DELAY_MS = 5000;
@@ -85,7 +85,7 @@ async function spawnSingleBugHunterPane(opts: {
 	accountId?: string | null;
 	split: { placement: AuxPanePlacement; size: string; tmuxTarget: string; nativeAnchor?: string };
 }): Promise<{ handle: AuxPaneHandle; baseCmd: string; agentFamily: AgentFamily | undefined }> {
-	assertTaskWorkspacePresent(opts.project, opts.worktreePath);
+	assertTaskWorkspacePresent(opts.project, opts.worktreePath, opts.task);
 	const ctx: agents.TemplateContext = {
 		taskTitle: "",
 		taskDescription: "",
@@ -99,7 +99,12 @@ async function spawnSingleBugHunterPane(opts: {
 	const cmdOptions: agents.CommandOptions = {
 		sessionId: freshSessionId,
 		accountId: opts.accountId,
+		projectEnv,
+		foreignCode: opts.task.foreignCode,
+		// Hunters audit the task's own work, so they run on its AWS account.
+		bedrockProfile: opts.task.bedrockProfile,
 		autoRouting: await autoRoutingContext(opts.project, `${opts.task.id}:hunter:${freshSessionId}`, projectEnv),
+		protocolMode: taskProtocolMode(opts.project, opts.task),
 	};
 	let launchAccountId = opts.accountId;
 
@@ -116,6 +121,8 @@ async function spawnSingleBugHunterPane(opts: {
 		resolvedBaseCmd = resolved.config?.baseCommandOverride || resolved.agent?.baseCommand || "";
 		resolvedAgentFamily = resolved.agentFamily;
 		if (resolved.resolvedAccountId !== undefined) launchAccountId = resolved.resolvedAccountId;
+		if (resolved.projectLoginKept) launchAccountId = undefined;
+		if (resolved.bedrockProfileMissing) await notifyBedrockProfileMissing(opts.task);
 		launchedAgentId = resolved.agent?.id ?? opts.agentId;
 		launchedConfigId = resolved.config?.id ?? opts.configId;
 	} else {
@@ -132,6 +139,8 @@ async function spawnSingleBugHunterPane(opts: {
 		resolvedBaseCmd = resolved.config?.baseCommandOverride || resolved.agent?.baseCommand || "";
 		resolvedAgentFamily = resolved.agentFamily;
 		if (resolved.resolvedAccountId !== undefined) launchAccountId = resolved.resolvedAccountId;
+		if (resolved.projectLoginKept) launchAccountId = undefined;
+		if (resolved.bedrockProfileMissing) await notifyBedrockProfileMissing(opts.task);
 		launchedAgentId = resolved.agent?.id ?? null;
 		launchedConfigId = resolved.config?.id ?? null;
 	}
@@ -171,6 +180,7 @@ async function spawnSingleBugHunterPane(opts: {
 		nativeAnchor: opts.split.nativeAnchor,
 		tmuxCommand: `bash "${scriptPath}"`,
 		nativeLaunch: generatedScriptLaunch(scriptPath),
+		focus: true,
 	});
 
 	// sessionState.panes is the tmux pane registry — recovery and `handlePaneExited`
@@ -186,6 +196,7 @@ async function spawnSingleBugHunterPane(opts: {
 			configId: launchedConfigId,
 			accountId: launchAccountId,
 			agentFamily: resolvedAgentFamily,
+			hunter: true,
 		};
 		try {
 			const freshTask = await data.getTask(opts.project, opts.task.id);

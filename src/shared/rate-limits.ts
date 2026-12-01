@@ -9,6 +9,9 @@
  *   get no `rate_limits` at all — a reading then says "no limits reported". dev3 injects a statusLine
  *   wrapper (`dev3 statusline`) via `--settings` that dumps that JSON to
  *   `~/.dev3.0/data/rate-limits/claude.json` and additive per-account files.
+ * - Antigravity (`agy`): the statusLine stdin JSON carries `quota` (bucket id →
+ *   remaining fraction or amount + reset time). `dev3 statusline agy` dumps it, per
+ *   account, to `~/.dev3.0/data/rate-limits/agy/<hash of the email>.json`.
  * - Codex: rollout files under `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl`
  *   contain `event_msg`/`token_count` events with a `rate_limits` object
  *   (`primary`/`secondary` windows + `credits`). Windows may be null on
@@ -17,9 +20,10 @@
  *   locally authenticated `codex app-server`; this is cached and optional.
  */
 
+import type { ProviderUsageSource } from "./model-catalog";
 import type { AgentSessionStats } from "./session-stats";
 
-export type RateLimitSource = "claude" | "codex";
+export type RateLimitSource = "claude" | "codex" | "kimi" | "agy";
 
 export interface RateLimitWindow {
 	/** Stable window id, e.g. "five_hour", "seven_day", "primary", "secondary". */
@@ -58,6 +62,10 @@ export interface AgentRateLimitSnapshot {
 	/** Claude only: the `CLAUDE_CONFIG_DIR` a project pinned for the session that
 	 *  produced this reading. Absent for `~/.claude` and for managed accounts. */
 	configDir?: string;
+	/** Kimi only: the catalog provider whose key and base URL produced this reading. */
+	providerId?: string;
+	/** agy only: the signed-in account's email, shown in the local UI. For agy `accountId` is a hash of it. */
+	accountLabel?: string;
 	/** When this data was captured locally (epoch ms). */
 	capturedAt: number;
 	/** When the provider session was active. Live Codex enrichment may be read
@@ -78,6 +86,10 @@ export interface AgentRateLimitsReport {
 	snapshots: AgentRateLimitSnapshot[];
 	/** Recent Claude sessions of live tasks, newest first. */
 	sessions?: AgentSessionStats[];
+	/** Catalog providers the user opted into usage tracking, so the panel can
+	 *  show a row before the first reading arrives. `missingKey`: opted in, but no
+	 *  API key is stored, so no reading will ever come. */
+	usageProviders?: Array<{ id: string; label: string; source: ProviderUsageSource; missingKey?: boolean }>;
 	generatedAt: number;
 }
 
@@ -103,6 +115,7 @@ export function isRateLimitSnapshotRecent(snapshot: AgentRateLimitSnapshot, nowM
 /** Identity of the login behind a snapshot: managed account, pinned dir, or system. */
 export function rateLimitLoginKey(snapshot: AgentRateLimitSnapshot): string {
 	const base = `${snapshot.source}:${snapshot.accountId ?? "system"}`;
+	if (snapshot.providerId) return `${base}:provider:${snapshot.providerId}`;
 	return snapshot.configDir ? `${base}:dir:${snapshot.configDir}` : base;
 }
 
@@ -131,6 +144,14 @@ export function newerRateLimitSnapshot(
 	return b.capturedAt > a.capturedAt ? b : a;
 }
 
+/** A window past its reset time has started over, but the reading taken before the
+ *  reset still holds the old percentage: read it as 0% until a fresh reading lands. */
+export function withElapsedResets(snapshot: AgentRateLimitSnapshot, nowMs: number): AgentRateLimitSnapshot {
+	const elapsed = (w: RateLimitWindow) => w.resetsAt != null && w.resetsAt <= nowMs && w.usedPercent !== 0;
+	if (!snapshot.windows.some(elapsed)) return snapshot;
+	return { ...snapshot, windows: snapshot.windows.map((w) => (elapsed(w) ? { ...w, usedPercent: 0 } : w)) };
+}
+
 /** Whether a reading carries any limit at all. A Claude session on a plan that
  *  gets no `rate_limits` still yields a reading — proof the account is live —
  *  but it must never be drawn as a quota. */
@@ -139,16 +160,19 @@ export function hasReportedLimits(snapshot: AgentRateLimitSnapshot): boolean {
 }
 
 /** The newest account snapshot that reported limits; limit-less readings are skipped
- *  so they cannot blank the header pill another account's limits feed. */
+ *  so they cannot blank the header pill another account's limits feed. Kimi is polled,
+ *  not used, so it feeds the pill only when no Claude or Codex reading exists. */
 export function latestRateLimitSnapshot(report: AgentRateLimitsReport): AgentRateLimitSnapshot | null {
 	let latest: AgentRateLimitSnapshot | null = null;
+	let latestKimi: AgentRateLimitSnapshot | null = null;
 	for (const snapshot of report.snapshots) {
 		if (!hasReportedLimits(snapshot)) continue;
-		if (!latest || rateLimitActivityAt(snapshot) > rateLimitActivityAt(latest)) {
-			latest = snapshot;
-		}
+		const current = snapshot.source === "kimi" ? latestKimi : latest;
+		if (current && rateLimitActivityAt(snapshot) <= rateLimitActivityAt(current)) continue;
+		if (snapshot.source === "kimi") latestKimi = snapshot;
+		else latest = snapshot;
 	}
-	return latest;
+	return latest ?? latestKimi;
 }
 
 /**
@@ -185,7 +209,8 @@ export const BUDGET_WINDOW_IDS: ReadonlySet<string> = new Set(["monthly_credits"
  *  Monthly credits and spend limits only appear when the account has no timed window. */
 export function headerPillWindows(snapshot: AgentRateLimitSnapshot): RateLimitWindow[] {
 	const timed = snapshot.windows.filter((w) => !BUDGET_WINDOW_IDS.has(w.id));
-	return [...(timed.length ? timed : snapshot.windows)].sort(
+	const primary = timed.filter((w) => !PILL_SECONDARY_WINDOW_IDS.has(w.id));
+	return [...(primary.length ? primary : timed.length ? timed : snapshot.windows)].sort(
 		(a, b) => (a.windowMinutes ?? Number.POSITIVE_INFINITY) - (b.windowMinutes ?? Number.POSITIVE_INFINITY),
 	);
 }
@@ -222,6 +247,8 @@ export function windowLabel(w: RateLimitWindow): string {
 			return "monthly credits";
 		case "spend_limit":
 			return "spend";
+		case "monthly":
+			return "1mo";
 	}
 	if (w.windowMinutes != null) {
 		const mins = w.windowMinutes;
@@ -395,6 +422,127 @@ export function parseCodexAppServerRateLimits(rateLimits: unknown, capturedAt: n
 	return { source: "codex", capturedAt, activeAt: capturedAt, windows, creditsBalance, monthlyCredits, planType };
 }
 
+function parseKimiReset(v: unknown): number | null {
+	const ms = typeof v === "string" ? Date.parse(v) : NaN;
+	return Number.isFinite(ms) ? ms : null;
+}
+
+/** One `usages.<key>` entry: `used_ratio` (0–1) and an ISO `reset_time`. */
+function kimiUsageWindow(entry: unknown, id: string, windowMinutes: number | null): RateLimitWindow | null {
+	const record = asRecord(entry);
+	const ratio = asNumeric(record?.used_ratio);
+	if (!record || ratio == null) return null;
+	return { id, usedPercent: ratio * 100, resetsAt: parseKimiReset(record.reset_time), windowMinutes };
+}
+
+/** The 5-hour window from the `limits[]` list, for responses without `usages.limit_5h`. */
+function kimiLimitsFiveHour(limits: unknown): RateLimitWindow | null {
+	if (!Array.isArray(limits)) return null;
+	for (const item of limits) {
+		const entry = asRecord(item);
+		const window = asRecord(entry?.window);
+		if (asNumeric(window?.duration) !== 300 || window?.timeUnit !== "TIME_UNIT_MINUTE") continue;
+		const detail = asRecord(entry?.detail);
+		const limit = asNumeric(detail?.limit);
+		const used = asNumeric(detail?.used);
+		if (limit == null || limit <= 0 || used == null) continue;
+		return { id: "five_hour", usedPercent: (used / limit) * 100, resetsAt: parseKimiReset(detail?.resetTime), windowMinutes: 300 };
+	}
+	return null;
+}
+
+/** The usage endpoint under a Kimi Code base URL (one `/v1`, never doubled); null for an invalid URL. */
+export function kimiUsageUrl(baseUrl: string): URL | null {
+	try {
+		const url = new URL(baseUrl.trim());
+		const path = url.pathname.replace(/\/+$/, "");
+		url.pathname = `${path}${path.endsWith("/v1") ? "" : "/v1"}/usages`;
+		return url;
+	} catch {
+		return null;
+	}
+}
+
+/**
+ * Parse the undocumented Kimi Code `GET /v1/usages` response: a 5-hour window
+ * (`usages.limit_5h`, else the 300-minute `limits[]` entry) and a monthly one
+ * (`usages.limit_month_total`). Null when neither is present.
+ */
+export function parseKimiUsage(payload: unknown, capturedAt: number): AgentRateLimitSnapshot | null {
+	const root = asRecord(payload);
+	if (!root) return null;
+	const usages = asRecord(root.usages);
+	const windows = [
+		kimiUsageWindow(usages?.limit_5h, "five_hour", 300) ?? kimiLimitsFiveHour(root.limits),
+		kimiUsageWindow(usages?.limit_month_total, "monthly", null),
+	].filter((w): w is RateLimitWindow => w != null);
+	if (windows.length === 0) return null;
+	return { source: "kimi", capturedAt, activeAt: capturedAt, windows, creditsBalance: null, monthlyCredits: null, planType: null };
+}
+
+/** What `dev3 statusline agy` stores per account; the quota stays as agy sent it. */
+export interface AgyQuotaDump {
+	capturedAt: number;
+	email: string | null;
+	planTier: string | null;
+	quota: unknown;
+}
+
+/** The quota buckets agy reports, in display order, with their window length. `3p` is the
+ *  third-party models inside agy (Claude, GPT-OSS). Any other bucket id follows them. */
+const AGY_BUCKETS: ReadonlyArray<{ id: string; minutes: number }> = [
+	{ id: "gemini-5h", minutes: 300 },
+	{ id: "gemini-weekly", minutes: 10080 },
+	{ id: "3p-5h", minutes: 300 },
+	{ id: "3p-weekly", minutes: 10080 },
+];
+
+/** Windows the header pill leaves to the panel: the other models' limits, which would double its length. */
+const PILL_SECONDARY_WINDOW_IDS: ReadonlySet<string> = new Set(["3p-5h", "3p-weekly"]);
+
+/**
+ * Parse an agy quota dump into a snapshot with one window per live bucket. A bucket
+ * reporting `remaining_fraction` becomes a window (used = 1 - remaining); a
+ * `disabled` one is skipped, and so is one reporting only `remaining_amount`: a
+ * window carries a percentage, and an amount has no total to take one from.
+ * Null when no bucket qualifies.
+ */
+export function parseAgyQuotaDump(dump: AgyQuotaDump, accountKey: string): AgentRateLimitSnapshot | null {
+	const quota = asRecord(dump.quota);
+	if (!quota) return null;
+	const windows: RateLimitWindow[] = [];
+	for (const [id, raw] of Object.entries(quota)) {
+		const bucket = asRecord(raw);
+		const fraction = asFiniteNumber(bucket?.remaining_fraction);
+		if (!bucket || bucket.disabled === true || fraction == null) continue;
+		const resetTime = typeof bucket.reset_time === "string" ? Date.parse(bucket.reset_time) : NaN;
+		const resetsIn = asFiniteNumber(bucket.reset_in_seconds);
+		windows.push({
+			id,
+			usedPercent: Math.max(0, Math.min(100, Math.round((1 - fraction) * 100))),
+			resetsAt: Number.isFinite(resetTime) ? resetTime : resetsIn != null ? dump.capturedAt + resetsIn * 1000 : null,
+			windowMinutes: AGY_BUCKETS.find((known) => known.id === id)?.minutes ?? null,
+		});
+	}
+	if (windows.length === 0) return null;
+	const rank = (id: string) => {
+		const index = AGY_BUCKETS.findIndex((known) => known.id === id);
+		return index === -1 ? AGY_BUCKETS.length : index;
+	};
+	windows.sort((a, b) => rank(a.id) - rank(b.id)); // stable: unknown buckets keep agy's order
+	return {
+		source: "agy",
+		accountId: accountKey,
+		...(dump.email ? { accountLabel: dump.email } : {}),
+		capturedAt: dump.capturedAt,
+		activeAt: dump.capturedAt,
+		windows,
+		creditsBalance: null,
+		monthlyCredits: null,
+		planType: dump.planTier,
+	};
+}
+
 /** Merge a fresh app-server snapshot over the rollout fallback without losing rollout-only windows. */
 export function mergeCodexRateLimitSnapshots(
 	rollout: AgentRateLimitSnapshot | null,
@@ -444,6 +592,7 @@ export function extractCodexSnapshotFromRolloutLines(lines: string[]): AgentRate
 export function worstWindow(report: AgentRateLimitsReport): { source: RateLimitSource; window: RateLimitWindow } | null {
 	let worst: { source: RateLimitSource; window: RateLimitWindow } | null = null;
 	for (const snap of report.snapshots) {
+		if (snap.source === "kimi") continue;
 		for (const win of snap.windows) {
 			if (!worst || win.usedPercent > worst.window.usedPercent) {
 				worst = { source: snap.source, window: win };

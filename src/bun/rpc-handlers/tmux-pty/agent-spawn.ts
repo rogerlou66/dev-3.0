@@ -1,7 +1,10 @@
 import { assertTaskWorkspacePresent } from "../../task-workspace-guard";
 import type { AgentFamily } from "../../../shared/types";
-import { getPrimaryStopTarget } from "../../../shared/types";
+import { getPrimaryStopTarget, taskProtocolMode } from "../../../shared/types";
 import * as data from "../../data";
+import * as git from "../../git";
+import { folderWorkDir } from "../../task-folder";
+import { taskSessionIds } from "../../task-sessions";
 import * as pty from "../../pty-server";
 import * as agents from "../../agents";
 import { autoRoutingContext } from "../../account-router";
@@ -19,7 +22,9 @@ import { handoffPrompt, prepareTaskHandoff, previewTaskHandoff } from "../../con
 import type { HandoffPreview, SpawnAgentResult } from "../../../shared/conversation-handoff-model";
 import { splitTaskPane, AuxPaneUnavailableError, type AuxPaneHandle } from "../../task-aux-panes";
 import { getPushMessage, AGENT_ENV_DEFAULTS, buildAgentEnv, buildCmdScript, generatedScriptLaunch, generatedScriptName, log, writeLaunchScript } from "../shared-pure";
-import { applyAgentHooksToCommand, applyModelVersionNotice, ensureAgentTrust } from "./task-launch";
+import { applyAgentHooksToCommand, applyModelVersionNotice, ensureAgentTrust, notifyBedrockProfileMissing } from "./task-launch";
+import { rootProjectFor } from "../../ops-worktree";
+import { rememberVariantBedrockProfile } from "../../bedrock-profile-pref";
 
 export async function spawnAgentInTask(params: {
 	prompt?: string;
@@ -28,8 +33,12 @@ export async function spawnAgentInTask(params: {
 	agentId: string | null;
 	configId: string | null;
 	accountId?: string | null;
+	/** AWS profile pick (see LaunchVariant); absent → the task's own pick. */
+	bedrockProfile?: string | null;
 	/** Hand the new agent a retelling of this task's newest conversation. */
 	handoff?: boolean;
+	/** The user asked for this pane from the UI: focus moves to it. Absent → background. */
+	focus?: boolean;
 }): Promise<SpawnAgentResult> {
 	log.info("→ spawnAgentInTask", { taskId: params.taskId.slice(0, 8), agentId: params.agentId, configId: params.configId, handoff: params.handoff === true, promptChars: params.prompt?.length ?? 0 });
 
@@ -39,13 +48,18 @@ export async function spawnAgentInTask(params: {
 	if (!task.worktreePath) {
 		throw new Error("Task has no worktree — cannot spawn agent");
 	}
-	assertTaskWorkspacePresent(project, task.worktreePath);
+	assertTaskWorkspacePresent(project, task.worktreePath, task);
 	await assertLaunchAgentsInstalled([{ agentId: params.agentId, configId: params.configId }]);
 
 	// Written BEFORE the split on purpose: a conversation that cannot be retold
 	// must fail with no pane opened, rather than leave a bare agent standing where
 	// the user asked for a takeover.
-	const handoff = params.handoff ? await prepareTaskHandoff(task) : null;
+	const handoff = params.handoff
+		? await prepareTaskHandoff(task, {
+			...(folderWorkDir(project, task) ? { containerDir: git.taskDir(project, task) } : {}),
+			sessionIds: taskSessionIds(project, task, task.worktreePath),
+		})
+		: null;
 	if (params.handoff && !handoff) {
 		throw new Error("Nothing to hand over: no parseable agent transcript has been written for this task yet.");
 	}
@@ -55,11 +69,12 @@ export async function spawnAgentInTask(params: {
 	// and held until the pane went quiet — but the hold is deferred by ANY human
 	// keystroke in the task, and the user is invariably still typing in the pane he
 	// spawned this from, so the pointer sat there until he pressed Enter (seq 1775).
+	const rootProject = rootProjectFor(project, task);
 	const ctx: agents.TemplateContext = {
 		taskTitle: "",
 		taskDescription: handoff ? handoffPrompt(handoff, params.prompt) : (params.prompt ?? ""),
 		projectName: project.name,
-		projectPath: project.path,
+		projectPath: rootProject.path,
 		worktreePath: task.worktreePath,
 	};
 
@@ -74,14 +89,21 @@ export async function spawnAgentInTask(params: {
 	// Pre-assign a session ID for Claude so we can recover this pane later
 	const freshSessionId = crypto.randomUUID();
 	// Per-launch account for THIS extra pane (independent of the main pane's).
-	const projectEnv = await repoConfig.resolveProjectEnv(project, task.worktreePath, { foreignCode: task.foreignCode });
+	const projectEnv = await repoConfig.resolveProjectEnv(rootProject, task.worktreePath, { foreignCode: task.foreignCode });
 	const reservationKey = `${task.id}:spawn:${freshSessionId}`;
 	const cmdOptions: agents.CommandOptions = {
 		sessionId: freshSessionId,
 		accountId: params.accountId,
+		projectEnv,
+		foreignCode: task.foreignCode,
+		bedrockProfile: params.bedrockProfile !== undefined ? params.bedrockProfile : task.bedrockProfile,
 		autoRouting: await autoRoutingContext(project, reservationKey, projectEnv),
+		protocolMode: taskProtocolMode(project, task),
 	};
 	let launchAccountId = params.accountId;
+	let launchBedrockProfile: string | null | undefined;
+	let projectLogin = false;
+	rememberVariantBedrockProfile(project.id, [params]);
 
 	if (params.agentId) {
 		const resolved = await agents.resolveCommandForAgent(params.agentId, params.configId, ctx, cmdOptions);
@@ -91,11 +113,15 @@ export async function spawnAgentInTask(params: {
 		resolvedAgentFamily = resolved.agentFamily;
 		resolvedLaunchModel = resolved.launchModel;
 		if (resolved.resolvedAccountId !== undefined) launchAccountId = resolved.resolvedAccountId;
+		if (resolved.projectLoginKept) launchAccountId = undefined;
+		projectLogin = !!resolved.projectLoginKept;
+		launchBedrockProfile = resolved.resolvedBedrockProfile;
+		if (resolved.bedrockProfileMissing) await notifyBedrockProfileMissing(task);
 		launchedAgentId = resolved.agent?.id ?? params.agentId;
 		launchedConfigId = resolved.config?.id ?? params.configId;
 	} else {
 		const resolved = await agents.resolveCommandForProject(
-			project,
+			rootProject,
 			task.title,
 			// A takeover replaces the brief: the retelling already carries the original
 			// request, so re-launching on the raw description would start the work twice.
@@ -110,6 +136,10 @@ export async function spawnAgentInTask(params: {
 		resolvedAgentFamily = resolved.agentFamily;
 		resolvedLaunchModel = resolved.launchModel;
 		if (resolved.resolvedAccountId !== undefined) launchAccountId = resolved.resolvedAccountId;
+		if (resolved.projectLoginKept) launchAccountId = undefined;
+		projectLogin = !!resolved.projectLoginKept;
+		launchBedrockProfile = resolved.resolvedBedrockProfile;
+		if (resolved.bedrockProfileMissing) await notifyBedrockProfileMissing(task);
 		launchedAgentId = resolved.agent?.id ?? null;
 		launchedConfigId = resolved.config?.id ?? null;
 	}
@@ -123,7 +153,7 @@ export async function spawnAgentInTask(params: {
 		...buildAgentEnv(extraEnv, task.id),
 		...ensureArtifactTemplateEnv(project, task, task.worktreePath),
 	};
-	await ensureAgentTrust(task.worktreePath, project.path, resolvedBaseCmd, launchAccountId, task.foreignCode, resolvedAgentFamily, env);
+	await ensureAgentTrust(task.worktreePath, rootProject.path, resolvedBaseCmd, launchAccountId, task.foreignCode, resolvedAgentFamily, env);
 	tmuxCmd = await applyAgentHooksToCommand(task.worktreePath, resolvedBaseCmd, tmuxCmd, {
 		stopTarget: getPrimaryStopTarget(project.autoReviewEnabled, task.taskType),
 		family: resolvedAgentFamily,
@@ -162,6 +192,7 @@ export async function spawnAgentInTask(params: {
 			socket,
 			tmuxCommand: `bash "${scriptPath}"`,
 			nativeLaunch: generatedScriptLaunch(scriptPath),
+			focus: params.focus === true,
 		});
 	} catch (err) {
 		log.error("spawnAgentInTask failed", { taskId: params.taskId.slice(0, 8), error: String(err) });
@@ -186,9 +217,11 @@ export async function spawnAgentInTask(params: {
 		configId: launchedConfigId,
 		accountId: launchAccountId,
 		agentFamily: resolvedAgentFamily,
+		...(launchBedrockProfile !== undefined ? { bedrockProfile: launchBedrockProfile } : {}),
+		...(projectLogin ? { projectLogin: true } : {}),
 	};
 	if (handle.backend === "native") {
-		const { sessionId: _sessionId, paneId: _paneId, ...attribution } = paneEntry;
+		const { sessionId: _sessionId, paneId: _paneId, bedrockProfile: _bedrockProfile, projectLogin: _projectLogin, ...attribution } = paneEntry;
 		await writeNativeAgentAttribution(scriptPath, attribution);
 	}
 	const existingPanes = task.sessionState?.panes ?? [];
@@ -238,7 +271,7 @@ export async function previewTaskHandoffHandler(params: { taskId: string; projec
 	const project = await data.getProject(params.projectId);
 	const task = await data.getTask(project, params.taskId);
 	try {
-		return await previewTaskHandoff(task);
+		return await previewTaskHandoff(task, { sessionIds: taskSessionIds(project, task, task.worktreePath) });
 	} catch (error) {
 		log.warn("previewTaskHandoff failed; offering no handoff", { taskId: params.taskId.slice(0, 8), error: String(error) });
 		return null;

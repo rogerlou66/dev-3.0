@@ -1,6 +1,7 @@
 import type { Project, Task } from "../shared/types";
 import { TERMINAL_STATUSES } from "../shared/types";
 import { wrapArtifactMessage } from "../shared/agent-message-envelope";
+import { heldBehindPrompt } from "../shared/agent-prompt-delivery";
 import {
 	liveDeleteDoc,
 	liveEmit,
@@ -53,13 +54,13 @@ export async function runLiveOp(
 	sendToAgent: LiveAgentSender,
 ): Promise<unknown> {
 	try {
-		if (op === "state") return await readLiveState(project.path, task.id);
+		if (op === "state") return await readLiveState(project, task.id);
 		if (TERMINAL_STATUSES.includes(task.status)) {
 			throw new LiveOpError(`task is ${task.status}; its live artifact is read-only`, "read-only");
 		}
 		const now = Date.now();
 		if (op === "emit") {
-			return await mutateLiveState(project.path, task.id, (draft) => ({
+			return await mutateLiveState(project, task.id, (draft) => ({
 				result: liveEmit(draft, { name: String(args.name ?? ""), payload: args.payload, now }),
 				changes: [],
 				dirty: true,
@@ -70,8 +71,9 @@ export async function runLiveOp(
 			if (!text) throw new LiveOpError("Nothing to send", "invalid");
 			const title = task.liveArtifact?.page.title ?? "Live page";
 			const rev = task.liveArtifact?.pageRev ?? 1;
-			await sendToAgent(task, wrapArtifactMessage(text, { title: `${title} (live)`, version: rev, versionCount: rev }));
-			return { sent: true };
+			const delivery = await sendToAgent(task, wrapArtifactMessage(text, { title: `${title} (live)`, version: rev, versionCount: rev }));
+			// The page can say "waits for the agent's prompt" instead of "sent".
+			return heldBehindPrompt(delivery as { status?: string; reason?: string } | null) ? { sent: true, held: true } : { sent: true };
 		}
 		if (op !== "set" && op !== "patch" && op !== "delete") throw new LiveOpError(`Unknown live operation "${op}"`, "invalid");
 		const write = {
@@ -81,7 +83,7 @@ export async function runLiveOp(
 			now,
 			ifRev: optionalRev(args.ifRev),
 		};
-		return await mutateLiveState(project.path, task.id, (draft) => {
+		return await mutateLiveState(project, task.id, (draft) => {
 			let change: LiveChange | null;
 			if (op === "set") change = liveSetDoc(draft, { ...write, data: args.data });
 			else if (op === "patch") change = livePatchDoc(draft, { ...write, patch: args.patch });

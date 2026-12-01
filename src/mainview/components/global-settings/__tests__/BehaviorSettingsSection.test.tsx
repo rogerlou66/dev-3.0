@@ -24,6 +24,8 @@ function renderSection(settings: Partial<GlobalSettings> = {}) {
 	const onReviewModePromptChange = vi.fn();
 	const onOpenArtifactsInPopupToggle = vi.fn();
 	const onArtifactTemplateChange = vi.fn();
+	const onAutoHibernateChange = vi.fn();
+	const onAutoHibernateConfirmChange = vi.fn();
 	render(
 		<I18nProvider>
 			<BehaviorSettingsSection
@@ -35,7 +37,10 @@ function renderSection(settings: Partial<GlobalSettings> = {}) {
 				onArtifactTemplateChange={onArtifactTemplateChange}
 				onArtifactTemplatePathChange={vi.fn()}
 				onSuggestCompletingTasksAfterMergeToggle={vi.fn()}
+				onCompletionOfferStyleChange={vi.fn()}
 				onAgentLaunchAutoApproveChange={vi.fn()}
+				onAutoHibernateChange={onAutoHibernateChange}
+				onAutoHibernateConfirmChange={onAutoHibernateConfirmChange}
 				onTaskSortOrderChange={vi.fn()}
 				onTaskOpenModeChange={vi.fn()}
 				onTipsDisabledToggle={vi.fn()}
@@ -47,8 +52,50 @@ function renderSection(settings: Partial<GlobalSettings> = {}) {
 	);
 	const textarea = screen.getByLabelText("settings.reviewModePrompt") as HTMLTextAreaElement;
 	const reset = screen.getByRole("button", { name: "settings.reviewModePromptReset" });
-	return { textarea, reset, onReviewModePromptChange, onOpenArtifactsInPopupToggle, onArtifactTemplateChange };
+	return { textarea, reset, onReviewModePromptChange, onOpenArtifactsInPopupToggle, onArtifactTemplateChange, onAutoHibernateChange, onAutoHibernateConfirmChange };
 }
+
+describe("automatic hibernation policy", () => {
+	it.each([undefined, null, "1440", -1, 0, Number.NaN, Number.POSITIVE_INFINITY])("stays off for absent or invalid saved duration %s", (value) => {
+		renderSection({ autoHibernateMinutes: value as number });
+		expect(screen.getByRole("switch", { name: "settings.autoHibernate" })).toHaveAttribute("aria-checked", "false");
+		expect(screen.queryByRole("spinbutton", { name: "settings.autoHibernateAfter" })).not.toBeInTheDocument();
+	});
+
+	it("enables an explicitly disabled policy with the default threshold", async () => {
+		const { onAutoHibernateChange } = renderSection({ autoHibernateMinutes: 0 });
+		expect(screen.queryByRole("spinbutton", { name: "settings.autoHibernateAfter" })).not.toBeInTheDocument();
+		await userEvent.click(screen.getByRole("switch", { name: "settings.autoHibernate" }));
+		expect(onAutoHibernateChange).toHaveBeenCalledWith(1440);
+	});
+
+	it("saves a custom confirmation delay separately from the threshold", async () => {
+		const { onAutoHibernateConfirmChange, onAutoHibernateChange } = renderSection({ autoHibernateMinutes: 1440 });
+		const input = screen.getByRole("spinbutton", { name: "settings.autoHibernateConfirmAfter" });
+		await userEvent.clear(input);
+		await userEvent.type(input, "10");
+		await userEvent.tab();
+		expect(onAutoHibernateConfirmChange).toHaveBeenCalledWith(10);
+		expect(onAutoHibernateChange).not.toHaveBeenCalled();
+	});
+
+	it("persists a custom duration on blur, rejects zero, and switches off explicitly", async () => {
+		const { onAutoHibernateChange } = renderSection({ autoHibernateMinutes: 60 });
+		const input = screen.getByRole("spinbutton", { name: "settings.autoHibernateAfter" });
+		await userEvent.clear(input);
+		await userEvent.type(input, "15");
+		expect(onAutoHibernateChange).not.toHaveBeenCalled();
+		await userEvent.tab();
+		expect(onAutoHibernateChange).toHaveBeenLastCalledWith(15);
+		onAutoHibernateChange.mockClear();
+		await userEvent.clear(input);
+		await userEvent.type(input, "0");
+		await userEvent.tab();
+		expect(onAutoHibernateChange).not.toHaveBeenCalled();
+		await userEvent.click(screen.getByRole("switch", { name: "settings.autoHibernate" }));
+		expect(onAutoHibernateChange).toHaveBeenCalledWith(0);
+	});
+});
 
 describe("BehaviorSettingsSection — review prompt", () => {
 	it("prefills the built-in prompt and keeps reset disabled while untouched", () => {

@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { TaskRefText } from "../TaskRefText";
 import { ACTIVE_STATUSES, getTaskOverview } from "../../../shared/types";
 import { markTrafficSeen } from "../../agent-traffic";
-import { useLocale, useT, type TranslationKey } from "../../i18n";
+import { useLocale, useT, type TFunction, type TranslationKey } from "../../i18n";
 import { useGlobalShortcut } from "../../hooks/useGlobalShortcut";
 import { useNarrowViewport } from "../../hooks/useNarrowViewport";
 import { getOverlayLayerElements } from "../../utils/overlay-layers";
@@ -56,10 +57,11 @@ import {
 	admits,
 	scopeProjectIds,
 } from "./traffic-scope";
+import { OPEN_SETTINGS_SECTION_EVENT } from "../../state";
 import "./traffic-orbit.css";
 import "./traffic-nodes.css";
 
-interface Props {
+export interface AgentTrafficScreenProps {
 	/** The project the user came from; seeds the scope filter, nothing else. */
 	projectId: string | null;
 	/**
@@ -100,6 +102,16 @@ const verdictKey = (status: string): TranslationKey => {
 	}
 };
 
+/** The statusbar's history sentence; `retentionDays` is null when history is kept forever. */
+function retentionStatus(t: TFunction, retentionDays: number | null, oldestDay: string | undefined): string {
+	if (retentionDays === null) {
+		return oldestDay ? t("traffic.retentionForever", { oldest: oldestDay }) : t("traffic.retentionEmptyForever");
+	}
+	return oldestDay
+		? t.plural("traffic.retention", retentionDays, { oldest: oldestDay })
+		: t.plural("traffic.retentionEmpty", retentionDays);
+}
+
 /**
  * The Agent traffic screen: one routed destination, the same on every width.
  *
@@ -108,7 +120,7 @@ const verdictKey = (status: string): TranslationKey => {
  * path in analytics. It is a route now — the shell above it is the ordinary one,
  * so this component owns nothing but its own content.
  */
-export default function AgentTrafficScreen(props: Props) {
+export default function AgentTrafficScreen(props: AgentTrafficScreenProps) {
 	return (
 		<div className="traffic-screen" data-testid="agent-traffic-screen">
 			<div className="traffic-frame">
@@ -353,7 +365,7 @@ const ENTRY_WINDOW = "hour";
 /** What `Live` returns to — unchanged, and deliberately not {@link ENTRY_WINDOW}. */
 const LIVE_WINDOW = "day";
 
-function TrafficView({ projectId, focus, onOpenTask }: Props) {
+function TrafficView({ projectId, focus, onOpenTask }: AgentTrafficScreenProps) {
 	const t = useT();
 	const [locale] = useLocale();
 	const [windowSize, setWindowSize] = useState(ENTRY_WINDOW);
@@ -370,6 +382,11 @@ function TrafficView({ projectId, focus, onOpenTask }: Props) {
 	const notifications = useNotificationTraffic(
 		data.loading ? null : data.projects.map((project) => project.id),
 	);
+	// The earliest day over every project's messages and the notifications; unknown (no clamp) until all have answered.
+	const calendarOldestDay =
+		data.archiveBoundsKnown && notifications.status === "ready"
+			? [data.oldestDay, notifications.oldestDay].filter((day): day is string => !!day).sort()[0] ?? null
+			: undefined;
 	const { experiment, choose } = useTrafficExperiment();
 	// Arriving without a project opens on the active projects, not on all of them:
 	// eighteen empty blocks are eighteen blocks of stage the busy two could have
@@ -1170,6 +1187,7 @@ function TrafficView({ projectId, focus, onOpenTask }: Props) {
 								<TrafficPeriodPicker
 									value={windowSize}
 									retentionDays={data.retentionDays}
+									oldestDay={calendarOldestDay}
 									onChange={(value) => {
 										setWindowSize(value);
 										clearSelection();
@@ -1269,7 +1287,9 @@ function TrafficView({ projectId, focus, onOpenTask }: Props) {
 									{senderLabel(record.row, t("traffic.node.you"))} → #{record.row.toSeq}
 								</b>
 								<h3 className="streamer-private">
-									{record.row.subject || t("traffic.orbit.noSubject")}
+									{record.row.subject
+										? <TaskRefText text={record.row.subject} contextProjectId={record.row.fromProjectId ?? record.row.toProjectId} />
+										: t("traffic.orbit.noSubject")}
 								</h3>
 								<p className="streamer-private">
 									{[record.row.fromTitle, record.row.toTitle]
@@ -1310,8 +1330,9 @@ function TrafficView({ projectId, focus, onOpenTask }: Props) {
 								{record.row.bodyKind === "spill-pointer" && (
 									<p>{t("traffic.spilled")}</p>
 								)}
+								{/* A bare ref is the sender's: the agent who wrote it names tasks on its own board. */}
 								<pre className="traffic-body streamer-private">
-									{record.row.body}
+									<TaskRefText text={record.row.body} contextProjectId={record.row.fromProjectId ?? record.row.toProjectId} />
 								</pre>
 								{record.row.spillPath && (
 									<code className="streamer-private">
@@ -1531,15 +1552,27 @@ function TrafficView({ projectId, focus, onOpenTask }: Props) {
 			</div>
 			<footer className="traffic-statusbar">
 				<span>
-					{data.oldestDay
-						? t("traffic.retention", {
-								days: String(data.retentionDays),
-								oldest: data.oldestDay,
-							})
-						: t("traffic.retentionEmpty", {
-								days: String(data.retentionDays),
-							})}{" "}
-					·{" "}
+					{data.retentionLoaded ? (
+						<>
+							<button
+								type="button"
+								className="traffic-retention-link"
+								onClick={() =>
+									window.dispatchEvent(
+										new CustomEvent(OPEN_SETTINGS_SECTION_EVENT, {
+											detail: { section: "system", anchor: "log-retention" },
+										}),
+									)
+								}
+							>
+								{retentionStatus(t, data.retentionDays, data.oldestDay)}
+							</button>{" "}
+							·{" "}
+						</>
+					) : (
+						// Holds the line until the first page says how long history is kept.
+						<span aria-hidden="true">&nbsp;</span>
+					)}
 					{t("traffic.shownCount", {
 						shown: String(visible.length),
 						total: String(records.length),

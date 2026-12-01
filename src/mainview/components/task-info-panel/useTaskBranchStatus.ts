@@ -7,6 +7,7 @@ import {
 	type Project,
 	type Task,
 	type TaskPRBadgeInfo,
+	hasGitWorkflow,
 	resolveTaskCompareBaseBranch,
 } from "../../../shared/types";
 import { isLivePullRequest } from "../../utils/taskPrBadge";
@@ -29,10 +30,8 @@ interface UseTaskBranchStatusParams {
 	isTaskActive: boolean;
 	/**
 	 * When false the hook is inert: no status polling, no git-op refresh
-	 * listener, `branchStatus` stays null. Lets a component that renders on
-	 * both desktop and narrow viewports own a single hook instance for the
-	 * narrow layout without double-polling next to `TaskGitActions` (which
-	 * runs its own instance on desktop). Defaults to true.
+	 * listener, `branchStatus` stays null. The task header turns it off for a
+	 * task with no Git bar. Defaults to true.
 	 */
 	enabled?: boolean;
 }
@@ -56,6 +55,8 @@ function requestBranchStatus(
 }
 
 function getDefaultTaskCompareRef(taskBaseBranch: string, project: Project): string {
+	// An Operations task's base is its own repo's, stored on the task; the backend resolves the ref.
+	if (project.kind === "virtual") return "";
 	const projectBaseBranch = project.defaultBaseBranch || "main";
 	const projectDefaultCompareRef = project.defaultCompareRef;
 
@@ -152,6 +153,8 @@ export function useTaskBranchStatus({
 				checks: TaskPRBadgeInfo["checks"];
 				prTitle: TaskPRBadgeInfo["prTitle"];
 				isDraft: TaskPRBadgeInfo["isDraft"];
+				authorLogin?: TaskPRBadgeInfo["authorLogin"];
+				lastCommitAt?: TaskPRBadgeInfo["lastCommitAt"];
 			};
 			if (detail.projectId !== project.id || detail.taskId !== task.id || detail.prNumber == null) return;
 			setPrStatusEntry({
@@ -168,6 +171,8 @@ export function useTaskBranchStatus({
 					checks: detail.checks ?? [],
 					prTitle: detail.prTitle,
 					isDraft: detail.isDraft,
+					authorLogin: detail.authorLogin,
+					lastCommitAt: detail.lastCommitAt,
 				},
 			});
 		}
@@ -193,6 +198,14 @@ export function useTaskBranchStatus({
 		setErrorEntry(null);
 	}, []);
 
+	// A merge offer can be answered after this task view is gone (from the dialog or
+	// another surface); only a view still on screen sends the user home.
+	const viewMountedRef = useRef(true);
+	useEffect(() => {
+		viewMountedRef.current = true;
+		return () => { viewMountedRef.current = false; };
+	}, []);
+
 	const completeTask = useCallback(() => {
 		void moveTaskToStatus({
 			task,
@@ -204,7 +217,7 @@ export function useTaskBranchStatus({
 			revertOnFailure: false,
 			// Land on the user's home surface: fullscreen open-mode → the board,
 			// split open-mode → the split task view with nothing selected.
-			afterOptimistic: () => navigate(taskClosedHomeRoute(project.id, getTaskOpenMode())),
+			afterOptimistic: () => { if (viewMountedRef.current) navigate(taskClosedHomeRoute(project.id, getTaskOpenMode())); },
 		});
 	}, [dispatch, navigate, project, task, t]);
 
@@ -216,7 +229,7 @@ export function useTaskBranchStatus({
 		}
 	}, [navigate, project.id, task.id]);
 
-	// Offers the "Branch Merged → complete the task?" popup when the branch is
+	// Offers the "Branch Merged → complete the task?" offer when the branch is
 	// fully merged into its base. `force` is set when the user explicitly clicks
 	// the git refresh button: it re-asks even after a prior dismissal or within
 	// the same session (bypassing both the in-memory once-guard and the backend
@@ -360,6 +373,8 @@ export function useTaskBranchStatus({
 				toast.info(t("infoPanel.createPRAgentStarted"), { taskId: task.id, quietWhileTaskInView: true });
 			} else if (delivery.status === "unconfirmed") {
 				toast.info(t("infoPanel.createPRAgentUnconfirmed"), { taskId: task.id });
+			} else if (delivery.status === "held") {
+				// The pane shows a prompt: the app's own toast says it waits for the answer.
 			} else {
 				toast.error(t(undeliveredMessageKey(delivery, "infoPanel.createPRAgentNoPane")), { taskId: task.id });
 			}
@@ -434,7 +449,9 @@ export function useTaskBranchStatus({
 		return () => window.removeEventListener("rpc:gitOpCompleted", onGitOpCompleted);
 	}, [applyStatus, cacheKey, compareRef, completeTask, enabled, handleCreatePR, openTask, project.id, task.customTitle, task.id, task.manualCompletion, task.status, task.title, t]);
 
-	const handleRefreshStatus = useCallback(async () => {
+	// `manual` is the Refresh button: it re-offers a dismissed merge prompt and
+	// toasts failures. Opening the phone git sheet refreshes without either.
+	const refreshStatus = useCallback(async (manual: boolean) => {
 		if (refreshingStatus || !isTaskActive || !task.worktreePath) {
 			return;
 		}
@@ -453,15 +470,15 @@ export function useTaskBranchStatus({
 			]);
 			applyStatus(cacheKey, status);
 			if (status.prNumber != null && task.prNumber == null) await api.request.refreshTaskPrStatus({ taskId: task.id, projectId: project.id, force: false });
-			// A manual click is a force re-check: re-offer completion even if the
-			// user dismissed the popup earlier for this same merged head.
-			await offerMergeCompletionIfMerged(status, { force: true });
+			await offerMergeCompletionIfMerged(status, { force: manual });
 		} catch (err) {
 			setErrorEntry({ key: cacheKey, message: String(err) });
-			toast.error(t("infoPanel.refreshStatusFailed", { error: String(err) }), { taskId: task.id });
+			if (manual) toast.error(t("infoPanel.refreshStatusFailed", { error: String(err) }), { taskId: task.id });
 		}
 		setRefreshingStatus(false);
 	}, [applyStatus, cacheKey, compareRef, isTaskActive, offerMergeCompletionIfMerged, project.id, refreshingStatus, task.id, task.prNumber, task.worktreePath, t]);
+	const handleRefreshStatus = useCallback(() => refreshStatus(true), [refreshStatus]);
+	const refreshStatusQuietly = useCallback(() => refreshStatus(false), [refreshStatus]);
 
 	const handleRebase = useCallback(async () => {
 		if (rebasing) {
@@ -488,7 +505,7 @@ export function useTaskBranchStatus({
 					toast.info(t("infoPanel.rebaseAgentStarted"), { taskId: task.id });
 				} else if (delivery.status === "unconfirmed") {
 					toast.info(t("infoPanel.rebaseAgentUnconfirmed"), { taskId: task.id });
-				} else {
+				} else if (delivery.status !== "held") {
 					toast.error(t(undeliveredMessageKey(delivery, "infoPanel.rebaseAgentNoPane")), { taskId: task.id });
 				}
 			} else {
@@ -523,6 +540,7 @@ export function useTaskBranchStatus({
 				toast.info(t("infoPanel.commitAgentStarted"), { taskId: task.id });
 			} else if (delivery.status === "unconfirmed") {
 				toast.info(t("infoPanel.commitAgentUnconfirmed"), { taskId: task.id });
+			} else if (delivery.status === "held") {
 			} else {
 				toast.error(t(undeliveredMessageKey(delivery, "infoPanel.commitAgentNoPane")), { taskId: task.id });
 			}
@@ -539,6 +557,9 @@ export function useTaskBranchStatus({
 		branchStatus && { number: branchStatus.prNumber, state: branchStatus.prState },
 		task.prStatusCache && { number: task.prStatusCache.number, state: task.prStatusCache.mergeState?.state },
 	]) ? "pull-request" : "local-squash";
+	// The local squash commits in the project folder, which a gitless project's
+	// other tasks share; only a pull request may land an own-worktree task there.
+	const localMergeBlocked = mergeRoute === "local-squash" && !hasGitWorkflow(project);
 
 	/**
 	 * Two routes, two confirmations. Merging the PR is not destructive — GitHub
@@ -653,6 +674,8 @@ export function useTaskBranchStatus({
 		handlePush,
 		handleRebase,
 		handleRefreshStatus,
+		refreshStatusQuietly,
+		localMergeBlocked,
 		merging,
 		mergeRoute,
 		pushing,
@@ -666,7 +689,7 @@ export function useTaskBranchStatus({
 
 /**
  * Everything `useTaskBranchStatus` returns — status data plus the git action
- * handlers. Passed as a prop where a parent owns the single hook instance
- * (narrow-viewport TaskInfoPanel → TaskGitActionsSheet).
+ * handlers. The task header owns the single instance and shares it through its
+ * scope with the Git bar's items and the narrow sheet (`task-header/scope.tsx`).
  */
 export type TaskBranchStatusController = ReturnType<typeof useTaskBranchStatus>;

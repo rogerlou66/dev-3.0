@@ -1,12 +1,17 @@
 import { syncGlobalSettingsCache } from "../../global-settings-cache";
 import { setHiddenControlsForTests } from "../../hidden-controls";
-import { act, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import GlobalSettings from "../GlobalSettings";
 import { I18nProvider } from "../../i18n";
+import { toast } from "../../toast";
 import type { CodingAgent, GlobalSettings as GlobalSettingsType } from "../../../shared/types";
 import type { SettingsSectionId } from "../../state";
 import type { SettingsEntryAnchor } from "../../settings-registry";
+import type { Context } from "cordis";
+import { applyBuiltinPlugins } from "../../plugins/runtime";
+import { getAppRoot } from "../../plugins/root";
+import { BUILTIN_SETTINGS_SECTIONS_PLUGIN } from "../../settings-sections/builtins";
 
 vi.mock("../../zoom", () => ({
 	getZoom: vi.fn(() => 1.0),
@@ -28,6 +33,8 @@ vi.mock("../../rpc", () => ({
 			getAgents: vi.fn(),
 			saveAgents: vi.fn(),
 			getGlobalSettings: vi.fn(),
+			getLogRetentionUsage: vi.fn().mockResolvedValue({ days: [] }),
+			setLogRetention: vi.fn(),
 			getRemoteAccessStatus: vi.fn().mockResolvedValue({ running: true, port: 51473, failure: null }),
 			retryRemoteAccess: vi.fn().mockResolvedValue({ running: true, port: 51473, failure: null }),
 			saveGlobalSettings: vi.fn(),
@@ -41,6 +48,7 @@ vi.mock("../../rpc", () => ({
 				.fn()
 				.mockResolvedValue({ available: true, tmuxSupported: true, diagnostics: [] }),
 			getNewTaskTerminalBackend: vi.fn().mockResolvedValue({ backend: null }),
+			getAppVersion: vi.fn().mockResolvedValue({ version: "0.0.0", channel: "stable", leanProtocolForcedByEnv: false }),
 			getShellAvailability: vi.fn().mockResolvedValue({
 				resolved: { path: "/bin/zsh", flavor: "zsh", requested: "auto", fellBack: false },
 				installed: { zsh: "/bin/zsh", bash: "/bin/bash", sh: "/bin/sh" },
@@ -53,6 +61,13 @@ vi.mock("../../rpc", () => ({
 			// Model catalog surfaces: an empty catalog keeps them quiet, which is
 			// what every assertion in this suite assumes.
 			modelCatalogGet: vi.fn().mockResolvedValue({ providers: [], models: [] }),
+			claudeModStatus: vi.fn().mockResolvedValue({
+				modId: "prismantis",
+				claudeAvailable: true,
+				installed: false,
+				enabled: false,
+				version: null,
+			}),
 			modelSidecarStatus: vi.fn().mockResolvedValue({
 				running: false,
 				starting: false,
@@ -171,11 +186,14 @@ async function pickFromSelect(user: ReturnType<typeof userEvent.setup>, triggerI
 }
 
 describe("GlobalSettings", () => {
+	beforeAll(() => applyBuiltinPlugins([], [BUILTIN_SETTINGS_SECTIONS_PLUGIN]));
 	beforeEach(() => {
 		vi.clearAllMocks();
 		localStorage.clear();
 		setViewport(1024);
 		document.documentElement.dataset.theme = "dark";
+		// The Simplified Mode tests leave its preset applied, which hides the Keyboard category.
+		setHiddenControlsForTests([]);
 	});
 
 	describe("initial load", () => {
@@ -279,7 +297,7 @@ describe("GlobalSettings", () => {
 			await waitForLoad();
 			expect(screen.getByText("Dark").closest("button")).toHaveAttribute("aria-pressed", "true");
 			await user.click(screen.getByRole("button", { name: /^cmux / }));
-			expect(screen.getByText("Light").closest("button")).toBeDisabled();
+			expect(screen.getByText("Light").closest("button")).toBeEnabled();
 
 			act(() => window.dispatchEvent(new CustomEvent("rpc:globalSettingsUpdated", {
 				detail: { ...mockGlobalSettings, appearancePreset: "cmux", theme: "light" },
@@ -293,7 +311,7 @@ describe("GlobalSettings", () => {
 			}));
 
 			await user.click(screen.getByRole("button", { name: "Appearance" }));
-			await user.click(screen.getByRole("button", { name: /^Default / }));
+			await user.click(screen.getByRole("button", { name: /^Light / }));
 			act(() => window.dispatchEvent(new CustomEvent("rpc:globalSettingsUpdated", {
 				detail: { ...mockGlobalSettings, appearancePreset: "default", theme: "light", taskSortOrder: "newest-first" },
 			})));
@@ -351,6 +369,61 @@ describe("GlobalSettings", () => {
 			expect(document.documentElement.dataset.theme).toBe("dark");
 			expect(localStorage.getItem("dev3-theme")).toBe("system");
 			expect(mockedApi.request.setTmuxTheme).toHaveBeenCalledWith({ theme: "dark", preference: "system", appearancePreset: "default" });
+		});
+	});
+
+	describe("beige tone sliders", () => {
+		const beigeCalls = () =>
+			vi.mocked(mockedApi.request.setTmuxTheme).mock.calls.filter(([p]) => p.preference === "beige");
+
+		it("saves the latest Beige tone with a new theme before the slider settles", async () => {
+			setupMocks(mockAgents, { ...mockGlobalSettings, beigeDepth: 0.15, beigeWarmth: 0.5 });
+			const user = userEvent.setup();
+			renderGlobalSettings();
+			await waitForLoad();
+			await user.click(screen.getByText("Beige"));
+			const before = beigeCalls().length;
+
+			fireEvent.change(document.getElementById("beige-depth")!, { target: { value: "80" } });
+			fireEvent.change(document.getElementById("beige-warmth")!, { target: { value: "90" } });
+			await user.click(screen.getByText("Dark"));
+			await new Promise((r) => setTimeout(r, 400));
+
+			expect(beigeCalls()).toHaveLength(before);
+			expect(mockedApi.request.setTmuxTheme).toHaveBeenLastCalledWith({ theme: "dark", preference: "dark", appearancePreset: "default", beigeTone: { depth: 0.8, warmth: 0.9 } });
+		});
+
+		it("moves the slider to a tone saved from another window", async () => {
+			setupMocks();
+			const user = userEvent.setup();
+			renderGlobalSettings();
+			await waitForLoad();
+			await user.click(screen.getByText("Beige"));
+
+			act(() => {
+				window.dispatchEvent(new CustomEvent("rpc:globalSettingsUpdated", {
+					detail: { ...mockGlobalSettings, theme: "beige", beigeDepth: 0.42, beigeWarmth: 0.5 },
+				}));
+			});
+
+			await waitFor(() => expect((document.getElementById("beige-depth") as HTMLInputElement).value).toBe("42"));
+		});
+
+		it("hands the last tone to the terminal when Settings closes mid-settle", async () => {
+			setupMocks();
+			const user = userEvent.setup();
+			const { unmount } = renderGlobalSettings();
+			await waitForLoad();
+			await user.click(screen.getByText("Beige"));
+
+			fireEvent.change(document.getElementById("beige-warmth")!, { target: { value: "90" } });
+			unmount();
+
+			expect(mockedApi.request.setTmuxTheme).toHaveBeenLastCalledWith({
+				theme: "light",
+				preference: "beige",
+				beigeTone: expect.objectContaining({ warmth: 0.9 }),
+			});
 		});
 	});
 
@@ -462,6 +535,43 @@ describe("GlobalSettings", () => {
 			const saved = mockedApi.request.saveGlobalSettings.mock.calls.map((c) => c[0]);
 			expect(saved.some((s) => s.defaultConfigId !== "cfg-1")).toBe(false);
 			expect(saved[saved.length - 1]).toEqual({ ...stored, watchByDefault: true });
+		});
+	});
+
+	describe("feature tips switch", () => {
+		function getTipsSwitch() {
+			return screen.getByRole("switch", { name: "Show feature tips" });
+		}
+
+		it("reads as on, with the accent track, while tips are shown", async () => {
+			setupMocks();
+			renderGlobalSettings("tasks");
+			await waitForLoad();
+
+			await waitFor(() => expect(getTipsSwitch()).toHaveAttribute("aria-checked", "true"));
+			expect(getTipsSwitch()).toHaveClass("bg-accent");
+		});
+
+		it("reads as off, with a neutral track, once tips are disabled", async () => {
+			setupMocks(mockAgents, { ...mockGlobalSettings, tipsDisabled: true });
+			renderGlobalSettings("tasks");
+			await waitForLoad();
+
+			await waitFor(() => expect(getTipsSwitch()).toHaveAttribute("aria-checked", "false"));
+			expect(getTipsSwitch()).not.toHaveClass("bg-accent");
+		});
+
+		it("turns tips off when clicked while they are shown", async () => {
+			setupMocks();
+			const user = userEvent.setup();
+			renderGlobalSettings("tasks");
+			await waitForLoad();
+
+			await user.click(getTipsSwitch());
+
+			expect(mockedApi.request.saveGlobalSettings).toHaveBeenCalledWith(
+				expect.objectContaining({ tipsDisabled: true }),
+			);
 		});
 	});
 
@@ -969,6 +1079,84 @@ describe("GlobalSettings", () => {
 		});
 	});
 
+	describe("deep links through the sections slot", () => {
+		// One anchor per category, from its LAST section, so a link past the first section still lands.
+		const LINKS: [SettingsSectionId, SettingsEntryAnchor][] = [
+			["appearance", "simplify-mode"],
+			["tasks", "epics"],
+			["notifications", "watch-by-default"],
+			["keyboard", "digits-follow-spaces"],
+			["terminal", "terminal-shell-prompt"],
+			["agents", "claude-mods"],
+			["accounts", "agent-accounts"],
+			["models", "model-catalog"],
+			["extensions", "extensions-kill-switch"],
+			["workspace", "external-apps"],
+			["system", "developer-tools"],
+		];
+		let scrolled: Element[] = [];
+		let original: PropertyDescriptor | undefined;
+		beforeEach(() => {
+			scrolled = [];
+			original = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "scrollIntoView");
+			Object.defineProperty(HTMLElement.prototype, "scrollIntoView", {
+				configurable: true,
+				value(this: Element) {
+					scrolled.push(this);
+				},
+			});
+		});
+		afterEach(() => {
+			if (original) Object.defineProperty(HTMLElement.prototype, "scrollIntoView", original);
+			else delete (HTMLElement.prototype as { scrollIntoView?: unknown }).scrollIntoView;
+		});
+
+		it.each(LINKS)("route.section %s + route.anchor %s scrolls to that section", async (section, anchor) => {
+			setupMocks();
+			renderGlobalSettings(section, anchor);
+			await waitForLoad();
+			await waitFor(() => expect(scrolled.map((el) => el.getAttribute("data-settings-entry"))).toContain(anchor));
+		});
+
+		// OPEN_SETTINGS_SECTION_EVENT becomes a new route (App.tsx); the open page follows it.
+		it.each(LINKS)("an already open page follows a new route to %s / %s", async (section, anchor) => {
+			setupMocks();
+			const view = renderGlobalSettings(section === "appearance" ? "system" : "appearance");
+			await waitForLoad();
+			view.rerender(
+				<I18nProvider>
+					<GlobalSettings section={section} anchor={anchor} />
+				</I18nProvider>,
+			);
+			await waitFor(() => expect(scrolled.map((el) => el.getAttribute("data-settings-entry"))).toContain(anchor));
+		});
+	});
+
+	describe("a section that throws", () => {
+		it("leaves a notice in its place and the rest of the category page working", async () => {
+			vi.spyOn(console, "error").mockImplementation(() => {});
+			function Broken(): never {
+				throw new Error("boom");
+			}
+			const fiber = getAppRoot().plugin({
+				name: "test:broken-section",
+				inject: ["settingsSections"],
+				apply(ctx: Context) {
+					ctx.settingsSections.register({ id: "builtin:broken", region: "models", order: -1, entries: [], component: Broken });
+				},
+			});
+			try {
+				setupMocks();
+				renderGlobalSettings("models");
+				await waitForLoad();
+				expect(screen.getByRole("alert")).toHaveTextContent("This section could not be shown.");
+				expect(document.querySelector('[data-settings-entry="model-catalog"]')).not.toBeNull();
+			} finally {
+				await fiber.dispose();
+			}
+		});
+	});
+
 	describe("notification settings", () => {
 		it("gives push notifications their own deep-link target", async () => {
 			setupMocks();
@@ -999,13 +1187,13 @@ describe("GlobalSettings", () => {
 			await user.click(toggle);
 			expect(mockedApi.request.saveGlobalSettings).toHaveBeenLastCalledWith(expect.objectContaining({ experimentalTerminalBidi: false }));
 		});
-		it("defaults the daily task-file cleanup to off and persists explicit choices", async () => {
+		it("defaults automatic file and history cleanup to off and persists explicit choices", async () => {
 			setupMocks(mockAgents, { ...mockGlobalSettings });
 			const user = userEvent.setup();
 			renderGlobalSettings("system");
 			await waitForLoad();
 
-			const toggle = await screen.findByRole("switch", { name: "Clean up old task files" });
+			const toggle = await screen.findByRole("switch", { name: "Clean up old files and history" });
 			expect(toggle).toHaveAttribute("aria-checked", "false");
 
 			await user.click(toggle);
@@ -1018,6 +1206,87 @@ describe("GlobalSettings", () => {
 			expect(mockedApi.request.saveGlobalSettings).toHaveBeenLastCalledWith(
 				expect.objectContaining({ autoCleanupTaskHistory: false }),
 			);
+		});
+
+		it("changes the log retention through the host, which owns the field", async () => {
+			setupMocks(mockAgents, { ...mockGlobalSettings });
+			mockedApi.request.setLogRetention.mockImplementation(async ({ value }: { value: number | "forever" }) => ({
+				...mockGlobalSettings,
+				logRetentionDays: value === 30 ? undefined : value,
+			}));
+			const user = userEvent.setup();
+			renderGlobalSettings("system");
+			await waitForLoad();
+
+			const select = (await screen.findByTestId("log-retention")) as HTMLSelectElement;
+			await waitFor(() => expect(select.value).toBe("30"));
+
+			await user.selectOptions(select, "forever");
+			await waitFor(() => expect(mockedApi.request.setLogRetention).toHaveBeenLastCalledWith({ value: "forever", expectedCurrent: 30 }));
+			await waitFor(() => expect(select.value).toBe("forever"));
+
+			await user.selectOptions(select, "30");
+			await waitFor(() => expect(mockedApi.request.setLogRetention).toHaveBeenLastCalledWith({ value: 30, expectedCurrent: "forever" }));
+			// The host owns the field: the settings snapshot save never carries a change of it.
+			expect(mockedApi.request.saveGlobalSettings).not.toHaveBeenCalled();
+		});
+
+		it("keeps the log retention select empty and disabled until the host settings arrive", async () => {
+			let release: (settings: GlobalSettingsType) => void = () => {};
+			setupMocks(mockAgents, { ...mockGlobalSettings });
+			mockedApi.request.getGlobalSettings.mockReturnValue(new Promise((resolve) => { release = resolve; }));
+			renderGlobalSettings("system");
+			await waitForLoad();
+
+			const select = (await screen.findByTestId("log-retention")) as HTMLSelectElement;
+			expect(select).toBeDisabled();
+			expect(select.value).toBe("");
+			expect(select.options).toHaveLength(1);
+			expect(mockedApi.request.setLogRetention).not.toHaveBeenCalled();
+
+			await act(async () => release({ ...mockGlobalSettings, logRetentionDays: "forever" }));
+			await waitFor(() => expect(select).not.toBeDisabled());
+			expect(select.value).toBe("forever");
+		});
+
+		it("re-reads the settings and tells the user when the host says the retention changed elsewhere", async () => {
+			setupMocks(mockAgents, { ...mockGlobalSettings });
+			mockedApi.request.setLogRetention.mockRejectedValue(new Error("log-retention-changed"));
+			const info = vi.spyOn(toast, "info").mockImplementation(() => undefined as never);
+			const user = userEvent.setup();
+			renderGlobalSettings("system");
+			await waitForLoad();
+			const select = (await screen.findByTestId("log-retention")) as HTMLSelectElement;
+			await waitFor(() => expect(select).not.toBeDisabled());
+
+			mockedApi.request.getGlobalSettings.mockResolvedValue({ ...mockGlobalSettings, logRetentionDays: 365 });
+			await user.selectOptions(select, "90");
+
+			await waitFor(() => expect(select.value).toBe("365"));
+			expect(mockedApi.request.setLogRetention).toHaveBeenCalledWith({ value: 90, expectedCurrent: 30 });
+			expect(info).toHaveBeenCalledWith("Retention changed elsewhere. Choose again.", { source: "settings" });
+			info.mockRestore();
+		});
+
+		it("does not claim a failed log retention change is undone, and shows the value the host holds", async () => {
+			setupMocks(mockAgents, { ...mockGlobalSettings });
+			mockedApi.request.setLogRetention.mockRejectedValue(new Error("RPC connection restarted"));
+			const error = vi.spyOn(toast, "error").mockImplementation(() => undefined as never);
+			const user = userEvent.setup();
+			renderGlobalSettings("system");
+			await waitForLoad();
+			const select = (await screen.findByTestId("log-retention")) as HTMLSelectElement;
+			await waitFor(() => expect(select).not.toBeDisabled());
+
+			// The host did save "forever" before the reply was lost.
+			mockedApi.request.getGlobalSettings.mockResolvedValue({ ...mockGlobalSettings, logRetentionDays: "forever" });
+			await user.selectOptions(select, "forever");
+
+			await waitFor(() =>
+				expect(error).toHaveBeenCalledWith("Could not confirm the retention change. Check the value shown.", { source: "settings" }),
+			);
+			await waitFor(() => expect(select.value).toBe("forever"));
+			error.mockRestore();
 		});
 
 		it("round-trips the confirm-before-quit toggle through skipQuitDialog", async () => {

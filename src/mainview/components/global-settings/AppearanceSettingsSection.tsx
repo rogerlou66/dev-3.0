@@ -1,7 +1,4 @@
-import { useState } from "react";
-import { setAppearancePreset, useAppearancePreset, type AppearancePreset } from "../../appearance-preset";
 import { isTerminalFontAvailable } from "../../terminal-font";
-import { toast } from "../../toast";
 import { useIsSimplifyViewApplied } from "../../hooks/useIsControlHidden";
 import type { Locale } from "../../i18n";
 import {
@@ -23,6 +20,7 @@ import SettingsToggle from "./SettingsToggle";
 import HelpSpot from "../HelpSpot";
 import { setStreamerMode, useStreamerMode } from "../../streamer-mode";
 import type { Theme } from "./utils";
+import type { BeigeTone } from "../../../shared/beige-palette";
 
 interface AppearanceSettingsSectionProps {
 	t: TFunction;
@@ -30,6 +28,8 @@ interface AppearanceSettingsSectionProps {
 	theme: Theme;
 	zoomLevel: number;
 	onThemeChange: (theme: Theme) => void;
+	beigeTone: BeigeTone;
+	onBeigeToneChange: (tone: BeigeTone) => void;
 	onLocaleChange: (locale: Locale) => void;
 	onSimplifyModeToggle: (enabled: boolean) => void;
 }
@@ -40,46 +40,15 @@ export default function AppearanceSettingsSection({
 	theme,
 	zoomLevel,
 	onThemeChange,
+	beigeTone,
+	onBeigeToneChange,
 	onLocaleChange,
 	onSimplifyModeToggle,
 }: AppearanceSettingsSectionProps) {
 	const simplifyEnabled = useIsSimplifyViewApplied();
 	const streamerMode = useStreamerMode();
-	const preset = useAppearancePreset();
-	const managed = preset !== "default";
-	const [saving, setSaving] = useState(false);
-	async function changePreset(next: AppearancePreset) {
-		setSaving(true);
-		try {
-			await setAppearancePreset(next);
-		} catch {
-			toast.error(t("settings.appearancePresetSaveError"));
-		} finally {
-			setSaving(false);
-		}
-	}
 	return (
 		<SettingsSection title={t("settings.categoryAppearance")} helpTopicId="settings.appearance">
-			<SettingsEntry anchor="appearance-preset">
-				<div>
-					<p className="block text-fg text-sm font-semibold mb-2">{t("settings.appearancePreset")}</p>
-					<p className="text-fg-3 text-sm mb-3">{t("settings.appearancePresetDesc")}</p>
-					<div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-						<ThemeCard name={t("settings.appearancePresetDefault")} description={t("settings.appearancePresetDefaultDesc")}
-							active={preset === "default"} disabled={saving} onClick={() => void changePreset("default")}
-							preview={{ bg: "#171924", raised: "#1e2133", text: "#eceef8", accent: "#5e9eff" }} />
-						<ThemeCard name="cmux" description={t("settings.appearancePresetCmuxDesc")}
-							active={preset === "cmux"} disabled={saving} onClick={() => void changePreset("cmux")}
-							preview={{ bg: "#24283b", raised: "#292e42", text: "#c0caf5", accent: "#7aa2f7" }} />
-						<ThemeCard name={t("settings.appearancePresetClarity")} description={t("settings.appearancePresetClarityDesc")}
-							active={preset === "clarity"} disabled={saving} onClick={() => void changePreset("clarity")}
-							preview={{ bg: "#0d1117", raised: "#1c222b", text: "#f0f3f8", accent: "#2dd4bf" }} />
-					</div>
-					{preset === "cmux" && !isTerminalFontAvailable("SF Mono") && (
-						<p className="text-warning-strong text-sm mt-3">{t("settings.appearancePresetFontMissing")}</p>
-					)}
-				</div>
-			</SettingsEntry>
 			<SettingsEntry anchor="simplify-mode">
 				<div>
 					<p className="block text-fg text-sm font-semibold mb-2">
@@ -100,51 +69,41 @@ export default function AppearanceSettingsSection({
 			</SettingsEntry>
 			<SettingsEntry anchor="theme">
 				<div>
-					<p className="block text-fg text-sm font-semibold mb-2">
-						{t("settings.theme")}
-					</p>
-					<p className="text-fg-3 text-sm mb-3">{t(preset === "clarity" ? "settings.appearancePresetThemeManagedClarity" : managed ? "settings.appearancePresetThemeManaged" : "settings.themeDesc")}</p>
-				<div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-					<ThemeCard
-						name={t("settings.themeDark")}
-						description={t("settings.themeDarkDesc")}
-						active={managed || theme === "dark"}
-						disabled={managed}
-						onClick={() => onThemeChange("dark")}
-						preview={{
-							bg: "#171924",
-							raised: "#1e2133",
-							text: "#eceef8",
-							accent: "#5e9eff",
-						}}
-					/>
-					<ThemeCard
-						name={t("settings.themeLight")}
-						description={t("settings.themeLightDesc")}
-						active={!managed && theme === "light"}
-						disabled={managed}
-						onClick={() => onThemeChange("light")}
-						preview={{
-							bg: "#f5f6fa",
-							raised: "#ffffff",
-							text: "#1a1d2e",
-							accent: "#5e9eff",
-						}}
-					/>
-					<ThemeCard
-						name={t("settings.themeSystem")}
-						description={t("settings.themeSystemDesc")}
-						active={!managed && theme === "system"}
-						disabled={managed}
-						onClick={() => onThemeChange("system")}
-						preview={{
-							bg: "linear-gradient(135deg, #171924 50%, #f5f6fa 50%)",
-							raised: "#1e2133",
-							text: "#eceef8",
-							accent: "#5e9eff",
-						}}
-					/>
-				</div>
+					<p className="block text-fg text-sm font-semibold mb-2">{t("settings.theme")}</p>
+					<p className="text-fg-3 text-sm mb-3">{t("settings.themeDesc")}</p>
+					<div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+						<ThemeCard name={t("settings.themeSystem")} description={t("settings.themeSystemDesc")}
+							active={theme === "system"} onClick={() => onThemeChange("system")}
+							preview={{ bg: "linear-gradient(135deg, #171924 50%, #f5f6fa 50%)", raised: "#1e2133", text: "#eceef8", accent: "#5e9eff" }} />
+						<ThemeCard name={t("settings.themeDark")} description={t("settings.themeDarkDesc")}
+							active={theme === "dark"} onClick={() => onThemeChange("dark")}
+							preview={{ bg: "#171924", raised: "#1e2133", text: "#eceef8", accent: "#5e9eff" }} />
+						<ThemeCard name={t("settings.themeLight")} description={t("settings.themeLightDesc")}
+							active={theme === "light"} onClick={() => onThemeChange("light")}
+							preview={{ bg: "#f5f6fa", raised: "#ffffff", text: "#1a1d2e", accent: "#5e9eff" }} />
+						<ThemeCard name={t("settings.themeBeige")} description={t("settings.themeBeigeDesc")}
+							active={theme === "beige"} onClick={() => onThemeChange("beige")}
+							preview={{ bg: "#f4f2ec", raised: "#ffffff", text: "#1c1b19", accent: "#1c1b19" }} />
+						<ThemeCard name={t("settings.appearancePresetClarity")} description={t("settings.appearancePresetClarityDesc")}
+							active={theme === "clarity"} onClick={() => onThemeChange("clarity")}
+							preview={{ bg: "#0d1117", raised: "#1c222b", text: "#f0f3f8", accent: "#2dd4bf" }} />
+						<ThemeCard name="cmux" description={t("settings.appearancePresetCmuxDesc")}
+							active={theme === "cmux"} onClick={() => onThemeChange("cmux")}
+							preview={{ bg: "#24283b", raised: "#292e42", text: "#c0caf5", accent: "#7aa2f7" }} />
+					</div>
+					{theme === "cmux" && !isTerminalFontAvailable("SF Mono") && (
+						<p className="text-warning-strong text-sm mt-3">{t("settings.appearancePresetFontMissing")}</p>
+					)}
+					{theme === "beige" && (
+						<div className="mt-4 grid max-w-2xl grid-cols-1 gap-4 sm:grid-cols-2">
+							<ToneSlider id="beige-depth" label={t("settings.beigeDepth")}
+								low={t("settings.beigeDepthLighter")} high={t("settings.beigeDepthDarker")}
+								value={beigeTone.depth} onChange={(depth) => onBeigeToneChange({ ...beigeTone, depth })} />
+							<ToneSlider id="beige-warmth" label={t("settings.beigeWarmth")}
+								low={t("settings.beigeWarmthNeutral")} high={t("settings.beigeWarmthWarm")}
+								value={beigeTone.warmth} onChange={(warmth) => onBeigeToneChange({ ...beigeTone, warmth })} />
+						</div>
+					)}
 				</div>
 			</SettingsEntry>
 
@@ -222,6 +181,44 @@ export default function AppearanceSettingsSection({
 				</div>
 			</SettingsEntry>
 		</SettingsSection>
+	);
+}
+
+function ToneSlider({
+	id,
+	label,
+	low,
+	high,
+	value,
+	onChange,
+}: {
+	id: string;
+	label: string;
+	low: string;
+	high: string;
+	value: number;
+	onChange: (value: number) => void;
+}) {
+	return (
+		<div>
+			<label htmlFor={id} className="block text-fg text-sm font-semibold mb-2">
+				{label}
+			</label>
+			<input
+				id={id}
+				type="range"
+				min={0}
+				max={100}
+				step={1}
+				value={Math.round(value * 100)}
+				onChange={(e) => onChange(Number(e.target.value) / 100)}
+				className="w-full accent-accent"
+			/>
+			<div className="flex justify-between mt-1 text-fg-3 text-xs">
+				<span>{low}</span>
+				<span>{high}</span>
+			</div>
+		</div>
 	);
 }
 

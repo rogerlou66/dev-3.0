@@ -4,6 +4,7 @@ import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { I18nProvider } from "../../i18n";
 import GoToPalette, { type GoToMode } from "../GoToPalette";
+import { installGoToSourceBuiltins } from "../../go-to-sources/__tests__/install-builtins";
 import type { Project, Space, Task } from "../../../shared/types";
 import { setStreamerMode } from "../../streamer-mode";
 
@@ -67,7 +68,8 @@ function Harness({
 	);
 }
 
-beforeEach(() => {
+beforeEach(async () => {
+	await installGoToSourceBuiltins();
 	document.body.innerHTML = "";
 	getAllProjectTasks.mockReset();
 	spacesResponse = [];
@@ -163,6 +165,12 @@ describe("GoToPalette — spaces", () => {
 			expect(projectRow).not.toContain("Client X");
 			expect(rows.some((row) => row.includes("Client X"))).toBe(true);
 		});
+	});
+
+	it("badges a space row with its ⌘N digit while the query is empty", async () => {
+		render(<Harness shortcutIndexById={{ sp_a: 2, p2: 0 }} />);
+		await waitFor(() => expect(rowTexts()).toHaveLength(4));
+		expect(rowTexts()[3]).toContain("⌘3");
 	});
 
 	it("selecting a space row reports the space, never a project", async () => {

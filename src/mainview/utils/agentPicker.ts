@@ -23,6 +23,7 @@ import { translate } from "../i18n";
  *  the vendor prefix (e.g. "Opus 4.8", not "Claude Opus 4.8"). */
 export const MODEL_GROUP_LABELS: Record<string, string> = {
 	// Claude
+	"claude-fable-5-2[1m]": "Fable 5.2",
 	"claude-fable-5-1[1m]": "Fable 5.1",
 	"claude-fable-5": "Fable 5",
 	"claude-opus-5-5[1m]": "Opus 5.5",
@@ -33,6 +34,8 @@ export const MODEL_GROUP_LABELS: Record<string, string> = {
 	"claude-haiku-5-5": "Haiku 5.5",
 	"claude-opus-4-7[1m]": "Opus 4.7",
 	// Codex
+	"gpt-6.2-astra": "GPT-6.2 Astra",
+	"gpt-6.2-sol": "GPT-6.2 Sol",
 	"gpt-6.1-sol": "GPT-6.1 Sol",
 	"gpt-6-sol": "GPT-6 Sol",
 	"gpt-6-astra": "GPT-6 Astra",
@@ -46,6 +49,11 @@ export const MODEL_GROUP_LABELS: Record<string, string> = {
 	"gemini-3.1-pro-preview": "Gemini 3.1 Pro",
 	"gemini-3-flash-preview": "Gemini 3 Flash",
 	"gemini-3.1-flash-lite-preview": "Gemini 3.1 Flash Lite",
+	// Antigravity
+	"gemini-4-neon": "Neon",
+	"gemini-4-carbon": "Carbon",
+	"gemini-4-argon": "Argon",
+	"gemini-4-hydrogen": "Hydrogen",
 	// Cursor Agent
 	"claude-opus-5-thinking-high": "Opus 5",
 	"claude-sonnet-5-thinking-high": "Sonnet 5",
@@ -78,6 +86,16 @@ const EFFORT_LABELS: Record<string, string> = {
 	high: "High",
 	xhigh: "X-High",
 };
+
+/** Agents whose CLI is installed first, each group in its original order. An agent with no
+ *  availability result yet counts as installed, so the list does not jump while the check runs. */
+export function installedAgentsFirst<T extends { id: string }>(
+	agents: T[],
+	availability: { agentId: string; installed: boolean }[],
+): T[] {
+	const missing = (agent: T) => availability.some((a) => a.agentId === agent.id && !a.installed);
+	return [...agents.filter((a) => !missing(a)), ...agents.filter(missing)];
+}
 
 /** Best-effort prettifier for a model string not in MODEL_GROUP_LABELS.
  *  Strips a `[duration]` suffix and a `vendor/` prefix, drops `-preview`/

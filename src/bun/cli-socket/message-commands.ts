@@ -1,3 +1,4 @@
+import { AGENT_PROMPT_HELD_BEHIND_PROMPT } from "../../shared/agent-prompt-delivery";
 import { requireMessageSubject } from "../../shared/agent-message-subject";
 import { cancelScheduledMessageByRef, scheduleMessage as scheduleMessageCore, sendMessageImmediately } from "../scheduled-message-scheduler";
 import {
@@ -5,6 +6,7 @@ import {
 	captureScheduledMessageAuthor,
 	resolveScheduledMessageAuthorPane,
 } from "../scheduled-message-author";
+import { senderEvidenceOf } from "../sender-evidence";
 import { requireExternalSender } from "../external-senders";
 import { toScheduledMessageListing } from "../../shared/scheduled-message-listing";
 import { LEGACY_AGENT_HANDLE_PREFIX, decodeAgentHandle } from "../../shared/agent-handle";
@@ -63,6 +65,7 @@ export const messageHandlers: Record<string, Handler> = {
 			status: delivery.status,
 			messageId: delivery.messageId,
 			...(delivery.detail === undefined ? {} : { detail: delivery.detail }),
+			...(delivery.reason === AGENT_PROMPT_HELD_BEHIND_PROMPT ? { heldBehindPrompt: true } : {}),
 			...(delivery.paneId ? { paneId: delivery.paneId } : {}),
 			...(delivery.agentRole ? { agentRole: delivery.agentRole } : {}),
 			...replyNotice(source),
@@ -94,6 +97,7 @@ export const messageHandlers: Record<string, Handler> = {
 				task,
 				typeof params.sourcePaneId === "string" ? params.sourcePaneId : null,
 				typeof params.sourcePid === "number" ? params.sourcePid : null,
+				senderEvidenceOf(params),
 			)
 			: null);
 		const updated = await scheduleMessageCore(project, task, { text, at, source, subject, author });

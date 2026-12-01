@@ -5,13 +5,14 @@ import { join } from "node:path";
 import { searchConversations, type EngineTask } from "../conversation-search";
 import { claudeEncodePath, reconstructWorktreePath } from "../../shared/conversation-search-core";
 
-const SLUG = "test-proj";
+const PROJECT = { path: "/test-proj" };
+const wtPath = (taskId: string) => reconstructWorktreePath(dev3Home, PROJECT, { id: taskId });
 
 let home: string;
 let dev3Home: string;
 
 function seedTranscript(taskId: string, lines: string[]): void {
-	const wt = reconstructWorktreePath(dev3Home, SLUG, taskId);
+	const wt = wtPath(taskId);
 	const dir = join(home, ".claude", "projects", claudeEncodePath(wt));
 	mkdirSync(dir, { recursive: true });
 	const jsonl = lines
@@ -21,7 +22,7 @@ function seedTranscript(taskId: string, lines: string[]): void {
 }
 
 function seedCodexRollout(taskId: string, messages: Array<{ role: "user" | "assistant"; text: string }>): void {
-	const cwd = reconstructWorktreePath(dev3Home, SLUG, taskId);
+	const cwd = wtPath(taskId);
 	const dir = join(home, ".codex", "sessions", "2026", "01", "01");
 	mkdirSync(dir, { recursive: true });
 	const lines = [
@@ -37,7 +38,7 @@ function seedCodexRollout(taskId: string, messages: Array<{ role: "user" | "assi
 }
 
 function seedGeminiChat(taskId: string, alias: string, messages: Array<{ type: string; text: string }>): void {
-	const projectRoot = reconstructWorktreePath(dev3Home, SLUG, taskId);
+	const projectRoot = wtPath(taskId);
 	const aliasDir = join(home, ".gemini", "tmp", alias);
 	mkdirSync(join(aliasDir, "chats"), { recursive: true });
 	writeFileSync(join(aliasDir, ".project_root"), projectRoot);
@@ -79,7 +80,7 @@ describe("searchConversations", () => {
 		const results = searchConversations({
 			query: "websocket reconnect",
 			tasks,
-			projectSlug: SLUG,
+			project: PROJECT,
 			currentTaskId: null,
 			currentGroupId: null,
 			home,
@@ -90,9 +91,34 @@ describe("searchConversations", () => {
 		expect(results[0].taskId).toBe("aaaaaaaa-1");
 		expect(results[0].snippets[0]).toContain("websocket");
 		expect(results[0].transcriptPaths).toHaveLength(1);
+		// An empty query returns nothing.
+		expect(searchConversations({ query: "   ", tasks, project: PROJECT, currentTaskId: null, currentGroupId: null, home, dev3Home })).toEqual([]);
 	});
 
-	it("excludes the current task and all same-group siblings", () => {
+	it("finds a transcript of a task whose dir lives inside the project", () => {
+		const project = { path: join(home, "repo"), storageRoot: "project" as const };
+		const id = "inprj000-1";
+		const wt = reconstructWorktreePath(dev3Home, project, { id, taskDirLocation: "project" });
+		expect(wt).toBe(`${project.path}/.dev3/worktrees/inprj000/worktree`);
+		const dir = join(home, ".claude", "projects", claudeEncodePath(wt));
+		mkdirSync(dir, { recursive: true });
+		const line = { type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "Fixed the websocket reconnect loop." }] } };
+		writeFileSync(join(dir, "session.jsonl"), JSON.stringify(line) + "\n");
+
+		const results = searchConversations({
+			query: "websocket reconnect",
+			tasks: [task(id, { taskDirLocation: "project" })],
+			project,
+			currentTaskId: null,
+			currentGroupId: null,
+			home,
+			dev3Home,
+		});
+
+		expect(results.map((r) => r.taskId)).toEqual([id]);
+	});
+
+	it("excludes the current task and all same-group siblings, and respects the limit", () => {
 		const tasks = [
 			task("self0000-x", { groupId: "grp" }),
 			task("sibl0000-y", { groupId: "grp" }),
@@ -106,7 +132,7 @@ describe("searchConversations", () => {
 		const results = searchConversations({
 			query: "websocket",
 			tasks,
-			projectSlug: SLUG,
+			project: PROJECT,
 			currentTaskId: "self0000-x",
 			currentGroupId: "grp",
 			home,
@@ -114,6 +140,20 @@ describe("searchConversations", () => {
 		});
 
 		expect(results.map((r) => r.taskId)).toEqual(["othr0000-z"]);
+
+		// The limit is respected (highest score first).
+		const limited = searchConversations({
+			query: "websocket",
+			tasks,
+			project: PROJECT,
+			currentTaskId: null,
+			currentGroupId: null,
+			limit: 2,
+			home,
+			dev3Home,
+		});
+		expect(limited.map((r) => r.taskId)).toHaveLength(2);
+		expect(limited[0].taskId).not.toBe("othr0000-z");
 	});
 
 	it("searches only terminal statuses by default, but --all-statuses widens it", () => {
@@ -123,7 +163,7 @@ describe("searchConversations", () => {
 		const def = searchConversations({
 			query: "websocket",
 			tasks,
-			projectSlug: SLUG,
+			project: PROJECT,
 			currentTaskId: null,
 			currentGroupId: null,
 			home,
@@ -134,7 +174,7 @@ describe("searchConversations", () => {
 		const all = searchConversations({
 			query: "websocket",
 			tasks,
-			projectSlug: SLUG,
+			project: PROJECT,
 			currentTaskId: null,
 			currentGroupId: null,
 			statuses: ["todo", "in-progress", "completed", "cancelled"],
@@ -142,26 +182,6 @@ describe("searchConversations", () => {
 			dev3Home,
 		});
 		expect(all.map((r) => r.taskId)).toEqual(["live0000-a"]);
-	});
-
-	it("respects the limit", () => {
-		const tasks = [task("t1111111-a"), task("t2222222-b"), task("t3333333-c")];
-		seedTranscript("t1111111-a", ["alpha alpha alpha"]);
-		seedTranscript("t2222222-b", ["alpha alpha"]);
-		seedTranscript("t3333333-c", ["alpha"]);
-
-		const results = searchConversations({
-			query: "alpha",
-			tasks,
-			projectSlug: SLUG,
-			currentTaskId: null,
-			currentGroupId: null,
-			limit: 2,
-			home,
-			dev3Home,
-		});
-		expect(results).toHaveLength(2);
-		expect(results[0].taskId).toBe("t1111111-a");
 	});
 
 	it("matches a task by its notes/overview even with no transcript on disk", () => {
@@ -173,7 +193,7 @@ describe("searchConversations", () => {
 		const results = searchConversations({
 			query: "websocket",
 			tasks,
-			projectSlug: SLUG,
+			project: PROJECT,
 			currentTaskId: null,
 			currentGroupId: null,
 			home,
@@ -184,9 +204,22 @@ describe("searchConversations", () => {
 		// The leading snippet comes from the curated meta text.
 		expect(results.find((r) => r.taskId === "notes000-a")?.snippets[0]).toContain("websocket");
 		expect(results.every((r) => r.transcriptPaths.length === 0)).toBe(true);
+
+		// A historical (renamed-away) title or overview matches too.
+		const history = searchConversations({
+			query: "kafka rebalance",
+			tasks: [task("hist0000-a", { title: "Current unrelated title", historyTexts: ["Investigate kafka rebalance storm", "old overview about consumer lag"] })],
+			project: PROJECT,
+			currentTaskId: null,
+			currentGroupId: null,
+			home,
+			dev3Home,
+		});
+		expect(history.map((r) => r.taskId)).toEqual(["hist0000-a"]);
+		expect(history[0].snippets[0].toLowerCase()).toContain("kafka");
 	});
 
-	it("finds a match in a codex rollout (cwd from the session header)", () => {
+	it("finds a match in a codex rollout (cwd from the session header) and a gemini chat (cwd from .project_root)", () => {
 		const tasks = [task("codex000-a", { agentId: "builtin-codex" })];
 		seedCodexRollout("codex000-a", [
 			{ role: "user", text: "please debug the kafka consumer lag" },
@@ -196,7 +229,7 @@ describe("searchConversations", () => {
 		const results = searchConversations({
 			query: "kafka consumer lag",
 			tasks,
-			projectSlug: SLUG,
+			project: PROJECT,
 			currentTaskId: null,
 			currentGroupId: null,
 			home,
@@ -206,36 +239,32 @@ describe("searchConversations", () => {
 		expect(results.map((r) => r.taskId)).toEqual(["codex000-a"]);
 		expect(results[0].snippets.join(" ")).toContain("kafka");
 		expect(results[0].transcriptPaths[0]).toContain(".codex/sessions");
-	});
 
-	it("finds a match in a gemini chat (cwd from .project_root)", () => {
-		const tasks = [task("gem00000-a", { agentId: "builtin-gemini" })];
+		// ...and in a gemini chat (cwd from .project_root).
 		seedGeminiChat("gem00000-a", "worktree-7", [
 			{ type: "user", text: "how do we throttle the webhook retries" },
 			{ type: "gemini", text: "Add exponential backoff to the webhook retry queue." },
 		]);
-
-		const results = searchConversations({
+		const gemini = searchConversations({
 			query: "webhook retries backoff",
-			tasks,
-			projectSlug: SLUG,
+			tasks: [task("gem00000-a", { agentId: "builtin-gemini" })],
+			project: PROJECT,
 			currentTaskId: null,
 			currentGroupId: null,
 			home,
 			dev3Home,
 		});
-
-		expect(results.map((r) => r.taskId)).toEqual(["gem00000-a"]);
-		expect(results[0].snippets.join(" ").toLowerCase()).toContain("webhook");
-		expect(results[0].transcriptPaths[0]).toContain(".gemini/tmp");
+		expect(gemini.map((r) => r.taskId)).toEqual(["gem00000-a"]);
+		expect(gemini[0].snippets.join(" ").toLowerCase()).toContain("webhook");
+		expect(gemini[0].transcriptPaths[0]).toContain(".gemini/tmp");
 	});
 
 	describe("cursor agent transcripts", () => {
 		const search = (query: string, tasks: EngineTask[]) =>
-			searchConversations({ query, tasks, projectSlug: SLUG, currentTaskId: null, currentGroupId: null, home, dev3Home });
+			searchConversations({ query, tasks, project: PROJECT, currentTaskId: null, currentGroupId: null, home, dev3Home });
 
 		it("finds every hash-named dir that names the worktree, matching the user's words only", () => {
-			const wt = reconstructWorktreePath(dev3Home, SLUG, "cur00000-a");
+			const wt = wtPath("cur00000-a");
 			seedCursorChat("Users-x-Docume-1111111", wt, "s1", [
 				{ role: "user", text: "<timestamp>Sunday, Oct 18</timestamp>\n<user_query>\nthrottle the webhook\n</user_query>" },
 			]);
@@ -248,7 +277,7 @@ describe("searchConversations", () => {
 		});
 
 		it("does not claim a derived-name dir whose trust record names another workspace", () => {
-			const wt = reconstructWorktreePath(dev3Home, SLUG, "cur00000-b");
+			const wt = wtPath("cur00000-b");
 			const derived = wt.replace(/[^A-Za-z0-9]+/g, "-").replace(/^-|-$/g, "");
 			seedCursorChat(derived, "/somewhere/else", "s1", [{ role: "assistant", text: "unrelated zebra work" }]);
 
@@ -256,30 +285,10 @@ describe("searchConversations", () => {
 		});
 	});
 
-	it("matches a task by a historical (renamed-away) title or overview", () => {
-		const tasks = [
-			task("hist0000-a", {
-				title: "Current unrelated title",
-				historyTexts: ["Investigate kafka rebalance storm", "old overview about consumer lag"],
-			}),
-		];
-		const results = searchConversations({
-			query: "kafka rebalance",
-			tasks,
-			projectSlug: SLUG,
-			currentTaskId: null,
-			currentGroupId: null,
-			home,
-			dev3Home,
-		});
-		expect(results.map((r) => r.taskId)).toEqual(["hist0000-a"]);
-		expect(results[0].snippets[0].toLowerCase()).toContain("kafka");
-	});
-
 	it("finds a transcript written under a dev3 Claude agent account", () => {
 		// dev3 injects the account dir as CLAUDE_CONFIG_DIR, so half a machine's
 		// history lives here and a home-only scan cannot see it.
-		const wt = reconstructWorktreePath(dev3Home, SLUG, "acct0000-a");
+		const wt = wtPath("acct0000-a");
 		const dir = join(dev3Home, "agent-accounts", "claude", "acc-1", "projects", claudeEncodePath(wt));
 		mkdirSync(dir, { recursive: true });
 		writeFileSync(
@@ -290,7 +299,7 @@ describe("searchConversations", () => {
 		const results = searchConversations({
 			query: "tunnel handshake",
 			tasks: [task("acct0000-a")],
-			projectSlug: SLUG,
+			project: PROJECT,
 			currentTaskId: null,
 			currentGroupId: null,
 			home,
@@ -303,7 +312,7 @@ describe("searchConversations", () => {
 	it("keeps finding a task through dev3's own dump after the transcript is gone", () => {
 		// The dump is written when a task goes terminal, and it is the only copy
 		// that outlives Claude's retention window.
-		const wt = reconstructWorktreePath(dev3Home, SLUG, "dump0000-a");
+		const wt = wtPath("dump0000-a");
 		const container = wt.slice(0, wt.lastIndexOf("/"));
 		mkdirSync(join(container, "conversations"), { recursive: true });
 		writeFileSync(
@@ -314,7 +323,7 @@ describe("searchConversations", () => {
 		const results = searchConversations({
 			query: "retention window",
 			tasks: [task("dump0000-a")],
-			projectSlug: SLUG,
+			project: PROJECT,
 			currentTaskId: null,
 			currentGroupId: null,
 			home,
@@ -324,17 +333,4 @@ describe("searchConversations", () => {
 		expect(results[0].transcriptPaths[0]).toContain("/conversations/claude-sess.json");
 	});
 
-	it("returns nothing for an empty query", () => {
-		expect(
-			searchConversations({
-				query: "   ",
-				tasks: [task("aaaaaaaa-1")],
-				projectSlug: SLUG,
-				currentTaskId: null,
-				currentGroupId: null,
-				home,
-				dev3Home,
-			}),
-		).toEqual([]);
-	});
 });

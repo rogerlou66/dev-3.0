@@ -1,21 +1,32 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { realpath } from "node:fs/promises";
+import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { mkdir, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
-import type { AgentConfiguration, AgentFamily, CodingAgent, LlmProvider, Project } from "../shared/types";
+import { basename, dirname, join, resolve as resolvePath } from "node:path";
+import { claudeTranscriptDir } from "../shared/conversation-search-core";
+import { claudeConfigDirHasSession } from "./agent-transcripts";
+import type { AgentConfiguration, AgentFamily, CodingAgent, LlmProvider, Project, ProtocolMode } from "../shared/types";
 import { DEFAULT_AGENTS, DEPRECATED_DEFAULT_CONFIG_REMAP } from "../shared/types";
+import { UPSTREAM_ANTIGRAVITY_AGENT_ID, upstreamAntigravityAgentId, upstreamAntigravityConfigId } from "../shared/antigravity-references";
 export { skillInvocationPrefix } from "../shared/types";
-import { buildProviderEnv, getProviderDefinition, providerOmitsModelFlag, providerPinnedModel } from "../shared/llm-provider";
+import { bedrockProfileEnv, bedrockProfilesFor, buildProviderEnv, getProviderDefinition, presetModelSlotEnv, providerOmitsModelFlag, providerPinnedModel, resolveBedrockProfile } from "../shared/llm-provider";
 import { createLogger } from "./logger";
 import { backupUnparsableCodexConfig, joinLike as joinLikeHome, detectCodexProfileLaunchFlag, detectCodexVersion, resetCodexVersionProbe, resetCodexHelpProbe, ensureCodexConfig, ensureCodexProfileFiles, getCodexSyntaxForVersion, resolveCodexInstallRoots, type CodexProfileLaunchFlag } from "./codex-config";
-import { agentBinaryPathOverride, brokenCustomPath, customExecutableMessage } from "./executable";
+import { agentBinaryPathOverride, brokenCustomPath, customExecutableMessage, enforcedCustomBinaryPaths } from "./executable";
 import { DEV3_HOME } from "./paths";
+import { atomicWriteFile } from "./atomic-write";
+import { withFileLock } from "./file-lock";
+import { backupCorruptFile, readJsonFallback, readJsonGuarded } from "./json-store-guard";
+import { getPushMessage } from "./rpc-handlers/shared-pure";
+import type { AgentsStoreNotice } from "../shared/types/rpc-schema";
+import { resolveAccountHome } from "../shared/user-home";
+import { notifyStaleCustomPath } from "./stale-agent-path";
 // Writer and pruner share one path constant: whatever registers an entry must
 // agree with whatever removes it.
-import { ANTIGRAVITY_TRUST_SETTINGS, GEMINI_TRUSTED_FOLDERS } from "./worktree-trust";
+import { GEMINI_TRUSTED_FOLDERS } from "./worktree-trust";
 import {
 	ensureCopilotCommandApproval,
 	ensureCopilotTrustedFolder,
+	isDev3OwnedFolder,
 	updateCopilotConfig,
 	updateCopilotPermissions,
 } from "../shared/agent-hooks";
@@ -24,7 +35,8 @@ import { loadSettings, saveSettings } from "./settings";
 import { getCodexProfileForCurrentUiTheme, getCodexThemeForCurrentUiTheme } from "./theme-state";
 import { ensureClaudeStatusLineSettings } from "./rate-limit-monitor";
 import { ensureAgentSystemPromptFile } from "./agent-system-prompt-file";
-import { claudeAccountRegistered, effectiveAccountId, getActiveClaudeConfigDir, getActiveClaudeSessionEnv, getActiveAgentDirSessionEnv, getActiveCodexSessionEnv, listClaudeAccountDirs, isLinkedClaudeSlot } from "./agent-accounts";
+import { leanProtocolReference, leanSkillBodyFor, skillBodyFor, withSharedFolderNotice, type SkillFamily } from "../shared/agent-skill-content";
+import { claudeAccountDir, claudeAccountRegistered, claudeAccountSignedIntoDir, effectiveAccountId, getActiveClaudeConfigDir, getActiveClaudeSessionEnv, getActiveAgentDirSessionEnv, getActiveCodexSessionEnv, isClaudeBackendKey, listClaudeAccountDirs, isLinkedClaudeSlot } from "./agent-accounts";
 import { ENV_UNSET, claudeModelFamily, isAutoAccountId, isRoutableAccountKind, type AgentAccountKind } from "../shared/agent-accounts";
 import { isAutoAccountDefault, pickAutoAccount, type AutoAccountPick, type AutoRoutingContext } from "./account-router";
 import { hasOmpFlag } from "../shared/agent-adapters/omp-flags";
@@ -35,8 +47,9 @@ import { codexModelCatalogArgs, modelRolesForAgent, orphanedRoleBindings, resolv
 import { writeCodexModelCatalog } from "./codex-model-catalog";
 import { loadModelCatalog } from "./model-catalog-store";
 import { ensureModelSidecar, preflightModelRoles } from "./model-sidecar";
-import { CLAUDE_SKILL_BODY, CODEX_SKILL_BODY, GENERIC_SKILL_BODY, installClaudeConfigDir } from "./agent-skills";
-import { launchClaudeConfigLocation } from "../shared/claude-config-dir";
+import { CLAUDE_SKILL_BODY, CLAUDE_SKILL_NAMES, CODEX_SKILL_BODY, GENERIC_SKILL_BODY, installClaudeConfigDir } from "./agent-skills";
+import { excludeClaudeRuntimeState, isGitTracked } from "./claude-config-git";
+import { launchClaudeConfigLocation, pinnedClaudeConfigDir } from "../shared/claude-config-dir";
 import { rememberPinnedClaudeConfigDir } from "./claude-config-dirs";
 import { updateClaudeJson } from "./claude-json-update";
 import { getAgentAdapter, agentKey } from "../shared/agent-adapters/registry";
@@ -160,11 +173,31 @@ function retiredDefaultFor(agentId: string, configId: string): RetiredPresetDefa
 	return retiredByKey.get(`${agentId}::${configId}`);
 }
 
+/** Replace fork-built Antigravity definitions in the read view, without touching the stored records. */
+function upstreamAntigravityAgents(stored: CodingAgent[]): CodingAgent[] {
+	const upstream = DEFAULT_AGENTS.find(agent => agent.id === UPSTREAM_ANTIGRAVITY_AGENT_ID)!;
+	const canonicalExists = stored.some(agent => agent.id === upstream.id);
+	return stored.flatMap(agent => {
+		if (upstreamAntigravityAgentId(agent.id) !== agent.id) {
+			return canonicalExists ? [] : [{ ...upstream, defaultConfigId: upstreamAntigravityConfigId(agent.defaultConfigId) ?? upstream.defaultConfigId }];
+		}
+		if (agent.id !== upstream.id) return [agent];
+		return [{ ...agent, defaultConfigId: upstreamAntigravityConfigId(agent.defaultConfigId), configurations: agent.configurations.filter(config => upstreamAntigravityConfigId(config.id) === config.id) }];
+	});
+}
+
+function hasForkAntigravityReferences(agents: CodingAgent[]): boolean {
+	return agents.some(agent => upstreamAntigravityAgentId(agent.id) !== agent.id
+		|| upstreamAntigravityConfigId(agent.defaultConfigId) !== agent.defaultConfigId
+		|| agent.configurations.some(config => upstreamAntigravityConfigId(config.id) !== config.id));
+}
+
 /** Merge stored agents with defaults. Missing defaults are added; stored versions win.
  *  Stored order is preserved (user can drag-reorder agents and configs).
  *  Newly added defaults (agents or configs) are appended at the end so they
  *  surface to the user without disturbing their chosen order. */
 export function mergeWithDefaults(stored: CodingAgent[]): CodingAgent[] {
+	stored = upstreamAntigravityAgents(stored);
 	const defAgentById = new Map(DEFAULT_AGENTS.map((a) => [a.id, a]));
 	const storedAgentById = new Map(stored.map((a) => [a.id, a]));
 	const result: CodingAgent[] = [];
@@ -352,47 +385,150 @@ function migrateHooksIntegrationField(agent: any): any {
 	return { ...rest, ...(rest.agentFamily ? {} : { agentFamily: hooksIntegration }) };
 }
 
-async function loadStoredAgents(): Promise<CodingAgent[]> {
+const AGENTS_LAST_KNOWN_GOOD_FILE = `${DEV3_HOME}/agents-last-known-good.json`;
+
+interface StoredAgentsLoad {
+	agents: CodingAgent[];
+	/** False when agents.json exists but cannot be read: it must not be overwritten. */
+	writable: boolean;
+	/** The agents came from the last-known-good copy, so agents.json needs rewriting. */
+	recovered: boolean;
+}
+
+function isAgentArray(data: unknown): data is any[] {
+	return Array.isArray(data);
+}
+
+/** The last storage problem worth telling the user about, kept for a renderer that mounts after it happened. */
+let agentsStoreNotice: AgentsStoreNotice | null = null;
+
+/** A recovery is reported to the first renderer that asks; an unreadable file stays reported until it is fixed. */
+export function getAgentsStoreNotice(): AgentsStoreNotice | null {
+	const notice = agentsStoreNotice;
+	if (notice?.kind === "recovered") agentsStoreNotice = null;
+	return notice;
+}
+
+function raiseAgentsStoreNotice(notice: AgentsStoreNotice): void {
+	// getAllAgents re-reads under its lock, so the same problem is seen twice per call.
+	if (agentsStoreNotice?.kind === notice.kind && agentsStoreNotice.backupFile === notice.backupFile) return;
+	agentsStoreNotice = notice;
+	getPushMessage()?.("agentsStoreNotice", notice);
+}
+
+/** An unreadable file's verdict, keyed by its stat, so the retry + backup + toast run once per file state. */
+let unreadableVerdict: { key: string; load: StoredAgentsLoad } | null = null;
+
+export function resetAgentsStoreStateForTests(): void {
+	agentsStoreNotice = null;
+	unreadableVerdict = null;
+}
+
+async function statKey(file: string): Promise<string | null> {
 	try {
-		const file = Bun.file(AGENTS_FILE);
-		if (!(await file.exists())) return [];
-		const data = await file.json();
-		return migrateOldFormat(data);
-	} catch (err) {
-		log.error("Failed to load agents", { error: String(err) });
-		return [];
+		const st = await stat(file);
+		return `${st.ino}:${st.size}:${st.mtimeMs}`;
+	} catch {
+		return null;
 	}
+}
+
+/**
+ * Never report an unreadable agents.json as "no agents": the caller would merge
+ * defaults into nothing and save that over the user's presets (#2434). Unreadable
+ * bytes are copied aside first; only once that copy exists may the file be
+ * rewritten from the last-known-good snapshot. Otherwise defaults are served from
+ * memory and nothing is written on dev3's own initiative. The user is told, once.
+ */
+async function loadStoredAgents(): Promise<StoredAgentsLoad> {
+	if (unreadableVerdict && unreadableVerdict.key === (await statKey(AGENTS_FILE))) return unreadableVerdict.load;
+
+	const read = await readJsonGuarded(AGENTS_FILE, isAgentArray);
+	if (read.kind !== "corrupt") {
+		unreadableVerdict = null;
+		if (agentsStoreNotice?.kind === "unreadable") agentsStoreNotice = null;
+		if (read.kind === "missing") return { agents: [], writable: true, recovered: false };
+		return { agents: migrateOldFormat(read.data), writable: true, recovered: false };
+	}
+
+	const backup = await backupCorruptFile(AGENTS_FILE, read.bytes);
+	const backupFile = backup ? basename(backup) : null;
+	const lastKnownGood = backup ? await readJsonFallback(AGENTS_LAST_KNOWN_GOOD_FILE, isAgentArray) : null;
+	if (lastKnownGood && lastKnownGood.length > 0) {
+		log.error("agents.json is unreadable; restoring it from the last-known-good copy", { error: read.error, bytes: read.bytes.length, backup });
+		raiseAgentsStoreNotice({ kind: "recovered", backupFile });
+		return { agents: migrateOldFormat(lastKnownGood), writable: true, recovered: true };
+	}
+
+	log.error("agents.json is unreadable; serving defaults without overwriting it", { error: read.error, bytes: read.bytes.length, backup });
+	const load: StoredAgentsLoad = { agents: [], writable: false, recovered: false };
+	const key = await statKey(AGENTS_FILE);
+	// Cache only when the stat still describes the bytes we judged; a file mid-change gets re-read next time.
+	if (key && key.split(":")[1] === String(read.bytes.length)) unreadableVerdict = { key, load };
+	raiseAgentsStoreNotice({ kind: "unreadable", backupFile });
+	return load;
+}
+
+/**
+ * A user save may replace an unreadable agents.json only once its bytes are
+ * copied aside — otherwise that save would destroy the only copy. Runs under the
+ * agents lock, so the file cannot change between this check and the write.
+ */
+async function ensureUnreadableFileBackedUp(): Promise<void> {
+	const read = await readJsonGuarded(AGENTS_FILE, isAgentArray, []);
+	if (read.kind !== "corrupt") return;
+	if (await backupCorruptFile(AGENTS_FILE, read.bytes)) return;
+	throw new Error("agents.json is unreadable and dev3 could not back it up, so it was not overwritten. Fix or remove the file, then save again.");
 }
 
 async function saveAgents(agents: CodingAgent[]): Promise<void> {
-	await Bun.write(AGENTS_FILE, JSON.stringify(agents, null, 2));
+	await atomicWriteFile(AGENTS_FILE, JSON.stringify(agents, null, 2));
 	log.info(`Saved ${agents.length} agent(s)`);
 }
 
-export async function getAllAgents(): Promise<CodingAgent[]> {
+/** Run `fn` holding the cross-process agents.json lock (its parent dir must exist first). */
+async function withAgentsFileLock<T>(fn: () => Promise<T>): Promise<T> {
+	await mkdir(DEV3_HOME, { recursive: true });
+	return withFileLock(AGENTS_FILE, fn);
+}
+
+async function resolveAgents() {
 	const stored = await loadStoredAgents();
-	const merged = mergeWithDefaults(stored);
-	const mergedChanged = JSON.stringify(merged) !== JSON.stringify(stored);
-
+	const merged = mergeWithDefaults(stored.agents);
+	const mergedChanged = JSON.stringify(merged) !== JSON.stringify(stored.agents);
 	const settings = await loadSettings();
-	if ((settings.agentsLayoutRevision ?? 0) >= AGENTS_LAYOUT_REVISION) {
-		// Merge is also the migration path for removed presets and versioned
-		// built-in updates. Persist it even when no layout resync is due so an
-		// older parallel app instance reads the canonical current data from disk.
-		if (mergedChanged) await saveAgents(merged);
-		return merged;
-	}
-
 	// One-time resync: existing installs otherwise keep whatever stale order
 	// their configs happened to have from whenever they first ran, forever.
-	const resynced = migrateRetiredAgentDefaults(applyLayoutResync(merged));
-	await saveAgents(resynced);
-	await saveSettings({ ...settings, agentsLayoutRevision: AGENTS_LAYOUT_REVISION });
-	return resynced;
+	const layoutDue = (settings.agentsLayoutRevision ?? 0) < AGENTS_LAYOUT_REVISION;
+	const agents = layoutDue ? migrateRetiredAgentDefaults(applyLayoutResync(merged)) : merged;
+	// Merge is also the migration path for removed presets and versioned built-in
+	// updates. Persist it even when no layout resync is due so an older parallel
+	// app instance reads the canonical current data from disk.
+	const persist = stored.writable && !hasForkAntigravityReferences(stored.agents)
+		&& (layoutDue || mergedChanged || stored.recovered);
+	return { agents, persist, layoutDue, settings };
+}
+
+export async function getAllAgents(): Promise<CodingAgent[]> {
+	const first = await resolveAgents();
+	if (!first.persist) return first.agents;
+	// Read-merge-write must not interleave with another writer: re-resolve under
+	// the lock so the save is computed from what is on disk right now.
+	return withAgentsFileLock(async () => {
+		const fresh = await resolveAgents();
+		if (fresh.persist) await saveAgents(fresh.agents);
+		if (fresh.persist && fresh.layoutDue) {
+			await saveSettings({ ...fresh.settings, agentsLayoutRevision: AGENTS_LAYOUT_REVISION });
+		}
+		return fresh.agents;
+	});
 }
 
 export async function saveAllAgents(agents: CodingAgent[]): Promise<void> {
-	await saveAgents(agents);
+	await withAgentsFileLock(async () => {
+		await ensureUnreadableFileBackedUp();
+		await saveAgents(upstreamAntigravityAgents(agents));
+	});
 }
 
 // ---- Command Resolution ----
@@ -498,6 +634,12 @@ export interface CommandOptions {
 	 *  --append-system-prompt; Codex: `-c developer_instructions=...`).
 	 *  Used for review agents that rely on hooks instead of system-prompt instructions. */
 	skipSystemPrompt?: boolean;
+	/** Global `leanAgentProtocol` setting, read by the async launch path. The env flag still applies on top. */
+	leanProtocol?: boolean;
+	/** Global `agentRateLimitTracking` setting; agy's statusLine hook reads quota only while it is on. */
+	rateLimitTracking?: boolean;
+	/** The task stands on someone else's branch: nothing is pre-trusted for it (see ensureAgentTrust). */
+	foreignCode?: boolean;
 	/** Path to the generated settings file that routes the Claude statusLine
 	 *  through `dev3 statusline` (rate-limit capture + delegation to the user's
 	 *  original statusLine). Injected as `--settings <path>` for Claude-based
@@ -515,9 +657,17 @@ export interface CommandOptions {
 	 *  Threaded into the account env resolution so each spawned session locks to
 	 *  its chosen account instead of a single global active one. */
 	accountId?: string | null;
+	/** Per-launch AWS profile pick for a Bedrock agent (`ProviderSettings.profiles`):
+	 *  `undefined` → the agent's default profile; `null` → none; a name → that entry. */
+	bedrockProfile?: string | null;
 	/** `accountId` was read from stored task/pane state, not picked for this launch: a Claude
 	 *  account removed since then falls back to the default instead of failing the launch. */
 	accountFromStore?: boolean;
+	/** The project env the launch runs under. A CLAUDE_CONFIG_DIR it pins beats the
+	 *  default account, and then the account env does not clear the project's own keys. */
+	projectEnv?: Record<string, string>;
+	/** A resumed pane that launched on the project folder's own login (`PaneSessionEntry.projectLogin`). */
+	projectLogin?: boolean;
 	/** Fresh-launch routing context. Present → an `"auto"` account (or a default
 	 *  set to Auto) is resolved by the usage-balanced router. Resume paths never
 	 *  pass it, so a resumed conversation is never re-routed. */
@@ -526,6 +676,8 @@ export interface CommandOptions {
 	 *  overrides). Appended after the provider's own routing args; the adapter
 	 *  shell-escapes them. */
 	modelRoleArgs?: string[];
+	/** Where the task runs, which picks the protocol variant. Absent → the worktree one. */
+	protocolMode?: ProtocolMode;
 }
 
 /**
@@ -566,6 +718,10 @@ export async function resolveAgentCommand(
 	const baseCmd = config?.baseCommandOverride || agent.baseCommand;
 	const adapter = getAgentAdapter(baseCmd, agent.agentFamily);
 
+	const protocol = options?.skipSystemPrompt ? undefined : launchProtocol(adapter, options?.protocolMode ?? "worktree", options?.leanProtocol);
+	const launchCtx = !options?.skipSystemPrompt && !adapter.skillFamily && options?.protocolMode === "shared-folder"
+		? { ...ctx, taskDescription: withSharedFolderNotice(ctx.taskDescription) }
+		: ctx;
 	const adapterOptions: AdapterLaunchOptions = {
 		resume: options?.resume,
 		sessionId: options?.sessionId,
@@ -580,17 +736,34 @@ export async function resolveAgentCommand(
 		// Codex-only: resolve the theme/profile runtime (impure) here so the pure
 		// adapter stays pure. Non-Codex agents skip it (avoids the codex --help probe).
 		codex: adapter.command === "codex" ? await codexLaunchRuntime() : undefined,
+		// agy trusts a workspace by its resolved path only, and resolving one touches the disk.
+		agy: adapter.command === "agy"
+			? { worktreeRealPath: await realWorktreePath(ctx.worktreePath), accountHome: resolveAccountHome(), trackRateLimits: options?.rateLimitTracking, foreignCode: options?.foreignCode }
+			: undefined,
 		// The protocol reaches Claude as a file on every platform: Windows cannot
 		// carry it on the command line, and POSIX argv is what `pkill -f` matches
 		// against. Resolved here because writing one is impure and adapters are not.
-		systemPromptFile: options?.skipSystemPrompt ? undefined : systemPromptFileFor(adapter),
+		systemPromptFile: protocol && SYSTEM_PROMPT_FILE_COMMANDS.has(adapter.command)
+			? ensureAgentSystemPromptFile(protocol.fileName, protocol.body)
+			: undefined,
+		protocolBody: protocol?.body,
 	};
 
 	// The adapter returns argv with the binary first; only the boundary knows the
 	// command line is about to be re-parsed by a wrapper script, so the binary is
 	// spelled as a command here rather than in six adapters.
-	const [binary, ...args] = adapter.launchArgs(baseCmd, config, ctx, adapterOptions);
+	const [binary, ...args] = adapter.launchArgs(baseCmd, config, launchCtx, adapterOptions);
 	return [commandToken(binary ?? baseCmd), ...args].join(" ");
+}
+
+/** The worktree's realpath (`/tmp` → `/private/tmp`), or undefined when it cannot be resolved. */
+async function realWorktreePath(worktreePath: string): Promise<string | undefined> {
+	if (!worktreePath) return undefined;
+	try {
+		return await realpath(worktreePath);
+	} catch {
+		return undefined;
+	}
 }
 
 /**
@@ -614,10 +787,20 @@ export async function resolveAgentCommand(
  */
 const SYSTEM_PROMPT_FILE_COMMANDS = new Set(["claude", "omp", "pi"]);
 
-function systemPromptFileFor(adapter: { command: string; skillBody?: string }): string | undefined {
-	if (!SYSTEM_PROMPT_FILE_COMMANDS.has(adapter.command) || !adapter.skillBody) return undefined;
-	// Named per agent so two bodies never share a file. Claude keeps its own name.
-	return ensureAgentSystemPromptFile(adapter.command, adapter.skillBody);
+/** The protocol this launch injects and its own file name (`claude`, `claude-shared-folder-lean`, …),
+ *  or undefined for an adapter that injects none. Lean (the setting or `DEV3_LEAN_PROTOCOL=1`)
+ *  names the full body of the same mode, written first. */
+function launchProtocol(
+	adapter: { command: string; skillFamily?: SkillFamily },
+	mode: ProtocolMode,
+	leanBySetting?: boolean,
+): { body: string; fileName: string } | undefined {
+	if (!adapter.skillFamily) return undefined;
+	const base = mode === "worktree" ? adapter.command : `${adapter.command}-${mode}`;
+	const full = skillBodyFor(adapter.skillFamily, mode);
+	if (leanBySetting !== true && process.env.DEV3_LEAN_PROTOCOL !== "1") return { body: full, fileName: base };
+	const fullProtocolPath = ensureAgentSystemPromptFile(base, full);
+	return { body: leanSkillBodyFor(adapter.skillFamily, mode) + leanProtocolReference(fullProtocolPath), fileName: `${base}-lean` };
 }
 
 /** Every raw arg a launch adds beyond the preset's own: the selected backend's
@@ -709,6 +892,7 @@ export function findConfig(
 		agent.configurations.find((c) => c.id === agent.defaultConfigId) ||
 		agent.configurations[0];
 	if (!configId) return fallback();
+	if (agent.id === UPSTREAM_ANTIGRAVITY_AGENT_ID) configId = upstreamAntigravityConfigId(configId);
 	const exact = findAgentConfig(agent, configId);
 	if (exact) return exact;
 	// A removed preset id (e.g. "claude-bypass-sonnet") must land on its documented
@@ -739,10 +923,8 @@ export function claudeDefaultEnv(
 
 /**
  * omp rings a terminal bell when a turn completes (`completion.notify`, on by
- * default). dev3 reads a bare BEL as "the agent needs the user" and parks the
- * task in user-questions before the status extension's Stop arrives, which then
- * refuses to move it — so every omp turn ended in the wrong column. This env
- * is omp's own kill switch for all terminal notifications.
+ * default). This env is omp's own kill switch for all terminal notifications;
+ * dev3 ignores BEL for agents with status hooks, so it only keeps the pane quiet.
  */
 export const OMP_DEFAULT_ENV: Record<string, string> = {
 	PI_NOTIFICATIONS: "off",
@@ -767,26 +949,99 @@ export function getDefaultEnvForAgent(agent: CodingAgent, config?: AgentConfigur
  *  on. Only Claude's adapter reads the option — other agents ignore it. */
 function applyStatusLineOption(
 	options: CommandOptions | undefined,
-	settings: { agentRateLimitTracking?: boolean },
+	settings: { agentRateLimitTracking?: boolean; statusLineShowAccount?: boolean },
+	bedrockProfile: { resolvedBedrockProfile?: string | null; bedrockProfileMissing?: string },
+	launchEnv: Record<string, string>,
+	worktreePath: string | undefined,
 ): CommandOptions | undefined {
 	const includeStatusLine = settings.agentRateLimitTracking !== false;
-	const settingsFile = ensureClaudeStatusLineSettings(includeStatusLine);
+	// Only a profile dev3 injected gets dev3's SSO refresh, and never over the user's own
+	// awsAuthRefresh: flag settings outrank every settings file, so ours would shadow it.
+	const awsSsoRefresh = !!bedrockProfile.resolvedBedrockProfile && !bedrockProfile.bedrockProfileMissing
+		&& !claudeSettingsSetAwsAuthRefresh(launchEnv, worktreePath);
+	const settingsFile = ensureClaudeStatusLineSettings(includeStatusLine, awsSsoRefresh, settings.statusLineShowAccount === true);
 	if (!settingsFile) return options;
 	return { ...options, statuslineSettingsFile: settingsFile };
+}
+
+/** Whether the launch's Claude user settings, or the worktree's project settings, already set `awsAuthRefresh`. */
+export function claudeSettingsSetAwsAuthRefresh(launchEnv: Record<string, string>, worktreePath: string | undefined): boolean {
+	const configDir = launchEnv.CLAUDE_CONFIG_DIR || process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude");
+	const files = [join(configDir, "settings.json")];
+	if (worktreePath) files.push(join(worktreePath, ".claude", "settings.json"), join(worktreePath, ".claude", "settings.local.json"));
+	return files.some((file) => {
+		try {
+			return typeof JSON.parse(readFileSync(file, "utf-8"))?.awsAuthRefresh === "string";
+		} catch {
+			return false;
+		}
+	});
+}
+
+function newestWorktreeTranscript(configDir: string, worktreePath: string): number | null {
+	const store = claudeTranscriptDir(configDir, worktreePath);
+	let newest: number | null = null;
+	try {
+		for (const name of readdirSync(store)) {
+			if (!name.endsWith(".jsonl")) continue;
+			const mtime = statSync(join(store, name)).mtimeMs;
+			if (newest === null || mtime > newest) newest = mtime;
+		}
+	} catch {
+		return newest;
+	}
+	return newest;
+}
+
+export interface ProjectFolderLaunch {
+	projectEnv: Record<string, string>;
+	projectPath: string;
+	worktreePath: string;
+	resume?: boolean;
+	sessionId?: string;
+}
+
+/** Whether a Claude launch on `accountId` keeps the project's pinned folder: that folder is signed in
+ *  to this account and, on a resume, holds the conversation (`--continue`: this worktree's newest).
+ *  The launch and the resume account guard share it, so the two never disagree. */
+export function claudeLaunchKeepsProjectFolder(accountId: string, launch: ProjectFolderLaunch): boolean {
+	const pinnedDir = pinnedClaudeConfigDir(launch.projectEnv.CLAUDE_CONFIG_DIR, homedir(), launch.projectPath);
+	if (!pinnedDir || !claudeAccountSignedIntoDir(accountId, pinnedDir)) return false;
+	if (!launch.resume) return true;
+	if (launch.sessionId) return claudeConfigDirHasSession(pinnedDir, launch.sessionId);
+	const inProject = newestWorktreeTranscript(pinnedDir, launch.worktreePath);
+	const inAccount = newestWorktreeTranscript(claudeAccountDir(accountId), launch.worktreePath);
+	return inProject !== null && (inAccount === null || inProject > inAccount);
+}
+
+interface LaunchAccount {
+	accountId: string | null | undefined;
+	resolvedAccountId: string | null | undefined;
+	pick?: AutoAccountPick;
+	staleAccountDropped?: true;
+	keepsProjectClaudeConfig?: true;
+	projectLoginKept?: true;
+	/** The task names a login: an explicit pick, the router's pick, or the project folder's own login. */
+	namesLogin?: true;
 }
 
 /** Which account a launch uses, before any env is built. `"auto"` (or a
  *  default set to Auto, on a fresh launch) goes to the usage-balanced router;
  *  everything explicit passes through untouched. A preset that pins its own
  *  config dir/home bypasses accounts entirely, so it is never routed. Auto with
- *  a project-pinned Claude login falls back to the default: Auto never adds an
- *  override on top of a pin. */
+ *  a project-pinned Claude folder, or no pick at all, keeps that folder: only an
+ *  explicit account (or the system login) overrides a project pin, and a fresh
+ *  launch on the account that folder is already signed in to keeps it too. */
 async function resolveLaunchAccount(
 	baseCmd: string,
 	family: AgentFamily | undefined,
 	extraEnv: Record<string, string>,
 	options: CommandOptions | undefined,
-): Promise<{ accountId: string | null | undefined; resolvedAccountId: string | null | undefined; pick?: AutoAccountPick; staleAccountDropped?: true }> {
+	projectPath: string,
+	worktreePath: string,
+	/** False for a picker's question: no session starts, so the log names no launch. */
+	logsLaunch = true,
+): Promise<LaunchAccount> {
 	const kind: AgentAccountKind | null = isClaudeCommand(baseCmd, family)
 		? "claude"
 		: agentKey(baseCmd, family) === "codex"
@@ -804,17 +1059,41 @@ async function resolveLaunchAccount(
 		explicit = undefined;
 		staleAccountDropped = true;
 	}
-	const settle = (accountId: string | null | undefined) => ({
-		accountId,
-		resolvedAccountId: effectiveAccountId(kind, accountId),
-		...(staleAccountDropped ? { staleAccountDropped } : {}),
-	});
+	const pinnedDir = kind === "claude" && options?.projectEnv ? pinnedClaudeConfigDir(options.projectEnv.CLAUDE_CONFIG_DIR, homedir(), projectPath) : null;
+	if (kind === "claude" && explicit === undefined && (options?.autoRouting?.claudeConfigPinned || pinnedDir != null)) {
+		// A resumed pane that ran on the folder's own login has no account to re-check it with.
+		if (options?.projectLogin && !staleAccountDropped) return { accountId: undefined, resolvedAccountId: undefined, keepsProjectClaudeConfig: true, projectLoginKept: true, namesLogin: true };
+		return { accountId: undefined, resolvedAccountId: undefined, keepsProjectClaudeConfig: true, ...(staleAccountDropped ? { staleAccountDropped } : {}) };
+	}
+	if (pinnedDir && options?.projectEnv && typeof explicit === "string" && claudeLaunchKeepsProjectFolder(explicit, { projectEnv: options.projectEnv, projectPath, worktreePath, resume: options.resume, sessionId: options.sessionId })) {
+		if (logsLaunch) log.info("Picked Claude account is the project folder's own login — keeping the project folder", { accountId: explicit.slice(0, 8) });
+		return { accountId: undefined, resolvedAccountId: undefined, keepsProjectClaudeConfig: true, projectLoginKept: true, namesLogin: true };
+	}
+	const settle = (accountId: string | null | undefined): LaunchAccount => {
+		const resolvedAccountId = effectiveAccountId(kind, accountId);
+		return {
+			accountId,
+			resolvedAccountId,
+			...(staleAccountDropped ? { staleAccountDropped } : {}),
+			...(accountId !== undefined && resolvedAccountId !== undefined ? { namesLogin: true as const } : {}),
+		};
+	};
 	const routing = options?.autoRouting;
 	if (!routing || !isRoutableAccountKind(kind)) return settle(explicit);
 	const wantsAuto = isAutoAccountId(requested) || ((requested === undefined || staleAccountDropped) && (await isAutoAccountDefault(kind)));
-	if (!wantsAuto || (kind === "claude" && routing.claudeConfigPinned)) return settle(explicit);
+	if (!wantsAuto) return settle(explicit);
 	const pick = await pickAutoAccount({ kind, exclusions: routing.exclusions, reservationKey: routing.reservationKey });
-	return { accountId: pick.accountId, resolvedAccountId: pick.accountId, pick, ...(staleAccountDropped ? { staleAccountDropped } : {}) };
+	return { accountId: pick.accountId, resolvedAccountId: pick.accountId, pick, namesLogin: true, ...(staleAccountDropped ? { staleAccountDropped } : {}) };
+}
+
+/** What a launch picker's choice does to a Claude session, read off the launcher's own resolver so
+ *  the picker and the launch never disagree. `accountId` is the pick: undefined is no pick, null the
+ *  system login. The project's pinned folder either holds the session or not, and the project env's
+ *  backend keys reach it only when the launch names no login. */
+export async function resolveClaudePickLaunch(accountId: string | null | undefined, launch: ProjectFolderLaunch): Promise<{ projectFolder: boolean; keepsProjectBackend: boolean }> {
+	const options = { accountId, projectEnv: launch.projectEnv, resume: launch.resume, sessionId: launch.sessionId };
+	const account = await resolveLaunchAccount("claude", undefined, {}, options, launch.projectPath, launch.worktreePath, false);
+	return { projectFolder: account.keepsProjectClaudeConfig === true, keepsProjectBackend: account.namesLogin !== true };
 }
 
 /** Inject the active managed account's env into Claude-based commands (agent
@@ -828,13 +1107,42 @@ async function applyClaudeAccountEnv(
 	extraEnv: Record<string, string>,
 	accountId?: string | null,
 	family?: AgentFamily,
+	keepsProjectClaudeConfig?: boolean,
 ): Promise<void> {
 	if (!isClaudeCommand(baseCmd, family) || extraEnv.CLAUDE_CONFIG_DIR) return;
 	// Not caught: an account that cannot launch must fail the launch, not fall back to the system login.
-	const accountEnv = await getActiveClaudeSessionEnv(accountId);
+	const accountEnv = await getActiveClaudeSessionEnv(keepsProjectClaudeConfig ? null : accountId);
+	// Clear a previous API profile's leftovers, but let the project env's folder through.
+	if (keepsProjectClaudeConfig) delete accountEnv.CLAUDE_CONFIG_DIR;
 	for (const [key, value] of Object.entries(accountEnv)) {
 		if (!(key in extraEnv)) extraEnv[key] = value;
 	}
+}
+
+/** Unset the project's backend env under a picked login, unless the agent itself set the key. */
+function dropProjectClaudeBackendEnv(extraEnv: Record<string, string>, projectEnv: Record<string, string>): void {
+	for (const key of Object.keys(projectEnv)) {
+		if (isClaudeBackendKey(key) && !(key in extraEnv)) extraEnv[key] = ENV_UNSET;
+	}
+}
+
+/** The project env a Claude launch keeps: all of it in the project's own folder, none of
+ *  its backend keys under a named login. */
+function applyProjectClaudeEnv(baseCmd: string, family: AgentFamily | undefined, extraEnv: Record<string, string>, account: LaunchAccount, projectEnv?: Record<string, string>): void {
+	if (!projectEnv) return;
+	if (account.keepsProjectClaudeConfig) keepProjectClaudeEnv(extraEnv, projectEnv);
+	if (account.namesLogin && isClaudeCommand(baseCmd, family)) dropProjectClaudeBackendEnv(extraEnv, projectEnv);
+}
+
+/** A launch that kept the project's Claude folder runs on the project's env: drop the
+ *  account env's ENV_UNSET for keys the project sets (they reach the session through the
+ *  project env, never the `--model` rewrite), and name the folder for panes that export only
+ *  this env. An explicit pick keeps every sentinel, so no project credential joins its login. */
+export function keepProjectClaudeEnv(extraEnv: Record<string, string>, projectEnv: Record<string, string>): void {
+	for (const key of Object.keys(projectEnv)) {
+		if (extraEnv[key] === ENV_UNSET) delete extraEnv[key];
+	}
+	if (projectEnv.CLAUDE_CONFIG_DIR && !("CLAUDE_CONFIG_DIR" in extraEnv)) extraEnv.CLAUDE_CONFIG_DIR = projectEnv.CLAUDE_CONFIG_DIR;
 }
 
 /** Inject the selected Codex account's CODEX_HOME into a Codex launch. Mirrors
@@ -980,6 +1288,15 @@ export interface ResolvedAgentCommand<A extends CodingAgent | null = CodingAgent
 	accountPick?: AutoAccountPick;
 	/** The stored Claude account no longer exists; the default was used instead. */
 	staleAccountDropped?: true;
+	/** The picked Claude account is the one the project's own folder is signed in to, so the
+	 *  launch kept that folder. A pane records no account, and resume then finds it there. */
+	projectLoginKept?: true;
+	/** The AWS profile entry this launch injected (null = none). Absent when the
+	 *  agent takes no AWS profile. What a pane records so resume reuses it. */
+	resolvedBedrockProfile?: string | null;
+	/** The picked AWS profile is no longer listed on the agent: nothing was injected,
+	 *  and `resolvedBedrockProfile` keeps the name so restoring it switches back. */
+	bedrockProfileMissing?: string;
 }
 
 export async function resolveCommandForAgent(
@@ -989,6 +1306,8 @@ export async function resolveCommandForAgent(
 	options?: CommandOptions,
 ): Promise<ResolvedAgentCommand> {
 	const allAgents = await getAllAgents();
+	agentId = upstreamAntigravityAgentId(agentId);
+	configId = upstreamAntigravityConfigId(configId);
 	const agent = allAgents.find((a) => a.id === agentId);
 	if (!agent) {
 		throw new Error(`Agent not found: ${agentId}`);
@@ -996,12 +1315,12 @@ export async function resolveCommandForAgent(
 	const config = findConfig(agent, configId);
 
 	const settings = await loadSettings();
-	const agentWithPath = applyBinaryPathOverride(agent, settings.agentBinaryPaths, settings.agentCustomBinaryPaths);
+	const agentWithPath = applyBinaryPathOverride(agent, settings.agentBinaryPaths, enforcedCustomBinaryPaths(settings));
+	notifyStaleCustomPath(agent, settings);
 
 	// Resolve the session env BEFORE building the command: an active API
 	// profile's model override must rewrite the preset's --model flag.
 	const baseCmd = config?.baseCommandOverride || agentWithPath.baseCommand;
-	const providerOpts = withProviderOptions(applyStatusLineOption(options, settings), agentWithPath, config);
 	// Order: agent-type defaults → provider env (Bedrock) → config envVars
 	// (wins last, so an explicit envVars override still applies) → managed
 	// account env (fills only keys not already set, so all of the above win).
@@ -1010,18 +1329,26 @@ export async function resolveCommandForAgent(
 		...providerEnvForAgent(agentWithPath, config),
 	};
 	if (config?.envVars) {
-		Object.assign(extraEnv, config.envVars);
+		Object.assign(extraEnv, config.envVars, presetModelSlotEnv(agentProvider(agentWithPath, config), config.model, config.envVars));
 	}
-	const account = await resolveLaunchAccount(baseCmd, agentWithPath.agentFamily, extraEnv, options);
-	await applyClaudeAccountEnv(baseCmd, extraEnv, account.accountId, agentWithPath.agentFamily);
+	const bedrockProfile = applyBedrockProfileEnv(agentWithPath, config, extraEnv, options);
+	const account = await resolveLaunchAccount(baseCmd, agentWithPath.agentFamily, extraEnv, options, ctx.projectPath, ctx.worktreePath);
+	await applyClaudeAccountEnv(baseCmd, extraEnv, account.accountId, agentWithPath.agentFamily, account.keepsProjectClaudeConfig);
+	applyProjectClaudeEnv(baseCmd, agentWithPath.agentFamily, extraEnv, account, options?.projectEnv);
 	await applyCodexAccountEnv(baseCmd, extraEnv, account.accountId, agentWithPath.agentFamily);
 	await applyAgentDirAccountEnv(baseCmd, extraEnv, account.accountId, agentWithPath.agentFamily);
+	// After the account env: its CLAUDE_CONFIG_DIR names the user settings to check.
+	const providerOpts = withProviderOptions(applyStatusLineOption(options, settings, bedrockProfile, extraEnv, ctx.worktreePath), agentWithPath, config);
 	const routed = await applyModelRoleLaunch(baseCmd, config, extraEnv, providerOpts, agentWithPath.agentFamily);
 	const launchConfig = withOmpLaunchDefaults(
 		resolveLaunchConfig(routed.config, agentWithPath, baseCmd, extraEnv, routed.pinnedModel),
 		baseCmd, extraEnv, ctx.worktreePath, agentWithPath.agentFamily,
 	);
-	const command = await resolveAgentCommand(agentWithPath, launchConfig, ctx, routed.options);
+	const command = await resolveAgentCommand(agentWithPath, launchConfig, ctx, {
+		...routed.options,
+		leanProtocol: settings.leanAgentProtocol === true,
+		rateLimitTracking: settings.agentRateLimitTracking !== false,
+	});
 	// `agent` stays the stored record — callers derive the base command from it,
 	// and swapping in the override path there would change what they persist.
 	// The family rides alongside instead: a path override can pin one the stored
@@ -1037,6 +1364,8 @@ export async function resolveCommandForAgent(
 		resolvedAccountId: account.resolvedAccountId,
 		...(account.pick ? { accountPick: account.pick } : {}),
 		...(account.staleAccountDropped ? { staleAccountDropped: true as const } : {}),
+		...(account.projectLoginKept ? { projectLoginKept: true as const } : {}),
+		...bedrockProfile,
 	};
 }
 
@@ -1103,6 +1432,28 @@ function providerEnvForAgent(
 	return buildProviderEnv(agentProvider(agent, config), agent.providerConfig, config?.model);
 }
 
+/** Inject the picked AWS profile's env over the preset envVars (and so over the
+ *  project env, which launches merge underneath). Returns the resolved entry name
+ *  to persist, or nothing when this agent takes no AWS profile. */
+export function applyBedrockProfileEnv(
+	agent: CodingAgent,
+	config: AgentConfiguration | undefined,
+	extraEnv: Record<string, string>,
+	options: CommandOptions | undefined,
+): { resolvedBedrockProfile?: string | null; bedrockProfileMissing?: string } {
+	const provider = agentProvider(agent, config);
+	if (bedrockProfilesFor(provider, agent.providerConfig).length === 0) return {};
+	const { profile, missing } = resolveBedrockProfile(provider, agent.providerConfig, options?.bedrockProfile);
+	if (missing) {
+		// Keep the name: persisting null would pin the task to the project env's
+		// account for good, even after the profile is renamed back.
+		log.warn("AWS profile no longer configured on the agent; using the project env", { agentId: agent.id, profile: missing });
+		return { resolvedBedrockProfile: missing, bedrockProfileMissing: missing };
+	}
+	Object.assign(extraEnv, bedrockProfileEnv(profile));
+	return { resolvedBedrockProfile: profile?.name ?? null };
+}
+
 /** Attach the agent's selected provider to CommandOptions, so
  *  resolveAgentCommand omits the --model alias under a third-party backend. */
 function withProviderOptions(
@@ -1136,12 +1487,12 @@ export async function resolveCommandForProject(
 	const agent = allAgents.find((a) => a.id === settings.defaultAgentId);
 
 	if (agent) {
-		const agentWithPath = applyBinaryPathOverride(agent, settings.agentBinaryPaths, settings.agentCustomBinaryPaths);
+		const agentWithPath = applyBinaryPathOverride(agent, settings.agentBinaryPaths, enforcedCustomBinaryPaths(settings));
+		notifyStaleCustomPath(agent, settings);
 		const resolvedConfigId = configId ?? settings.defaultConfigId;
 		const config = findConfig(agent, resolvedConfigId);
 		// Env before command — see resolveCommandForAgent (API profile model override).
 		const baseCmd = config?.baseCommandOverride || agentWithPath.baseCommand;
-		const providerOpts = withProviderOptions(applyStatusLineOption(options, settings), agentWithPath, config);
 		// Order: agent-type defaults → provider env (Bedrock) → config envVars
 		// (via buildTaskEnv, wins last) → managed account env (fills only keys
 		// not already set, so all of the above win).
@@ -1150,17 +1501,25 @@ export async function resolveCommandForProject(
 			...agentDefaults,
 			...providerEnvForAgent(agentWithPath, config),
 			...buildTaskEnv(project, taskTitle, "", worktreePath, config),
+			...presetModelSlotEnv(agentProvider(agentWithPath, config), config?.model, config?.envVars),
 		};
-		const account = await resolveLaunchAccount(baseCmd, agentWithPath.agentFamily, extraEnv, options);
-		await applyClaudeAccountEnv(baseCmd, extraEnv, account.accountId, agentWithPath.agentFamily);
+		const bedrockProfile = applyBedrockProfileEnv(agentWithPath, config, extraEnv, options);
+		const account = await resolveLaunchAccount(baseCmd, agentWithPath.agentFamily, extraEnv, options, project.path, worktreePath);
+		await applyClaudeAccountEnv(baseCmd, extraEnv, account.accountId, agentWithPath.agentFamily, account.keepsProjectClaudeConfig);
+		applyProjectClaudeEnv(baseCmd, agentWithPath.agentFamily, extraEnv, account, options?.projectEnv);
 		await applyCodexAccountEnv(baseCmd, extraEnv, account.accountId, agentWithPath.agentFamily);
 		await applyAgentDirAccountEnv(baseCmd, extraEnv, account.accountId, agentWithPath.agentFamily);
+		const providerOpts = withProviderOptions(applyStatusLineOption(options, settings, bedrockProfile, extraEnv, ctx.worktreePath), agentWithPath, config);
 		const routed = await applyModelRoleLaunch(baseCmd, config, extraEnv, providerOpts, agentWithPath.agentFamily);
 		const launchConfig = withOmpLaunchDefaults(
 			resolveLaunchConfig(routed.config, agentWithPath, baseCmd, extraEnv, routed.pinnedModel),
 			baseCmd, extraEnv, ctx.worktreePath, agentWithPath.agentFamily,
 		);
-		const command = await resolveAgentCommand(agentWithPath, launchConfig, ctx, routed.options);
+		const command = await resolveAgentCommand(agentWithPath, launchConfig, ctx, {
+		...routed.options,
+		leanProtocol: settings.leanAgentProtocol === true,
+		rateLimitTracking: settings.agentRateLimitTracking !== false,
+	});
 		return {
 			command,
 			agent,
@@ -1171,6 +1530,8 @@ export async function resolveCommandForProject(
 			resolvedAccountId: account.resolvedAccountId,
 			...(account.pick ? { accountPick: account.pick } : {}),
 			...(account.staleAccountDropped ? { staleAccountDropped: true as const } : {}),
+			...(account.projectLoginKept ? { projectLoginKept: true as const } : {}),
+			...bedrockProfile,
 		};
 	}
 
@@ -1275,44 +1636,6 @@ export async function ensureGeminiTrust(dirPath: string): Promise<void> {
 	} catch (err) {
 		// Non-fatal — worst case the user sees the trust dialog
 		log.warn("Failed to register Gemini worktree trust", { error: String(err) });
-	}
-}
-
-// ---- Antigravity Trust ----
-
-/**
- * Ensure a directory is marked as trusted in
- * ~/.gemini/antigravity-cli/settings.json (`trustedWorkspaces`) so `agy`
- * loads the workspace-local `.agents/hooks.json` instead of ignoring it as
- * untrusted. Resolves symlinks (e.g. /tmp → /private/tmp on macOS). Distinct
- * file from Gemini's own `trustedFolders.json`.
- *
- * Also switches `altScreenMode` from `default` to `always`: under tmux the
- * default renders inline, so the wheel falls into tmux copy-mode instead of agy.
- * An explicit user choice (e.g. `inline`) is left alone.
- */
-export async function ensureAntigravityTrust(dirPath: string): Promise<void> {
-	try {
-		const resolved = await realpath(dirPath);
-		let data: Record<string, unknown> = {};
-		if (existsSync(ANTIGRAVITY_TRUST_SETTINGS)) {
-			data = JSON.parse(readFileSync(ANTIGRAVITY_TRUST_SETTINGS, "utf-8"));
-		}
-
-		const workspaces = Array.isArray(data.trustedWorkspaces) ? data.trustedWorkspaces as string[] : [];
-		const needsTrust = !workspaces.includes(resolved);
-		const needsAltScreen = data.altScreenMode === undefined || data.altScreenMode === "default";
-		if (!needsTrust && !needsAltScreen) return;
-
-		if (needsTrust) data.trustedWorkspaces = [...workspaces, resolved];
-		if (needsAltScreen) data.altScreenMode = "always";
-
-		mkdirSync(dirname(ANTIGRAVITY_TRUST_SETTINGS), { recursive: true });
-		writeFileSync(ANTIGRAVITY_TRUST_SETTINGS, JSON.stringify(data, null, 2));
-		log.info("Updated ~/.gemini/antigravity-cli/settings.json", { path: resolved, needsTrust, needsAltScreen });
-	} catch (err) {
-		// Non-fatal — worst case the workspace-local hooks are skipped as untrusted.
-		log.warn("Failed to register Antigravity worktree trust", { error: String(err) });
 	}
 }
 
@@ -1423,7 +1746,11 @@ export async function ensureClaudeTrust(
 	}
 
 	try {
-		ensureClaudeMcpApproved(dirPath, projectPath);
+		// A task running in the project folder itself (git workflow off) must leave
+		// the user's own MCP decisions alone; only a task copy is pre-approved.
+		if (!projectPath || resolvePath(dirPath) !== resolvePath(projectPath)) {
+			ensureClaudeMcpApproved(dirPath, projectPath);
+		}
 	} catch (err) {
 		log.warn("Failed to pre-approve Claude MCP servers", { error: String(err) });
 	}
@@ -1442,10 +1769,26 @@ export function ensureClaudeConfigDir(launchEnv: Record<string, string> | undefi
 		// A linked slot (the user's own folder) gets no startup install, so only real managed dirs are skipped here.
 		const managed = listClaudeAccountDirs().includes(location.dir) && !isLinkedClaudeSlot(location.dir);
 		if (!location.pinned || managed) return;
-		installClaudeConfigDir(location.dir);
+		// A committed settings.json stays untouched: the dev3 entries go to the task's own local settings.
+		const tracked = isGitTracked(join(location.dir, "settings.json"));
+		installClaudeConfigDir(location.dir, homedir(), tracked ? taskLocalClaudeSettings(cwd) : undefined);
+		excludeClaudeRuntimeState(location.dir, CLAUDE_SKILL_NAMES);
 	} catch (err) {
 		log.warn("Failed to provision pinned Claude config dir (non-fatal)", { error: String(err) });
 	}
+}
+
+/** The task folder's untracked `.claude/settings.local.json`, or null where dev3 must not write. */
+function taskLocalClaudeSettings(cwd: string): string | null {
+	if (!isDev3OwnedFolder(cwd)) return null;
+	const path = join(cwd, ".claude", "settings.local.json");
+	if (isGitTracked(path)) return null;
+	try {
+		if (lstatSync(path).isSymbolicLink()) return null;
+	} catch {
+		// missing: ensureClaudeSettings creates it
+	}
+	return path;
 }
 
 /**

@@ -75,6 +75,13 @@ describe("addAutomation", () => {
 		expect(onDisk[0].id).toBe(a.id);
 	});
 
+	it("stores self-completion only when asked for", async () => {
+		const plain = await addAutomation(project, draft);
+		const opted = await addAutomation(project, { ...draft, selfCompletion: true });
+		expect(plain.selfCompletion).toBeUndefined();
+		expect(opted.selfCompletion).toBe(true);
+	});
+
 	it("rejects an invalid rrule", async () => {
 		await expect(addAutomation(project, { ...draft, rrule: "FREQ=YEARLY" })).rejects.toThrow(AutomationValidationError);
 	});
@@ -90,6 +97,12 @@ describe("addAutomation", () => {
 });
 
 describe("updateAutomation", () => {
+	it("turns self-completion off again", async () => {
+		const a = await addAutomation(project, { ...draft, selfCompletion: true });
+		const updated = await updateAutomation(project, a.id, { selfCompletion: false });
+		expect(updated.selfCompletion).toBe(false);
+	});
+
 	it("recomputes nextRunAt when the schedule changes", async () => {
 		const a = await addAutomation(project, draft);
 		const updated = await updateAutomation(project, a.id, { rrule: "FREQ=WEEKLY;BYDAY=MO;BYHOUR=8" });
@@ -182,11 +195,8 @@ describe("loadAutomations backfill", () => {
 });
 
 describe("computeNextRunAt", () => {
-	it("returns null when disabled", () => {
-		expect(computeNextRunAt({ rrule: "FREQ=DAILY", timezone: "UTC", enabled: false, createdAt: "2026-01-01T00:00:00Z" })).toBeNull();
-	});
-
-	it("returns null for an unparseable rule instead of throwing", () => {
-		expect(computeNextRunAt({ rrule: "garbage", timezone: "UTC", enabled: true, createdAt: "2026-01-01T00:00:00Z" })).toBeNull();
+	it("computeNextRunAt returns null when disabled or for an unparseable rule", () => {
+		expect(computeNextRunAt({ rrule: "FREQ=DAILY", timezone: "UTC", enabled: false, createdAt: "2026-01-01T00:00:00Z" }), "returns null when disabled").toBeNull();
+		expect(computeNextRunAt({ rrule: "garbage", timezone: "UTC", enabled: true, createdAt: "2026-01-01T00:00:00Z" }), "returns null for an unparseable rule instead of throwing").toBeNull();
 	});
 });

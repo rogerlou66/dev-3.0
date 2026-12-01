@@ -1,20 +1,21 @@
 import type { Task } from "../../shared/types";
-import { ACTIVE_STATUSES, isCoordinatorTask, isTaskDisconnected } from "../../shared/types";
+import { ACTIVE_STATUSES, isCoordinatorTask, isTaskAgentless } from "../../shared/types";
+import { isTaskNotRunning } from "./taskFacets";
 
 /** What the user would find if they opened this coordinator right now. */
-export type CoordinatorState = "current" | "live" | "disconnected" | "hibernated";
+export type CoordinatorState = "current" | "live" | "no-agent" | "hibernated";
 
 export interface CoordinatorCandidate {
 	task: Task;
 	state: CoordinatorState;
 }
 
-const STATE_BAND: Record<CoordinatorState, number> = { current: 0, live: 0, disconnected: 1, hibernated: 2 };
+const STATE_BAND: Record<CoordinatorState, number> = { current: 0, live: 0, "no-agent": 1, hibernated: 2 };
 
 function coordinatorState(task: Task, currentTaskId: string | null): CoordinatorState {
 	if (task.id === currentTaskId) return "current";
 	if (task.hibernated) return "hibernated";
-	if (isTaskDisconnected(task)) return "disconnected";
+	if (isTaskAgentless(task)) return "no-agent";
 	return "live";
 }
 
@@ -40,4 +41,22 @@ export function coordinatorCandidates(tasks: Task[], currentTaskId: string | nul
 			if (ra !== rb) return ra - rb;
 			return b.task.seq - a.task.seq;
 		});
+}
+
+/**
+ * The coordinator a project digit opens from a task view: the first candidate
+ * among the target's projects, in the finder's order. Null → the board as before.
+ */
+export function digitCoordinator(tasks: Task[], projectIds: string[], currentTaskId: string | null, mru: string[]): Task | null {
+	const targets = new Set(projectIds);
+	return coordinatorCandidates(tasks.filter((task) => targets.has(task.projectId)), currentTaskId, mru)[0]?.task ?? null;
+}
+
+/** True when any of these projects has a task the Active Tasks list shows by default:
+ *  active, not hidden, not hibernated, with an agent. */
+export function hasListedActiveTask(tasks: Task[], projectIds: string[]): boolean {
+	const targets = new Set(projectIds);
+	return tasks.some(
+		(task) => targets.has(task.projectId) && ACTIVE_STATUSES.includes(task.status) && task.hidden !== true && !isTaskNotRunning(task),
+	);
 }

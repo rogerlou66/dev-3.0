@@ -1,29 +1,37 @@
-import { Children, Fragment, useState, useRef, useEffect, useLayoutEffect, type Dispatch } from "react";
-import { findAgentConfig } from "../../shared/agent-live-models";
+import { Fragment, memo, useState, useRef, useEffect, useLayoutEffect, type Dispatch } from "react";
 import { toast } from "../toast";
 import { createPortal } from "react-dom";
 import type { CodingAgent, DevServerSummary, Epic, PortInfo, Project, ResourceUsage, Task, TaskPRBadgeInfo, TaskStatus } from "../../shared/types";
-import { ACTIVE_STATUSES, getAllowedTransitions, getPreparingStageProgress, getTaskOverview, getTaskTitle, isCoordinatorTask, isTaskDisconnected, projectDisplayName } from "../../shared/types";
+import { ACTIVE_STATUSES, getAllowedTransitions, getPreparingStageProgress, getTaskTitle, isCoordinatorTask, isTaskAgentless, isTaskDisconnected, projectDisplayName } from "../../shared/types";
 import { earlierPullRequests } from "../../shared/task-pull-requests";
 import { getTaskOpenMode, type AppAction, type Route } from "../state";
 import { api } from "../rpc";
 import { confirm } from "../confirm";
-import { useT } from "../i18n";
+import { useLocale, useT } from "../i18n";
+import { createProjectLabel } from "../utils/createProjectLabel";
 import { formatBytes } from "../utils/formatBytes";
+import { isKnownPreparationFailure, preparationBannerText } from "../utils/preparationFailureMessage";
 import { formatCountdown } from "../../shared/duration";
 import { useStatusColors } from "../hooks/useStatusColors";
 import { useTerminalPreview } from "../hooks/useTerminalPreview";
 import { useIsTruncated } from "../hooks/useIsTruncated";
+import { useShedOnOverflow } from "../hooks/useShedOnOverflow";
+import { useLiveSessionStats } from "../hooks/useLiveSessionStats";
+import { launchConfigDrift } from "../../shared/session-stats";
+import { agentKey } from "../../shared/agent-adapters/families";
 import LabelChip from "./LabelChip";
 import LabelPicker from "./LabelPicker";
 import PriorityBadge from "./PriorityBadge";
 import VariantDots from "./VariantDots";
 import LineageCluster from "./LineageCluster";
+import { DependencyBlockedIcon, StartAfterCompletedIcon, StartAfterMergedIcon } from "./LineageIcons";
+import { formatDependencyRefs, type DependencySummary } from "../../shared/task-dependencies";
+import { COORDINATOR_CARD_HALO, TaskRoleBand, taskRole } from "./TaskRoleBand";
 import EpicChip from "./EpicChip";
 import { useEpics } from "../hooks/useEpics";
 import type { CardLineage } from "../utils/taskLineage";
-import NativeBackendMark from "./NativeBackendMark";
-import ForeignCodeMark from "./ForeignCodeMark";
+import { TaskMarkers } from "../task-markers/TaskMarkers";
+import CompletionOfferMark from "./CompletionOfferMark";
 import OpenInMenu from "./OpenInMenu";
 import TerminalPreviewPopover from "./TerminalPreviewPopover";
 import { moveTaskToStatus } from "../utils/moveTaskToStatus";
@@ -31,9 +39,9 @@ import { reviewedPrLink } from "../utils/taskPrBadge";
 import TaskDetailModal from "./TaskDetailModal";
 import PipelineDropdown, { PipelineMenuAction } from "./PipelineDropdown";
 import { OpenInIcon, PlayIcon, SendLaterIcon, WatchIcon, WatchingIcon } from "./TaskIcons";
-import TaskCardRail from "./TaskCardRail";
 import TaskBlockAction from "./TaskBlockAction";
-import { isTaskBlocked } from "../../shared/task-blocking";
+import TaskCardRail from "./TaskCardRail";
+import { LiveTaskAgeStamps, type AgeStampsFit } from "./TaskAgeStamps";
 import StatusMenuPortal from "./StatusMenuPortal";
 import { useStatusMenu } from "../hooks/useStatusMenu";
 import { useContextMenu } from "../hooks/useContextMenu";
@@ -44,37 +52,14 @@ import { useMobile } from "../hooks/useMobile";
 import { CAROUSEL_MAX_WIDTH } from "./MobileBoardCarousel";
 import ScheduleMessageModal from "./ScheduleMessageModal";
 import ScheduledMessagesChip from "./ScheduledMessagesChip";
-import AgentLauncherBadge, { resolveAgentLauncherIcon } from "./AgentLauncherBadge";
+import HeldMessagesChip from "./HeldMessagesChip";
+import AgentLauncherBadge from "./AgentLauncherBadge";
+import { taskCardAgent } from "../utils/taskCardAgent";
 import { PREPARING_STAGE_LABELS } from "./TaskPreparingView";
 import Tooltip from "./Tooltip";
 import TaskShutdownOverlay from "./TaskShutdownOverlay";
 import TaskPrBadges from "./TaskPrBadges";
 import ReviewedPrLink from "./ReviewedPrLink";
-import PipelineRing, { CompleteCheckIcon } from "./PipelineRing";
-
-const SUMMARY_PREVIEW_WIDTH = 360;
-const SUMMARY_PREVIEW_HEIGHT = 190;
-const SUMMARY_PREVIEW_PAD = 8;
-const SUMMARY_PREVIEW_DELAY = 300;
-
-function compactSummaryEnabled(): boolean {
-	if (typeof window === "undefined") return true;
-	const coarse = window.matchMedia?.("(hover: none), (pointer: coarse)")?.matches ?? false;
-	return !coarse && window.innerWidth >= CAROUSEL_MAX_WIDTH;
-}
-
-function compactSummaryPosition(anchor: DOMRect) {
-	let left = anchor.right + SUMMARY_PREVIEW_PAD;
-	let top = anchor.top;
-	if (left + SUMMARY_PREVIEW_WIDTH > window.innerWidth - SUMMARY_PREVIEW_PAD) {
-		left = anchor.left - SUMMARY_PREVIEW_WIDTH - SUMMARY_PREVIEW_PAD;
-	}
-	if (left < SUMMARY_PREVIEW_PAD) left = SUMMARY_PREVIEW_PAD;
-	if (top + SUMMARY_PREVIEW_HEIGHT > window.innerHeight - SUMMARY_PREVIEW_PAD) {
-		top = window.innerHeight - SUMMARY_PREVIEW_HEIGHT - SUMMARY_PREVIEW_PAD;
-	}
-	return { left, top: Math.max(SUMMARY_PREVIEW_PAD, top) };
-}
 
 /** Deferred-time glyph for the scheduled-launch countdown badge. */
 function ClockIcon({ className }: { className?: string }) {
@@ -104,18 +89,13 @@ interface TaskCardProps {
 	isActiveInSplit?: boolean;
 	isMoving?: boolean;
 	onSetMoving?: (taskId: string, isMoving: boolean) => void;
-	siblingMap?: Map<string, Task[]>;
+	/** The task's variant group, when it has one. Per card, not the board's whole map, so one task's change leaves other cards' props equal. */
+	groupMembers?: Task[];
 	prInfo?: TaskPRBadgeInfo;
 	/** Opens the selected task's diff at its first unresolved review thread. */
 	onOpenUnresolvedComments?: (task: Task) => void;
 	/** Reopens the New Task popup on a draft card instead of the detail modal. */
 	onEditDraft?: (task: Task) => void;
-	/** Opens an active task in a host-owned workspace surface instead of navigating. */
-	onOpenWorkspaceTask?: (task: Task, project: Project, trigger: HTMLElement | null) => void;
-	/** Jira-like board density: keep identity, title, lifecycle, and the To Do run action. */
-	compact?: boolean;
-	/** Global Kanban card: a fixed three-row layout. Per-project boards keep plain `compact`. */
-	threeRow?: boolean;
 	/**
 	 * Name the card's project on the card. Identity, not an action: plain text, no
 	 * focus, no menu row, and it spends none of the card's action slots. Set only
@@ -124,11 +104,13 @@ interface TaskCardProps {
 	showProjectMark?: boolean;
 	/** Where the task came from and what it created — see LineageCluster. */
 	lineage?: CardLineage;
+	/** The tasks this one depends on, resolved against its board; absent when it has none. */
+	dependency?: DependencySummary;
 	/** Filter the board to an epic; without it the epic chip is plain text. */
 	onFilterByEpic?: (epic: Epic) => void;
 }
 
-function TaskCard({ task, project, dispatch, navigate, agents, onLaunchVariants, onAddAttempts, onDragStart: onDragStartProp, resourceUsage, bellCount = 0, bellReasons, ports, devServer, isActiveInSplit = false, isMoving: isMovingProp = false, onSetMoving, siblingMap, prInfo, onOpenUnresolvedComments, onEditDraft, onOpenWorkspaceTask, compact = false, threeRow = false, showProjectMark = false, lineage, onFilterByEpic }: TaskCardProps) {
+function TaskCard({ task, project, dispatch, navigate, agents, onLaunchVariants, onAddAttempts, onDragStart: onDragStartProp, resourceUsage, bellCount = 0, bellReasons, ports, devServer, isActiveInSplit = false, isMoving: isMovingProp = false, onSetMoving, groupMembers: groupMembersProp, prInfo, onOpenUnresolvedComments, onEditDraft, showProjectMark = false, lineage, dependency, onFilterByEpic }: TaskCardProps) {
 	const { byId: epicsById } = useEpics();
 	const epic = task.epicId ? epicsById.get(task.epicId) : undefined;
 	const t = useT();
@@ -149,26 +131,10 @@ function TaskCard({ task, project, dispatch, navigate, agents, onLaunchVariants,
 	/** Mobile has no "+ Add label" button, so the picker anchors to the chip row. */
 	const labelRowRef = useRef<HTMLDivElement>(null);
 
-	const groupMembers = task.groupId && siblingMap
-		? (siblingMap.get(task.groupId) ?? [])
-		: [];
+	const groupMembers = task.groupId ? (groupMembersProp ?? EMPTY_GROUP) : EMPTY_GROUP;
 
 	const preview = useTerminalPreview();
 	const cardRef = useRef<HTMLDivElement>(null);
-	const suppressOpenUntilRef = useRef(0);
-	const summaryPreviewTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-	const [summaryPreviewPos, setSummaryPreviewPos] = useState<{ left: number; top: number } | null>(null);
-	const latestUpdate = getTaskOverview(task) ?? (bellReasons?.length ? bellReasons[bellReasons.length - 1] : null);
-
-	function closeSummaryPreview() {
-		if (summaryPreviewTimerRef.current) clearTimeout(summaryPreviewTimerRef.current);
-		summaryPreviewTimerRef.current = null;
-		setSummaryPreviewPos(null);
-	}
-
-	useEffect(() => () => {
-		if (summaryPreviewTimerRef.current) clearTimeout(summaryPreviewTimerRef.current);
-	}, []);
 
 	// Ports popover state
 	const [portsPopoverOpen, setPortsPopoverOpen] = useState(false);
@@ -198,13 +164,13 @@ function TaskCard({ task, project, dispatch, navigate, agents, onLaunchVariants,
 	// Its session died with the app (force quit, reboot). Nothing was lost, but
 	// nothing is running either — the card must not pass for live work.
 	const isDisconnected = isTaskDisconnected(task);
+	const isAgentless = isTaskAgentless(task);
 	const isCoordinator = isCoordinatorTask(task);
+	const role = taskRole(task);
 	const isCancelled = task.status === "cancelled";
-	const blocked = isTaskBlocked(task);
-	const needsInput = !blocked && task.status === "user-questions";
 	const isActive = ACTIVE_STATUSES.includes(task.status);
 	const isCompleting = (moving || isMovingProp) && (task.status === "completed" || task.status === "cancelled");
-	const color = statusColors[blocked ? "blocked" : task.status];
+	const color = statusColors[task.status];
 
 	// Deferred launch ("Start in…") — countdown badge with Start now / Cancel.
 	// Only meaningful on todo cards; the field vanishes when the launch fires.
@@ -226,6 +192,31 @@ function TaskCard({ task, project, dispatch, navigate, agents, onLaunchVariants,
 			dispatch({ type: "updateTask", task: updated });
 		} catch (err) {
 			toast.error(t("task.scheduleCancelFailed", { error: String(err) }), { taskId: task.id });
+		}
+	}
+
+	// "Start after" — a todo task waiting on another one; same slot, same popover as "Start in".
+	const launchAfter = isTodo ? task.launchAfter : null;
+	const [afterPopoverOpen, setAfterPopoverOpen] = useState(false);
+
+	async function handleStartAfterNow(e: React.MouseEvent) {
+		e.stopPropagation();
+		setAfterPopoverOpen(false);
+		try {
+			await api.request.startTaskLaunchAfterNow({ taskId: task.id, projectId: project.id });
+		} catch (err) {
+			toast.error(t("launch.failedLaunch", { error: String(err) }), { taskId: task.id });
+		}
+	}
+
+	async function handleRemoveStartAfter(e: React.MouseEvent) {
+		e.stopPropagation();
+		setAfterPopoverOpen(false);
+		try {
+			const updated = await api.request.clearTaskLaunchAfter({ taskId: task.id, projectId: project.id });
+			dispatch({ type: "updateTask", task: updated });
+		} catch (err) {
+			toast.error(t("task.startAfterRemoveFailed", { error: String(err) }), { taskId: task.id });
 		}
 	}
 
@@ -354,7 +345,6 @@ function TaskCard({ task, project, dispatch, navigate, agents, onLaunchVariants,
 				taskId: task.id,
 				projectId: project.id,
 				customColumnId,
-				...(isTaskBlocked(task) ? { clearBlocked: true } : {}),
 			});
 			dispatch({ type: "updateTask", task: updated });
 		} catch (err) {
@@ -377,7 +367,7 @@ function TaskCard({ task, project, dispatch, navigate, agents, onLaunchVariants,
 				taskId: task.id,
 				projectId: project.id,
 			});
-			dispatch({ type: "removeTask", taskId: task.id, projectId: project.id });
+			dispatch({ type: "removeTask", taskId: task.id });
 		} catch (err) {
 			toast.error(t("task.failedDelete", { error: String(err) }), { taskId: task.id });
 		}
@@ -431,10 +421,8 @@ function TaskCard({ task, project, dispatch, navigate, agents, onLaunchVariants,
 	);
 	const preparingStageLabel = t(PREPARING_STAGE_LABELS[preparingStage]);
 
-	function handleClick() {
-		if (contextMenu.swallowClick()) return;
-		if (Date.now() < suppressOpenUntilRef.current) return;
-		closeSummaryPreview();
+	function handleClick(e: React.MouseEvent) {
+		if (contextMenu.swallowClick(e)) return;
 		// A still-preparing task is `isDisabled` (no drag, dimmed) but must remain
 		// openable so the main view can show its loading state instead of leaving
 		// the previously-active task's terminal on screen.
@@ -446,10 +434,6 @@ function TaskCard({ task, project, dispatch, navigate, agents, onLaunchVariants,
 		}
 		if (isActive && !menuOpen) {
 			preview.close();
-			if (onOpenWorkspaceTask) {
-				onOpenWorkspaceTask(task, project, cardRef.current);
-				return;
-			}
 			const openMode = getTaskOpenMode();
 			if (openMode === "fullscreen") {
 				navigate({ screen: "task", projectId: project.id, taskId: task.id });
@@ -474,10 +458,6 @@ function TaskCard({ task, project, dispatch, navigate, agents, onLaunchVariants,
 
 	function openTaskFromDialog() {
 		setDetailOpen(false);
-		if (onOpenWorkspaceTask) {
-			onOpenWorkspaceTask(task, project, cardRef.current);
-			return;
-		}
 		const openMode = getTaskOpenMode();
 		if (openMode === "fullscreen") {
 			navigate({ screen: "task", projectId: project.id, taskId: task.id });
@@ -486,42 +466,17 @@ function TaskCard({ task, project, dispatch, navigate, agents, onLaunchVariants,
 		}
 	}
 
-	const taskLabelIds = task.labelIds ?? [];
-
-	async function toggleLabel(labelId: string) {
-		const newIds = taskLabelIds.includes(labelId)
-			? taskLabelIds.filter((id) => id !== labelId)
-			: [...taskLabelIds, labelId];
-		try {
-			const updated = await api.request.setTaskLabels({
-				taskId: task.id,
-				projectId: project.id,
-				labelIds: newIds,
-			});
-			dispatch({ type: "updateTask", task: updated });
-		} catch {
-			// ignore
-		}
-	}
-
 	function handleContextMenu(e: React.MouseEvent) {
 		if (isShuttingDown) return;
 		preview.close();
-		closeSummaryPreview();
 		contextMenu.handlers.onContextMenu(e);
 	}
 
 	function handleDragStart(e: React.DragEvent) {
-		suppressOpenUntilRef.current = Date.now() + 1_000;
 		preview.close();
-		closeSummaryPreview();
 		e.dataTransfer.setData("text/plain", task.id);
 		e.dataTransfer.effectAllowed = "move";
 		onDragStartProp(task.id);
-	}
-
-	function handleDragEnd() {
-		suppressOpenUntilRef.current = Date.now() + 250;
 	}
 
 	function handleTitleClick(e: React.MouseEvent) {
@@ -538,13 +493,16 @@ function TaskCard({ task, project, dispatch, navigate, agents, onLaunchVariants,
 
 	const displayTitle = getTaskTitle(task);
 	const hasLongDescription = task.description !== displayTitle;
+	const launchFailedText = isTodo && task.preparationError
+		? preparationBannerText(task.preparationError, t)
+		: null;
 	const openUnresolvedInDiff = onOpenUnresolvedComments
 		? () => onOpenUnresolvedComments(task)
 		: undefined;
 	// PR signals — the same cluster the Active Tasks sidebar renders, extracted so
 	// the two surfaces cannot drift.
 	const prBadges = prInfo ? (
-		<TaskPrBadges prInfo={prInfo} projectId={project.id} taskId={task.id} onShowUnresolved={openUnresolvedInDiff} earlierPullRequests={earlierPullRequests(task)} compact={threeRow} />
+		<TaskPrBadges prInfo={prInfo} projectId={project.id} taskId={task.id} onShowUnresolved={openUnresolvedInDiff} earlierPullRequests={earlierPullRequests(task)} />
 	) : null;
 
 	function handleShowDescription(e: React.MouseEvent) {
@@ -552,29 +510,13 @@ function TaskCard({ task, project, dispatch, navigate, agents, onLaunchVariants,
 		setDetailOpen(true);
 	}
 
-	// Live three-row cards get the terminal preview; everything else compact keeps the text summary.
-	const usesSummaryPreview = compact && !(threeRow && ACTIVE_STATUSES.includes(task.status));
-
-	function handleCardMouseEnter() {
-		if (usesSummaryPreview) {
-			if (menuOpen || isShuttingDown || !compactSummaryEnabled() || !cardRef.current) return;
-			if (summaryPreviewTimerRef.current) clearTimeout(summaryPreviewTimerRef.current);
-			summaryPreviewTimerRef.current = setTimeout(() => {
-				if (!cardRef.current?.isConnected) return;
-				setSummaryPreviewPos(compactSummaryPosition(cardRef.current.getBoundingClientRect()));
-			}, SUMMARY_PREVIEW_DELAY);
-			return;
-		}
+	function handleCardMouseEnter(e: React.MouseEvent) {
 		if (!isActive || menuOpen || isShuttingDown) return;
 		if (!cardRef.current) return;
-		preview.handlers.onMouseEnter(task.id, cardRef.current);
+		preview.handlers.onMouseEnter(task.id, cardRef.current, e.target);
 	}
 
 	function handleCardMouseLeave() {
-		if (usesSummaryPreview) {
-			closeSummaryPreview();
-			return;
-		}
 		preview.handlers.onMouseLeave();
 	}
 
@@ -588,23 +530,31 @@ function TaskCard({ task, project, dispatch, navigate, agents, onLaunchVariants,
 	// ✓'s place. Completing it is still one right-click away (Move to).
 	const canQuickComplete = !isDisabled && !isHibernated && getAllowedTransitions(task.status).includes("completed");
 	const canQuickCancel = !isDisabled && isHibernated && getAllowedTransitions(task.status).includes("cancelled");
-	const railColor = isCompleting || isShuttingDown ? "#888" : blocked ? color : activeCol ? activeCol.color : color;
+	const railColor = isCompleting || isShuttingDown ? "#888" : activeCol ? activeCol.color : color;
 
 	// ---- IDENTITY zone inputs -----------------------------------------------
-	const agent = task.agentId ? agents.find((a) => a.id === task.agentId) : null;
-	const agentConfig = agent && task.configId
-		? findAgentConfig(agent, task.configId)
-		: agent?.configurations.find((c) => c.id === agent.defaultConfigId) ?? agent?.configurations[0];
-	const configLabel = agentConfig
-		? (agentConfig.model ? `${agentConfig.name} · ${agentConfig.model}` : agentConfig.name)
-		: agent?.name ?? "";
+	const { agent, agentConfig, configLabel, hasLauncherIcon } = taskCardAgent(task, agents);
+	// The preset is only what the agent was launched with; `/effort` and `/model`
+	// move a live Claude session off it, and the statusLine dump is where that shows.
+	const liveSession = useLiveSessionStats(task.id);
+	const isClaudeAgent = agent ? agentKey(agent.baseCommand, agent.agentFamily) === "claude" : false;
+	// A sleeping task runs nothing, and its resume relaunches with the preset again.
+	const hasLiveSession = isActive && !isHibernated && !isAgentless;
+	const drift = hasLiveSession && isClaudeAgent && agentConfig ? launchConfigDrift(agentConfig, liveSession) : null;
+	const driftLabel = drift ? [drift.model, drift.effort].filter(Boolean).join(", ") : "";
 	// A lone variant is not a variant — `1/1` says nothing, and the spelled-out
 	// "Variant 1" ate the header room the config string exists for.
 	const variantFraction = task.variantIndex !== null && groupMembers.length > 1
 		? `${task.variantIndex}/${groupMembers.length}`
 		: null;
-	const hasLauncherIcon = agent ? resolveAgentLauncherIcon(agent) !== null : false;
 	const [configRef, configTruncated] = useIsTruncated<HTMLSpanElement>(configLabel);
+	// The header never wraps: on a crowded one the age stamps step aside, the
+	// creation date first, before anything that names the task or its agent.
+	const [locale] = useLocale();
+	const identityRef = useRef<HTMLDivElement>(null);
+	const identityKey = [configLabel, driftLabel, locale, isCoordinator, isDraft, isHibernated, isDisconnected, isAgentless, task.taskType, task.scratch, task.automationId, task.keepAlive?.enabled].join("|");
+	const ageLevel = useShedOnOverflow(identityRef, 2, identityKey);
+	const ageFit: AgeStampsFit = ageLevel === 2 ? "both" : ageLevel === 1 ? "activity" : "none";
 
 	// ---- SIGNALS zone: read-only facts, grouped git / run / time -------------
 	// Keyed here rather than on each badge: they are built as standalone nodes above
@@ -698,9 +648,68 @@ function TaskCard({ task, project, dispatch, navigate, agents, onLaunchVariants,
 			</div>,
 		);
 	}
+	if (launchAfter) {
+		const merged = launchAfter.until === "merged";
+		const AfterIcon = merged ? StartAfterMergedIcon : StartAfterCompletedIcon;
+		timeSignals.push(
+			<div key="after" className="relative flex-shrink-0">
+				<Tooltip content={t(merged ? "task.startsAfterMergedTooltip" : "task.startsAfterCompletedTooltip", { seq: String(launchAfter.seq) })}>
+					<button
+						type="button"
+						data-testid="task-card-starts-after-chip"
+						data-until={launchAfter.until}
+						aria-haspopup="menu"
+						aria-expanded={afterPopoverOpen}
+						onClick={(e) => { e.stopPropagation(); setAfterPopoverOpen(!afterPopoverOpen); }}
+						className="flex h-5 items-center gap-1 rounded px-1.5 text-micro text-accent transition-colors hover:bg-fg/5"
+					>
+						<AfterIcon className="w-3 h-3" />
+						{t(merged ? "task.startsAfterMerge" : "task.startsAfter", { seq: String(launchAfter.seq) })}
+					</button>
+				</Tooltip>
+				{afterPopoverOpen && (
+					<div
+						role="menu"
+						className="absolute bottom-full left-0 mb-1 z-30 min-w-[10rem] rounded-lg border border-edge bg-elevated shadow-lg py-1"
+						onClick={(e) => e.stopPropagation()}
+					>
+						<button
+							role="menuitem"
+							onClick={handleStartAfterNow}
+							className="w-full text-left px-3 py-1.5 text-xs text-fg hover:bg-fg/5 transition-colors"
+						>
+							{t("task.startNow")}
+						</button>
+						<button
+							role="menuitem"
+							onClick={handleRemoveStartAfter}
+							className="w-full text-left px-3 py-1.5 text-xs text-danger hover:bg-fg/5 transition-colors"
+						>
+							{t("task.removeStartAfter")}
+						</button>
+					</div>
+				)}
+			</div>,
+		);
+	}
+	// Read-only: only open dependencies show. A card with none, or with all done, shows nothing.
+	// The start-after prerequisite already has its own chip above.
+	const openDeps = task.status === "completed" || task.status === "cancelled" ? [] : (dependency?.open ?? []).filter((d) => d.taskId !== launchAfter?.taskId);
+	if (openDeps.length > 0) {
+		const shown = formatDependencyRefs(openDeps.slice(0, 3)) + (openDeps.length > 3 ? ", …" : "");
+		timeSignals.push(
+			<Tooltip key="blocked" content={t(isTodo ? "task.blockedByTooltip" : "task.blockedByTooltipStarted", { refs: formatDependencyRefs(openDeps) })}>
+				<span data-testid="task-card-blocked-chip" className="flex h-5 flex-shrink-0 items-center gap-1 rounded px-1.5 text-micro text-fg-3">
+					<DependencyBlockedIcon className="w-3 h-3" />
+					{t("task.blockedBy", { refs: shown })}
+				</span>
+			</Tooltip>,
+		);
+	}
 	if (!isTodo) {
 		timeSignals.push(
-			<ScheduledMessagesChip key="msgs" task={task} project={project} dispatch={dispatch} placement="up" />,
+			<ScheduledMessagesChip key="msgs" task={task} project={project} dispatch={dispatch} placement="up" onOpen={preview.close} />,
+			<HeldMessagesChip key="held" taskId={task.id} placement="up" />,
 		);
 	}
 	const variantDots = (
@@ -722,21 +731,21 @@ function TaskCard({ task, project, dispatch, navigate, agents, onLaunchVariants,
 	if (gitSignals.length) {
 		signalGroups.push(
 			<div key="git" data-testid="task-card-status-badges" className="flex min-w-0 flex-wrap items-center gap-1">
-				{Children.toArray(gitSignals)}
+				{gitSignals}
 			</div>,
 		);
 	}
 	if (runSignals.length) {
 		signalGroups.push(
 			<div key="run" data-testid="task-card-run-signals" className="flex min-w-0 flex-wrap items-center gap-1">
-				{Children.toArray(runSignals)}
+				{runSignals}
 			</div>,
 		);
 	}
 	if (timeSignals.length) {
 		signalGroups.push(
 			<div key="time" data-testid="task-card-time-signals" className="flex min-w-0 flex-wrap items-center gap-1">
-				{Children.toArray(timeSignals)}
+				{timeSignals}
 			</div>,
 		);
 	}
@@ -775,7 +784,7 @@ function TaskCard({ task, project, dispatch, navigate, agents, onLaunchVariants,
 		<span
 			data-testid="task-card-dev-control"
 			data-dev-state={devServer.running ? (devStarting ? "starting" : "running") : "conflict"}
-			className={`flex ${threeRow ? "h-[18px] rounded" : "h-6 rounded-lg"} flex-shrink-0 items-center overflow-hidden border ${devTone}`}
+			className={`flex h-6 flex-shrink-0 items-center overflow-hidden rounded-lg border ${devTone}`}
 		>
 			<Tooltip content={devLabel} detail={devDetail}>
 				<button
@@ -852,558 +861,27 @@ function TaskCard({ task, project, dispatch, navigate, agents, onLaunchVariants,
 		</Tooltip>
 	);
 
-	const compactStateBadge = blocked ? { label: t("task.blocked"), className: "border-edge-active text-fg-2" } : isCoordinator
-		? { label: t("task.coordinatorBadge"), className: "border-success/60 text-success-strong" }
-		: task.taskType === "board-cleanup"
-			? { label: t("task.boardCleanupBadge"), className: "border-danger/60 text-danger-strong" }
-		: task.taskType === "pr-review"
-			? { label: t("task.prReviewBadge"), className: "border-transparent text-fg-3" }
-			: isDraft
-				? { label: t("task.draftBadge"), className: "border-edge-active text-fg-3" }
-				: isHibernated
-					? { label: t("task.hibernatedBadge"), className: "border-edge-active text-fg-muted" }
-					: isDisconnected
-						? { label: t("task.disconnectedBadge"), className: "task-badge-offline border-edge-active text-fg-muted" }
-						: null;
-
-	if (compact && threeRow && !narrow) {
-		const assignedLabels = taskLabelIds
-			.map((id) => (project.labels ?? []).find((label) => label.id === id))
-			.filter((label) => label !== undefined);
-		const trayButton = "flex h-[18px] w-5 flex-shrink-0 items-center justify-center rounded transition-[color,background-color,transform] duration-150 ease-out motion-safe:active:scale-[0.96]";
-		const neutralTrayButton = `${trayButton} text-fg-2 hover:bg-fg/10 hover:text-fg`;
-		const trayReveal = "pointer-events-none absolute right-[5px] z-10 flex items-center gap-px rounded bg-elevated opacity-0 shadow-popover transition-opacity duration-150 ease-out group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100";
-		const showRun = isTodo && !isDraft && !isPreparing;
-		const showComplete = canQuickComplete && !isTodo && !isCancelled;
-		const showOpenIn = isActive && !!task.worktreePath && !isDisabled;
-		const showWatch = isActive && !isDisabled;
-		const showAddVariant = isActive && !spawnVariantHidden && !isDisabled;
-
-		return (
-			<div
-				ref={cardRef}
-				data-task-id={task.id}
-				data-hint-id={task.id}
-				data-help-id="board.task-card"
-				data-testid="workspace-three-row-task-card"
-				data-needs-input={needsInput || undefined}
-				draggable={!isDisabled && !detailOpen && !isHibernated}
-				onDragStart={handleDragStart}
-				onDragEnd={handleDragEnd}
-				{...contextMenu.handlers}
-				onContextMenu={handleContextMenu}
-				onMouseEnter={handleCardMouseEnter}
-				onMouseLeave={handleCardMouseLeave}
-				onClick={handleClick}
-				className={`group relative flex h-[58px] min-w-0 items-stretch overflow-hidden rounded-lg border bg-raised/70 text-left transition-[transform,box-shadow,background-color,border-color,opacity,filter] duration-150 ease-out hover:-translate-y-px hover:bg-raised-hover hover:shadow-card-hover ${
-					isDraft ? "border-dashed border-edge-active" : isCoordinator ? "border-dashed border-success/60" : task.taskType === "board-cleanup" ? "border-dashed task-card-board-cleanup" : isActiveInSplit ? "border-accent ring-1 ring-accent/70" : "border-transparent ring-1 ring-edge/70"
-				} ${isActive || isCompleted || isCancelled ? "cursor-pointer" : "cursor-grab active:cursor-grabbing"} ${
-					isCompleting || isShuttingDown ? "pointer-events-none grayscale opacity-40" : isPreparing ? "opacity-70" : isDisabled ? "pointer-events-none opacity-50" : isHibernated || isDisconnected ? "task-card-idle grayscale opacity-60" : ""
-				}`}
-				style={needsInput ? {
-					background: `${statusColors["user-questions"]}1f`,
-					borderColor: `${statusColors["user-questions"]}80`,
-				} : undefined}
-			>
-				<div aria-hidden="true" className="w-0.5 flex-shrink-0" style={{ background: railColor }} />
-				<div className="flex w-6 flex-shrink-0 flex-col items-center pt-1">
-					<button
-						ref={statusMenu.triggerRef}
-						type="button"
-						onClick={statusMenu.toggle}
-						disabled={isDisabled || isHibernated}
-						aria-label={`${blocked ? t("task.blocked") : activeCol?.name ?? task.status}. ${t("task.moveTo")}`}
-						data-testid="task-card-rail"
-						className="relative flex h-4 w-6 flex-shrink-0 items-center justify-center text-fg-3 transition-[filter,transform] hover:brightness-125 motion-safe:active:scale-[0.96] disabled:opacity-50"
-					>
-						{bellCount > 0 && (
-							<span className="absolute -top-1 left-0 z-10 flex h-3.5 min-w-3.5 items-center justify-center rounded-full bg-red-500 px-0.5 text-nano font-bold leading-none text-white shadow-[0_2px_6px_rgb(239_68_68_/_0.45)]">
-								{bellCount > 9 ? "9+" : bellCount}
-							</span>
-						)}
-						{blocked ? <span aria-hidden="true" style={{ color: railColor }}>Ⅱ</span> : activeCol ? (
-							<span className="h-3 w-3 rounded-full" style={{ background: railColor, boxShadow: `0 0 6px ${railColor}60` }} />
-						) : (
-							<PipelineRing status={task.status} size="compact" tooltip={false} />
-						)}
-					</button>
-					{agent && (
-						<span data-testid="task-card-agent" className="flex h-4 flex-shrink-0 items-center justify-center">
-							{hasLauncherIcon ? <AgentLauncherBadge agent={agent} size={14} /> : (
-								<span role="img" aria-label={agent.name} title={agent.name} className="flex h-3.5 w-3.5 items-center justify-center rounded-[3px] bg-fg/10 text-nano font-bold leading-none text-fg-2">
-									{agent.name.slice(0, 1).toUpperCase()}
-								</span>
-							)}
-						</span>
-					)}
-				</div>
-
-				<div className="flex min-w-0 flex-1 flex-col gap-px pb-1 pr-[7px] pt-1">
-					<div className="flex h-8 min-w-0 items-start gap-1.5">
-						<span
-							data-testid="task-card-title"
-							onClick={handleTitleClick}
-							className="line-clamp-2 min-w-0 flex-1 break-words text-xs font-semibold leading-4 text-fg streamer-private"
-						>
-							{displayTitle}
-						</span>
-						<PriorityBadge priority={task.priority} onChange={handleSetPriority} className="flex-shrink-0" quietLowLevels />
-					</div>
-					<div data-testid="task-card-identity" className="flex h-3.5 min-w-0 items-center gap-[5px] overflow-hidden font-mono text-dense text-fg-muted">
-						<span className="flex-shrink-0 text-accent/70">
-							#{task.seq}
-							{variantFraction && <span className="ml-0.5 text-accent/60">{variantFraction}</span>}
-						</span>
-						{showProjectMark && (
-							<span data-testid="task-card-project-mark" className="max-w-[35%] shrink-0 truncate font-sans font-semibold text-fg-3" title={projectDisplayName(project, t("ops.boardName"))}>
-								{projectDisplayName(project, t("ops.boardName"))}
-							</span>
-						)}
-						{needsInput ? (
-							<span
-								data-testid="task-card-needs-input"
-								className="flex-shrink-0 rounded border px-1 font-sans font-semibold leading-3"
-								style={{ color: statusColors["user-questions"], borderColor: `${statusColors["user-questions"]}80`, background: `${statusColors["user-questions"]}18` }}
-							>
-								{t("task.needsInput")}
-							</span>
-						) : compactStateBadge && (
-							<span data-testid="task-card-state-badge" className={`max-w-24 flex-shrink-0 truncate rounded border border-dashed px-1 font-sans font-semibold leading-3 ${compactStateBadge.className}`}>
-								{compactStateBadge.label}
-							</span>
-						)}
-						{epic && (
-							<span className="min-w-0 flex-shrink">
-								<EpicChip epic={epic} testId="task-card-epic" onClick={onFilterByEpic ? (e) => { e.stopPropagation(); onFilterByEpic(epic); } : undefined} />
-							</span>
-						)}
-						{lineage && <span className="flex-shrink-0 [&>div]:mt-0"><LineageCluster lineage={lineage} /></span>}
-						{task.watched && <WatchingIcon className="h-2.5 w-2.5 flex-shrink-0 text-accent" />}
-						{task.scratch && <span className="flex-shrink-0 text-fg-3" title={t("task.scratchSession")}>&gt;_</span>}
-						<NativeBackendMark task={task} className="h-3 w-3 flex-shrink-0" testId="task-card-native-backend" />
-						<ForeignCodeMark task={task} className="h-3 w-3 flex-shrink-0" testId="task-card-foreign-code" />
-						{isTodo && task.preparationError ? (
-							<span role="alert" title={t("task.launchFailed", { error: task.preparationError })} className="min-w-0 flex-1 truncate text-danger">
-								{t("task.launchFailed", { error: task.preparationError })}
-							</span>
-						) : (
-							<span data-testid="task-card-config" className="min-w-12 flex-1 truncate" title={configLabel || undefined}>
-								{isPreparing ? preparingStageLabel : agentConfig?.name ?? agent?.name ?? ""}
-							</span>
-						)}
-						{variantDots}
-						{assignedLabels.length > 0 && (
-							<button
-								ref={pickerAnchorRef}
-								type="button"
-								data-testid="task-card-label-dots"
-								aria-label={assignedLabels.map((label) => label.name).join(", ")}
-								title={assignedLabels.map((label) => label.name).join(", ")}
-								onClick={(e) => { e.stopPropagation(); setPickerOpen(true); }}
-								className="flex h-3.5 flex-shrink-0 items-center gap-0.5 rounded px-0.5 hover:bg-fg/10"
-							>
-								{assignedLabels.map((label) => (
-									<span key={label.id} aria-hidden="true" className="h-1.5 w-1.5 rounded-full" style={{ background: label.color }} />
-								))}
-							</button>
-						)}
-						{pickerOpen && pickerAnchorRef.current && (
-							<LabelPicker project={project} dispatch={dispatch} taskId={task.id} onClose={() => setPickerOpen(false)} anchorEl={pickerAnchorRef.current} selectedIds={taskLabelIds} onToggle={toggleLabel} />
-						)}
-						{(gitSignals.length > 0 || runSignals.length > 0 || timeSignals.length > 0 || (isActive && devPort !== null)) && (
-							<div data-testid="task-card-signals" className="flex h-3.5 min-w-0 flex-nowrap items-center gap-1 overflow-hidden [&>*]:!h-3.5">
-								{isActive && devServer?.running && devPort !== null && <span data-testid="task-card-dev-port" className="flex-shrink-0 text-success">:{devPort}</span>}
-								{prBadges}
-								{reviewedPr && <ReviewedPrLink pr={reviewedPr} testId={`task-card-reviewed-pr-${task.id}`} />}
-								{Children.toArray(runSignals)}
-								{Children.toArray(timeSignals)}
-							</div>
-						)}
-					</div>
-				</div>
-
-				{(showRun || showComplete || canQuickCancel || showDismissButton || isPreparing) && (
-					<div data-testid="task-card-hover-actions" className={`${trayReveal} top-[18px]`}>
-						{showRun && (
-							<Tooltip content={t("task.run")} detail={t("ttip.task.run")}>
-								<button type="button" onClick={(e) => { e.stopPropagation(); onLaunchVariants(task, "in-progress"); }} aria-label={t("task.run")} disabled={isDisabled} className={`${trayButton} text-success hover:bg-success/15`}>
-									<PlayIcon className="h-3 w-3" />
-								</button>
-							</Tooltip>
-						)}
-						{showComplete && (
-							<Tooltip content={t("pipeline.completeTooltip")}>
-								<button type="button" onClick={handleQuickComplete} disabled={quickCompleting} aria-label={t("pipeline.completeTooltip")} className={`${trayButton} text-success hover:bg-success/15`}>
-									{quickCompleting ? <span className="h-3 w-3 animate-spin rounded-full border-2 border-success/30 border-t-success" /> : <CompleteCheckIcon className="h-3 w-3" />}
-								</button>
-							</Tooltip>
-						)}
-						{(canQuickCancel || showDismissButton || isPreparing) && (
-							<Tooltip content={isCancelled ? t("task.delete") : t("task.cancel")}>
-								<button
-									type="button"
-									onClick={isPreparing ? handleCancelPreparation : canQuickCancel ? handleQuickCancel : handleDismiss}
-									disabled={quickCancelling || cancellingPreparation}
-									aria-label={isCancelled ? t("task.delete") : t("task.cancel")}
-									className={`${trayButton} text-fg-2 hover:bg-danger/15 hover:text-danger`}
-								>
-									<svg className="h-3 w-3" fill="none" stroke="currentColor" strokeWidth={2.4} strokeLinecap="round" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 18 18 6M6 6l12 12" /></svg>
-								</button>
-							</Tooltip>
-						)}
-					</div>
-				)}
-				{!isShuttingDown && (
-					<div data-testid="task-card-secondary-actions" className={`${trayReveal} bottom-0.5`}>
-						{devServerControl}
-						{showOpenIn && (
-							<Tooltip content={t("openIn.menuTitle")} detail={t("ttip.openIn.menu")}>
-								<button
-									type="button"
-									onClick={(e) => {
-										e.stopPropagation();
-										const rect = e.currentTarget.getBoundingClientRect();
-										setCtxMenuPos({ top: rect.bottom + 4, left: rect.left });
-										setCtxMenuOpen(true);
-									}}
-									aria-label={t("openIn.menuTitle")}
-									className={`${trayButton} text-accent hover:bg-accent/15`}
-								>
-									<OpenInIcon className="h-3 w-3" />
-								</button>
-							</Tooltip>
-						)}
-						{showWatch && (
-							<Tooltip content={task.watched ? t("task.unwatchTooltip") : t("task.watchTooltip")} detail={t("ttip.task.watch")}>
-								<button
-									type="button"
-									onClick={async (e) => {
-										e.stopPropagation();
-										try {
-											const updated = await api.request.toggleTaskWatch({ taskId: task.id, projectId: project.id, watched: !task.watched });
-											dispatch({ type: "updateTask", task: updated });
-										} catch {
-											// Toggle failed silently — secondary action
-										}
-									}}
-									aria-label={task.watched ? t("task.unwatchTooltip") : t("task.watchTooltip")}
-									className={task.watched ? `${trayButton} text-accent hover:bg-accent/15` : neutralTrayButton}
-								>
-									{task.watched ? <WatchingIcon className="h-3 w-3" /> : <WatchIcon className="h-3 w-3" />}
-								</button>
-							</Tooltip>
-						)}
-						{showAddVariant && (
-							<Tooltip content={t("task.addVariant")} detail={t("ttip.task.addVariant")}>
-								<button type="button" onClick={(e) => { e.stopPropagation(); preview.close(); onAddAttempts(task); }} aria-label={t("task.addVariant")} className={neutralTrayButton}>
-									<svg className="h-3 w-3" fill="none" stroke="currentColor" strokeWidth={2.4} strokeLinecap="round" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14" /></svg>
-								</button>
-							</Tooltip>
-						)}
-						<Tooltip content={t("task.moreActions")}>
-							<button
-								type="button"
-								onClick={(e) => {
-									e.stopPropagation();
-									preview.close();
-									closeSummaryPreview();
-									const rect = e.currentTarget.getBoundingClientRect();
-									contextMenu.open({ x: rect.left, y: rect.bottom + 4 });
-								}}
-								aria-label={t("task.moreActions")}
-								className={neutralTrayButton}
-							>
-								<svg className="h-3 w-3" fill="none" stroke="currentColor" strokeWidth={3} strokeLinecap="round" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h.01M12 12h.01M19 12h.01" /></svg>
-							</button>
-						</Tooltip>
-					</div>
-				)}
-
-				{isPreparing && (
-					<div
-						role="progressbar"
-						aria-label={t("task.preparing")}
-						aria-valuemin={0}
-						aria-valuemax={100}
-						aria-valuenow={preparingProgress}
-						aria-valuetext={preparingStageLabel}
-						className="absolute inset-x-0.5 bottom-0 h-0.5 bg-fg/10"
-					>
-						<div className="h-full bg-accent transition-[width] duration-300 ease-out" style={{ width: `${preparingProgress}%` }} />
-					</div>
-				)}
-				{isMovingProp && <div className="absolute inset-0 z-20 grid place-items-center bg-base/50"><span className="h-4 w-4 animate-spin rounded-full border-2 border-fg-muted/30 border-t-accent" /></div>}
-				{isShuttingDown && <TaskShutdownOverlay />}
-
-				{detailOpen && createPortal(
-					<TaskDetailModal task={task} project={project} dispatch={dispatch} onClose={() => setDetailOpen(false)} onOpenTask={openTaskFromDialog} onLaunchVariants={onLaunchVariants} navigate={navigate} />,
-					document.body,
-				)}
-				<StatusMenuPortal menu={statusMenu} narrow={narrow} title={t("task.moveTo")} sheetTestId="task-status-sheet">
-					<TaskBlockAction task={task} dispatch={dispatch} onClose={() => setMenuOpen(false)} />
-					<PipelineDropdown currentStatus={task.status} onMove={handleMove} onMoveToCustomColumn={handleMoveToCustomColumn} onDelete={isCancelled ? handleDelete : undefined} customColumns={project.customColumns} currentCustomColumnId={task.customColumnId} project={project} hideHeader />
-					{hasLiveAgent && (
-						<>
-							<div className="mx-3 my-1 border-t border-edge-active" />
-							<PipelineMenuAction icon={<SendLaterIcon className="h-4 w-4" />} label={t("task.sendMessageLater")} onClick={(event) => { event.stopPropagation(); setMenuOpen(false); setScheduleMsgOpen(true); }} />
-						</>
-					)}
-				</StatusMenuPortal>
-				<TaskContextMenu
-					task={task}
-					project={project}
-					dispatch={dispatch}
-					pos={contextMenu.pos}
-					onClose={contextMenu.close}
-					onOpenTask={openTaskFromDialog}
-					onOpenDetails={() => setDetailOpen(true)}
-					onShowFamily={lineage ? (lineage.onFilterByParent ?? lineage.onFilterByChildren ?? undefined) : undefined}
-					testId={`card-task-menu-${task.id}`}
-				/>
-				{ctxMenuOpen && task.worktreePath && <OpenInMenu position={ctxMenuPos} path={task.worktreePath} taskId={task.id} onClose={() => setCtxMenuOpen(false)} />}
-				{scheduleMsgOpen && createPortal(<ScheduleMessageModal task={task} project={project} dispatch={dispatch} onClose={() => setScheduleMsgOpen(false)} />, document.body)}
-				{summaryPreviewPos && createPortal(
-					<div data-testid="workspace-task-summary-preview" className="pointer-events-none fixed z-50 w-[22.5rem] max-w-[calc(100vw-1rem)] overflow-hidden rounded-xl border border-edge-active bg-overlay shadow-2xl shadow-black/50" style={{ left: summaryPreviewPos.left, top: summaryPreviewPos.top }}>
-						<div className="border-b border-edge px-3 py-2.5">
-							<div className="text-nano font-semibold uppercase tracking-[0.08em] text-fg-muted">{t("workspaceCard.fullTitle")}</div>
-							<div className="mt-1 line-clamp-3 break-words text-sm font-semibold leading-snug text-fg streamer-private">{displayTitle}</div>
-						</div>
-						<div className="px-3 py-2.5">
-							<div className="text-nano font-semibold uppercase tracking-[0.08em] text-fg-muted">{t("workspaceCard.latestUpdate")}</div>
-							<p className={`mt-1 line-clamp-5 whitespace-pre-wrap break-words text-xs leading-relaxed ${latestUpdate ? "text-fg-2" : "italic text-fg-muted"}`}>{latestUpdate ?? t("workspaceCard.noLatestUpdate")}</p>
-						</div>
-					</div>,
-					document.body,
-				)}
-				{isActive && (
-					<TerminalPreviewPopover
-						{...preview.state}
-						taskId={task.id}
-						projectId={project.id}
-						overview={task.overview ?? null}
-						userOverview={task.userOverview ?? null}
-						description={task.description}
-						attentionReasons={bellReasons}
-						task={task}
-						agents={agents}
-					/>
-				)}
-			</div>
-		);
-	}
-
-	if (compact && !narrow) {
-		const hasLineage = lineage && (lineage.parentLabel !== null || lineage.childCount > 0);
-
-		return (
-			<div
-				ref={cardRef}
-				data-task-id={task.id}
-				data-hint-id={task.id}
-				data-help-id="board.task-card"
-				data-testid="workspace-compact-task-card"
-				data-needs-input={needsInput || undefined}
-				draggable={!isDisabled && !detailOpen && !isHibernated}
-				onDragStart={handleDragStart}
-				onDragEnd={handleDragEnd}
-				{...contextMenu.handlers}
-				onContextMenu={handleContextMenu}
-				onMouseEnter={handleCardMouseEnter}
-				onMouseLeave={handleCardMouseLeave}
-				onClick={handleClick}
-				className={`group relative flex ${epic || hasLineage ? "min-h-16" : "h-16"} min-w-0 items-stretch overflow-hidden rounded-lg border bg-raised/70 text-left transition-[transform,box-shadow,background-color,border-color,opacity,filter] duration-150 ease-out hover:-translate-y-px hover:bg-raised-hover hover:shadow-card-hover ${
-					isDraft ? "border-dashed border-edge-active" : isCoordinator ? "border-dashed border-success/60" : task.taskType === "board-cleanup" ? "border-dashed task-card-board-cleanup" : "border-edge"
-				} ${isActive || isCompleted || isCancelled ? "cursor-pointer" : "cursor-grab active:cursor-grabbing"} ${
-					isCompleting || isShuttingDown ? "pointer-events-none grayscale opacity-40" : isPreparing ? "opacity-60" : isDisabled ? "pointer-events-none opacity-50" : isHibernated || isDisconnected ? "task-card-idle grayscale opacity-60" : ""
-				}`}
-				style={needsInput ? {
-					background: `linear-gradient(90deg, ${statusColors["user-questions"]}18, ${statusColors["user-questions"]}08)`,
-					borderColor: `${statusColors["user-questions"]}70`,
-				} : undefined}
-			>
-				<div aria-hidden="true" className="w-0.5 flex-shrink-0" style={{ background: railColor }} />
-				{bellCount > 0 && (
-					<span className="absolute left-1 top-1 z-10 flex h-3.5 min-w-3.5 items-center justify-center rounded-full bg-red-500 px-0.5 text-nano font-bold leading-none text-white shadow-[0_2px_6px_rgb(239_68_68_/_0.45)]">
-						{bellCount > 9 ? "9+" : bellCount}
-					</span>
-				)}
-				<button
-					ref={statusMenu.triggerRef}
-					type="button"
-					onClick={statusMenu.toggle}
-					disabled={isDisabled || isHibernated}
-					aria-label={`${blocked ? t("task.blocked") : activeCol?.name ?? task.status}. ${t("task.moveTo")}`}
-					data-testid="task-card-rail"
-					className="flex w-7 flex-shrink-0 items-center justify-center text-fg-3 transition-[filter,transform] hover:brightness-125 motion-safe:active:scale-[0.96] disabled:opacity-50"
-				>
-					{blocked ? <span aria-hidden="true" style={{ color: railColor }}>Ⅱ</span> : activeCol ? (
-						<span className="h-3 w-3 rounded-full" style={{ background: railColor, boxShadow: `0 0 6px ${railColor}60` }} />
-					) : (
-						<PipelineRing status={task.status} size="compact" tooltip={false} />
-					)}
-				</button>
-
-				<div className="flex min-w-0 flex-1 flex-col justify-center gap-0.5 py-1 pr-1.5">
-					{epic && (
-						<div className="flex min-w-0">
-							<EpicChip epic={epic} testId="task-card-epic" onClick={onFilterByEpic ? (e) => { e.stopPropagation(); onFilterByEpic(epic); } : undefined} />
-						</div>
-					)}
-					<div className="flex min-w-0 items-start gap-1.5">
-						{compactStateBadge && (
-							<span className={`max-w-24 flex-shrink-0 truncate rounded border border-dashed px-1 py-px text-nano font-semibold uppercase tracking-[0.05em] ${compactStateBadge.className}`}>
-								{compactStateBadge.label}
-							</span>
-						)}
-						{task.scratch && <span className="flex-shrink-0 font-mono text-nano text-fg-3" title={t("task.scratchSession")}>&gt;_</span>}
-						<div className="relative min-w-0 flex-1">
-							<span
-								data-testid="task-card-title"
-								onClick={handleTitleClick}
-								className="line-clamp-2 break-words text-xs font-semibold leading-snug text-fg streamer-private"
-							>
-								{displayTitle}
-							</span>
-							{/* Floats over the title's end instead of reserving width it only uses on hover;
-							    click-through while hidden so a stray click cannot hit an invisible action. */}
-							{((isTodo && !isDraft) || canQuickComplete || showDismissButton) && (
-								<div
-									data-testid="task-card-hover-actions"
-									className="pointer-events-none absolute -top-0.5 right-0 flex items-center rounded bg-elevated opacity-0 shadow-popover transition-opacity duration-150 ease-out group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100"
-								>
-									{isTodo && !isDraft && (
-										<button
-											type="button"
-											onClick={(event) => { event.stopPropagation(); onLaunchVariants(task, "in-progress"); }}
-											aria-label={t("task.run")}
-											className="flex h-5 w-5 flex-shrink-0 items-center justify-center rounded text-success transition-[background-color,transform] hover:bg-success/15 motion-safe:active:scale-[0.96]"
-										>
-											<svg className="h-3 w-3" fill="currentColor" viewBox="0 0 24 24"><path d="M6 4.5v15l12-7.5z" /></svg>
-										</button>
-									)}
-									{canQuickComplete && (
-										<button
-											type="button"
-											onClick={handleQuickComplete}
-											disabled={quickCompleting}
-											aria-label={t("pipeline.completeTooltip")}
-											className="flex h-5 w-5 flex-shrink-0 items-center justify-center rounded text-success transition-[background-color,transform] hover:bg-success/15 motion-safe:active:scale-[0.96]"
-										>
-											{quickCompleting ? <span className="h-3 w-3 animate-spin rounded-full border-2 border-success/30 border-t-success" /> : <span aria-hidden="true">✓</span>}
-										</button>
-									)}
-									{showDismissButton && (
-										<button
-											type="button"
-											onClick={handleDismiss}
-											aria-label={isCancelled ? t("task.delete") : t("task.cancel")}
-											className="flex h-5 w-5 flex-shrink-0 items-center justify-center rounded text-fg-muted transition-[color,background-color,transform] hover:bg-danger/15 hover:text-danger motion-safe:active:scale-[0.96]"
-										>
-											×
-										</button>
-									)}
-								</div>
-							)}
-						</div>
-						<PriorityBadge priority={task.priority} onChange={handleSetPriority} className="flex-shrink-0" />
-					</div>
-					{lineage && <LineageCluster lineage={lineage} />}
-					<div data-testid="task-card-identity" className="flex min-w-0 items-center gap-1.5 overflow-hidden font-mono text-nano text-fg-muted">
-						<span className="flex-shrink-0 text-accent/70">#{task.seq}</span>
-						{showProjectMark && (
-							<span
-								data-testid="task-card-project-mark"
-								className="max-w-[35%] shrink-0 truncate font-sans font-semibold text-fg-3"
-								title={projectDisplayName(project, t("ops.boardName"))}
-							>
-								{projectDisplayName(project, t("ops.boardName"))}
-							</span>
-						)}
-						<NativeBackendMark task={task} className="h-3 w-3 flex-shrink-0" testId="task-card-native-backend" />
-						<ForeignCodeMark task={task} className="h-3 w-3 flex-shrink-0" testId="task-card-foreign-code" />
-						<span className="min-w-0 truncate">{configLabel || "—"}</span>
-						{variantDots}
-						{(gitSignals.length > 0 || runSignals.length > 0 || timeSignals.length > 0) && (
-							<div data-testid="task-card-signals" className="ml-auto flex min-w-0 flex-nowrap items-center gap-1 overflow-hidden">
-								{prBadges}
-								{reviewedPr && <ReviewedPrLink pr={reviewedPr} testId={`task-card-reviewed-pr-${task.id}`} />}
-								{Children.toArray(runSignals)}
-								{Children.toArray(timeSignals)}
-							</div>
-						)}
-					</div>
-				</div>
-
-				{isMovingProp && <div className="absolute inset-0 z-20 grid place-items-center bg-base/50"><span className="h-4 w-4 animate-spin rounded-full border-2 border-fg-muted/30 border-t-accent" /></div>}
-				{isPreparing && <div className="absolute inset-0 z-20 flex items-center gap-2 bg-overlay/95 px-3 text-xs text-fg"><span className="h-3.5 w-3.5 animate-spin rounded-full border-2 border-fg-muted/30 border-t-accent" />{preparingStageLabel}</div>}
-				{isShuttingDown && <TaskShutdownOverlay />}
-
-				{detailOpen && createPortal(
-					<TaskDetailModal task={task} project={project} dispatch={dispatch} onClose={() => setDetailOpen(false)} onOpenTask={openTaskFromDialog} onLaunchVariants={onLaunchVariants} />,
-					document.body,
-				)}
-				<StatusMenuPortal menu={statusMenu} narrow={narrow} title={t("task.moveTo")} sheetTestId="task-status-sheet">
-					<TaskBlockAction task={task} dispatch={dispatch} onClose={() => setMenuOpen(false)} />
-					<PipelineDropdown currentStatus={task.status} onMove={handleMove} onMoveToCustomColumn={handleMoveToCustomColumn} onDelete={isCancelled ? handleDelete : undefined} customColumns={project.customColumns} currentCustomColumnId={task.customColumnId} project={project} hideHeader />
-					{hasLiveAgent && (
-						<>
-							<div className="mx-3 my-1 border-t border-edge-active" />
-							<PipelineMenuAction icon={<ClockIcon className="h-4 w-4" />} label={t("task.sendMessageLater")} onClick={(event) => { event.stopPropagation(); setMenuOpen(false); setScheduleMsgOpen(true); }} />
-						</>
-					)}
-				</StatusMenuPortal>
-			<TaskContextMenu
-				task={task}
-				project={project}
-				dispatch={dispatch}
-				pos={contextMenu.pos}
-				onClose={contextMenu.close}
-				onOpenTask={openTaskFromDialog}
-				onOpenDetails={() => setDetailOpen(true)}
-				onShowFamily={lineage ? (lineage.onFilterByParent ?? lineage.onFilterByChildren ?? undefined) : undefined}
-				testId={`card-task-menu-${task.id}`}
-			/>
-				{ctxMenuOpen && task.worktreePath && <OpenInMenu position={ctxMenuPos} path={task.worktreePath} taskId={task.id} onClose={() => setCtxMenuOpen(false)} />}
-				{scheduleMsgOpen && createPortal(<ScheduleMessageModal task={task} project={project} dispatch={dispatch} onClose={() => setScheduleMsgOpen(false)} />, document.body)}
-				{summaryPreviewPos && createPortal(
-					<div data-testid="workspace-task-summary-preview" className="pointer-events-none fixed z-50 w-[22.5rem] max-w-[calc(100vw-1rem)] overflow-hidden rounded-xl border border-edge-active bg-overlay shadow-2xl shadow-black/50" style={{ left: summaryPreviewPos.left, top: summaryPreviewPos.top }}>
-						<div className="border-b border-edge px-3 py-2.5"><div className="text-nano font-semibold uppercase tracking-[0.08em] text-fg-muted">{t("workspaceCard.fullTitle")}</div><div className="mt-1 line-clamp-3 break-words text-sm font-semibold leading-snug text-fg streamer-private">{displayTitle}</div></div>
-						<div className="px-3 py-2.5"><div className="text-nano font-semibold uppercase tracking-[0.08em] text-fg-muted">{t("workspaceCard.latestUpdate")}</div><p className={`mt-1 line-clamp-5 whitespace-pre-wrap break-words text-xs leading-relaxed ${latestUpdate ? "text-fg-2" : "italic text-fg-muted"}`}>{latestUpdate ?? t("workspaceCard.noLatestUpdate")}</p></div>
-					</div>,
-					document.body,
-				)}
-			</div>
-		);
-	}
-
 	return (
 		<div
 			ref={cardRef}
 			data-task-id={task.id}
 			data-hint-id={task.id}
 			data-help-id="board.task-card"
+			// The guided tour's handover onto the task screen: launching from the board
+			// does not navigate, so a launched card is what it points at. ACTIVE_STATUSES,
+			// not "in-progress" — verified in a browser, where the very first sandbox task
+			// asked a question within a second and landed in Has Questions instead.
 			data-tour-anchor={ACTIVE_STATUSES.includes(task.status) ? "board.running-task" : undefined}
-			data-needs-input={needsInput || undefined}
-				draggable={!isDisabled && !detailOpen && !isHibernated}
-				onDragStart={handleDragStart}
-				onDragEnd={handleDragEnd}
-			{...contextMenu.handlers}
-				onContextMenu={handleContextMenu}
+			draggable={!isDisabled && !detailOpen && !isHibernated}
+			onDragStart={handleDragStart}
+			onContextMenu={handleContextMenu}
 			onMouseEnter={handleCardMouseEnter}
 			onMouseLeave={handleCardMouseLeave}
-			className={`group relative flex flex-col overflow-hidden glass-card rounded-xl transition-[transform,box-shadow,background-color,border-color,opacity,filter] duration-150 ease-out border ${isDraft ? "border-dashed border-edge-active" : isActiveInSplit ? "border-accent ring-2 ring-accent/70 shadow-lg shadow-accent/20" : isCoordinator ? "border-dashed task-card-coordinator" : task.taskType === "board-cleanup" ? "border-dashed task-card-board-cleanup" : "border-transparent"} ${
-				isActive || isCompleted || isCancelled
-					? "cursor-pointer hover:-translate-y-0.5 hover:shadow-card-hover"
-					: "cursor-grab active:cursor-grabbing hover:-translate-y-0.5 hover:shadow-card-hover"
-			} ${isCompleting || isShuttingDown ? "grayscale opacity-40 pointer-events-none" : isPreparing ? "opacity-60" : isDisabled ? "opacity-50 pointer-events-none" : isHibernated || isDisconnected ? "task-card-idle grayscale opacity-60" : ""}`}
-			style={needsInput ? {
-				background: `linear-gradient(${statusColors["user-questions"]}20, ${statusColors["user-questions"]}0d)`,
-				borderColor: `${statusColors["user-questions"]}70`,
-				boxShadow: `0 0 0 1px ${statusColors["user-questions"]}18, 0 8px 24px ${statusColors["user-questions"]}12`,
-			} : undefined}
-				onClick={handleClick}
-				tabIndex={-1}
-			>
+			className={`group relative flex flex-col overflow-hidden glass-card rounded-xl transition-[transform,box-shadow,background-color,border-color,opacity,filter] duration-150 ease-out border ${isDraft ? "border-dashed border-edge-active" : isActiveInSplit ? "border-accent ring-2 ring-accent/70 shadow-lg shadow-accent/20" : "border-transparent"} ${
+				isActive || isCompleted || isCancelled ? "cursor-pointer" : "cursor-grab active:cursor-grabbing"
+			} hover:-translate-y-0.5 ${isCoordinator && !isActiveInSplit ? COORDINATOR_CARD_HALO : "hover:shadow-card-hover"} ${isCompleting || isShuttingDown ? "grayscale opacity-40 pointer-events-none" : isPreparing ? "opacity-60" : isDisabled ? "opacity-50 pointer-events-none" : isHibernated || isAgentless ? "grayscale opacity-60" : ""}`}
+			onClick={handleClick}
+		>
 			{/* Moving spinner overlay */}
 			{isMovingProp && (
 				<div className="absolute inset-0 z-10 flex items-center justify-center rounded-xl bg-base/40">
@@ -1476,12 +954,18 @@ function TaskCard({ task, project, dispatch, navigate, agents, onLaunchVariants,
 				style={{ background: railColor }}
 			/>
 
+			{/* ROLE — an opaque band names a coordinator / board-cleanup task by silhouette. */}
+			{role && (
+				<TaskRoleBand role={role} childCount={lineage?.childCount} onFilterByChildren={lineage?.onFilterByChildren ?? undefined} />
+			)}
+
 			{/* IDENTITY — one line, full card width: which task is this and who runs it.
 			    Full width is the point: the rail starts a row lower so the agent and
 			    config string get the whole card instead of 182px next to a rail. */}
-				<div
-					data-testid="task-card-identity"
-					className={`flex min-w-0 items-center gap-1.5 border-b border-edge pl-1.5 pr-2.5 ${compact ? "py-1" : "py-1.5"}`}
+			<div
+				ref={identityRef}
+				data-testid="task-card-identity"
+				className="flex min-w-0 items-center gap-1.5 border-b border-edge py-1.5 pl-1.5 pr-2.5"
 			>
 				<PriorityBadge priority={task.priority} onChange={handleSetPriority} />
 				<span className="flex-shrink-0 font-mono text-micro font-semibold text-accent">
@@ -1509,6 +993,19 @@ function TaskCard({ task, project, dispatch, navigate, agents, onLaunchVariants,
 							className="min-w-[3rem] flex-1 truncate font-mono text-dense font-medium text-accent/80"
 						>
 							{configLabel}
+						</span>
+					</Tooltip>
+				)}
+				{drift && (
+					<Tooltip
+						content={t("task.liveConfig", { live: driftLabel })}
+						detail={t("task.liveConfigDetail", { launched: configLabel })}
+					>
+						<span
+							data-testid="task-card-live-config"
+							className="max-w-[50%] flex-shrink-0 truncate font-mono text-dense font-medium text-fg-2"
+						>
+							<span aria-hidden="true">{"→ "}</span>{driftLabel}
 						</span>
 					</Tooltip>
 				)}
@@ -1552,20 +1049,10 @@ function TaskCard({ task, project, dispatch, navigate, agents, onLaunchVariants,
 						</span>
 					</Tooltip>
 				)}
-				<NativeBackendMark task={task} className="w-3.5 h-3.5 flex-shrink-0" testId="task-card-native-backend" />
-				<ForeignCodeMark task={task} className="w-3.5 h-3.5 flex-shrink-0" testId="task-card-foreign-code" />
-				{isCoordinator && (
-					<Tooltip content={t("task.coordinatorBadge")} detail={t("task.coordinatorHint")}>
-						<span
-							data-testid="task-card-coordinator-badge"
-							className="flex-shrink-0 rounded border border-dashed border-success/60 px-1.5 py-0.5 text-dense font-semibold uppercase tracking-[0.06em] text-success-strong"
-						>
-							{t("task.coordinatorBadge")}
-						</span>
-					</Tooltip>
-				)}
+				<TaskMarkers task={task} surface="card" />
+				<CompletionOfferMark task={task} testId="task-card-completion-offer" />
 				{/* A PR review is an ordinary task with a job, so it is named and not
-				    boxed — no border, nothing that competes with the coordinator's. */}
+				    boxed — no band, nothing that competes with a role. */}
 				{task.taskType === "pr-review" && (
 					<Tooltip content={t("task.prReviewBadge")} detail={t("task.prReviewHint")}>
 						<span
@@ -1573,13 +1060,6 @@ function TaskCard({ task, project, dispatch, navigate, agents, onLaunchVariants,
 							className="flex-shrink-0 text-dense font-semibold uppercase tracking-[0.06em] text-fg-3"
 						>
 							{t("task.prReviewBadge")}
-						</span>
-					</Tooltip>
-				)}
-				{task.taskType === "board-cleanup" && (
-					<Tooltip content={t("task.boardCleanupBadge")} detail={t("task.boardCleanupHint")}>
-						<span data-testid="task-card-board-cleanup-badge" className="flex-shrink-0 rounded border border-dashed border-danger/60 px-1.5 py-0.5 text-dense font-semibold uppercase tracking-[0.06em] text-danger-strong">
-							{t("task.boardCleanupBadge")}
 						</span>
 					</Tooltip>
 				)}
@@ -1603,24 +1083,15 @@ function TaskCard({ task, project, dispatch, navigate, agents, onLaunchVariants,
 						</span>
 					</Tooltip>
 				)}
-				{isDisconnected && (
-					<Tooltip content={t("task.disconnectedBadge")} detail={t("task.disconnectedHint")}>
+				{isAgentless && (
+					<Tooltip content={t("task.noAgentBadge")} detail={isDisconnected ? t("task.disconnectedHint") : t("task.agentExitedHint")}>
 						<span
-							data-testid="task-card-disconnected-badge"
-							className="task-badge-offline flex-shrink-0 rounded border border-dashed border-edge-active px-1.5 py-0.5 text-dense font-semibold uppercase tracking-[0.06em] text-fg-muted"
+							data-testid="task-card-no-agent-badge"
+							className="flex-shrink-0 rounded border border-dashed border-edge-active px-1.5 py-0.5 text-dense font-semibold uppercase tracking-[0.06em] text-fg-muted"
 						>
-							{t("task.disconnectedBadge")}
+							{t("task.noAgentBadge")}
 						</span>
 					</Tooltip>
-				)}
-				{needsInput && (
-					<span
-						data-testid="task-card-needs-input"
-						className="flex-shrink-0 rounded border px-1.5 py-0.5 text-dense font-bold uppercase tracking-[0.05em]"
-						style={{ color: statusColors["user-questions"], borderColor: `${statusColors["user-questions"]}80`, background: `${statusColors["user-questions"]}18` }}
-					>
-						{t("task.needsInput")}
-					</span>
 				)}
 				{showDismissButton && (
 					<Tooltip content={isCancelled ? t("task.delete") : t("task.cancel")} detail={isCancelled ? t("ttip.task.delete") : t("ttip.task.cancel")}>
@@ -1636,13 +1107,13 @@ function TaskCard({ task, project, dispatch, navigate, agents, onLaunchVariants,
 						</button>
 					</Tooltip>
 				)}
+				<LiveTaskAgeStamps task={task} fit={ageFit} testId={`task-card-age-${task.id}`} />
 			</div>
 
 			{/* Rail + body */}
 			<div className="flex min-w-0 items-stretch">
 				<TaskCardRail
 					status={task.status}
-					blocked={blocked}
 					project={project}
 					customColumn={activeCol ? { name: activeCol.name, color: activeCol.color } : null}
 					color={railColor}
@@ -1657,10 +1128,9 @@ function TaskCard({ task, project, dispatch, navigate, agents, onLaunchVariants,
 					onCancel={handleQuickCancel}
 					menuTriggerRef={statusMenu.triggerRef}
 					touch={narrow}
-					autoLabel={compact}
 				/>
 
-					<div className={`flex min-w-0 flex-1 flex-col ${compact ? "px-2 pt-1.5" : "px-3 pt-2.5"}`}>
+				<div className="flex min-w-0 flex-1 flex-col px-3 pt-2.5">
 					{/* CONTENT */}
 					<div>
 						{/* On a space board the card has to say which project it belongs to.
@@ -1686,15 +1156,15 @@ function TaskCard({ task, project, dispatch, navigate, agents, onLaunchVariants,
 							</div>
 						)}
 						<div
-							data-testid="task-card-title"
-							className={`text-sm font-medium text-fg ${compact ? "truncate whitespace-nowrap leading-snug" : "line-clamp-3 break-words leading-relaxed"} ${isTodo ? "cursor-pointer hover:text-fg-2" : ""}`}
+							className={`break-words text-sm font-medium leading-relaxed text-fg line-clamp-3 ${isTodo ? "cursor-pointer hover:text-fg-2" : ""}`}
 							onClick={handleTitleClick}
 							title={isTodo && hasLongDescription ? task.description : undefined}
 						>
 							{displayTitle}
 						</div>
-						{lineage && <LineageCluster lineage={lineage} />}
-						{isTodo && task.preparationError && (
+						{/* A coordinator's created count lives in its role band, so it is stated once. */}
+						{lineage && <LineageCluster lineage={isCoordinator ? { ...lineage, childCount: 0 } : lineage} />}
+						{launchFailedText && (
 							<div
 								role="alert"
 								className="mt-2 flex items-start gap-1.5 rounded-lg border border-danger/30 bg-danger/10 px-2 py-1.5 text-xs text-danger"
@@ -1705,15 +1175,23 @@ function TaskCard({ task, project, dispatch, navigate, agents, onLaunchVariants,
 								>
 									{""}
 								</span>
-								<span className="line-clamp-2 break-words">
-									{t("task.launchFailed", { error: task.preparationError })}
+								{/* A recognized failure is short and ends in the advice to act on, so it is
+								    never clamped; a raw error can be pages of git output. */}
+								<span
+									className={`break-words ${isKnownPreparationFailure(task.preparationError) ? "whitespace-pre-line" : "line-clamp-2"}`}
+									title={launchFailedText}
+								>
+									{launchFailedText}
 								</span>
 							</div>
 						)}
 
-						{/* Label chips — always rendered so "+" stays discoverable on hover */}
-						{!compact && (() => {
+						{/* Label chips — on desktop the row is always rendered so the hover-only
+						    "+" stays discoverable; on mobile there is no hover, so the invisible
+						    button is dropped and an empty row claims no height. */}
+						{(() => {
 							const projectLabels = project.labels ?? [];
+							const taskLabelIds = task.labelIds ?? [];
 							const assignedLabels = taskLabelIds
 								.map((id) => projectLabels.find((l) => l.id === id))
 								.filter(Boolean) as typeof projectLabels;
@@ -1727,6 +1205,22 @@ function TaskCard({ task, project, dispatch, navigate, agents, onLaunchVariants,
 										taskId: task.id,
 										projectId: project.id,
 										labelIds: taskLabelIds.filter((id) => id !== labelId),
+									});
+									dispatch({ type: "updateTask", task: updated });
+								} catch {
+									// ignore
+								}
+							}
+
+							async function toggleLabel(labelId: string) {
+								const newIds = taskLabelIds.includes(labelId)
+									? taskLabelIds.filter((id) => id !== labelId)
+									: [...taskLabelIds, labelId];
+								try {
+									const updated = await api.request.setTaskLabels({
+										taskId: task.id,
+										projectId: project.id,
+										labelIds: newIds,
 									});
 									dispatch({ type: "updateTask", task: updated });
 								} catch {
@@ -1771,8 +1265,7 @@ function TaskCard({ task, project, dispatch, navigate, agents, onLaunchVariants,
 									{pickerOpen && (pickerAnchorRef.current ?? labelRowRef.current) && (
 										<LabelPicker
 											project={project}
-											dispatch={dispatch}
-											taskId={task.id}
+											onCreateLabel={(name) => createProjectLabel({ project, name, dispatch, t, taskId: task.id })}
 											onClose={() => setPickerOpen(false)}
 											anchorEl={(pickerAnchorRef.current ?? labelRowRef.current)!}
 											selectedIds={taskLabelIds}
@@ -1802,22 +1295,22 @@ function TaskCard({ task, project, dispatch, navigate, agents, onLaunchVariants,
 
 					{/* SIGNALS + ACTIONS — one segmented bar welded to the bottom edge.
 					    mt-auto is what keeps it there when the rail is the taller column. */}
-					{(!compact || signalGroups.length > 0 || (isTodo && !isDraft)) && <div className={`${compact ? "-mx-2" : "-mx-3"} mt-auto border-t border-edge bg-black/20`}>
+					<div className="-mx-3 mt-auto border-t border-edge bg-base/50">
 						{signalGroups.length > 0 && (
 							<div
 								data-testid="task-card-signals"
-								className={`flex min-w-0 items-center gap-1.5 ${compact ? "flex-nowrap overflow-hidden px-2 py-1" : "flex-wrap px-2.5 py-1.5"}`}
+								className="flex min-w-0 flex-wrap items-center gap-1.5 px-2.5 py-1.5"
 							>
 								{signalGroups.flatMap((group, i) => (i === 0 ? [group] : [<span key={`d${i}`}>{groupDivider}</span>, group]))}
 							</div>
 						)}
 						{/* Actions get a reserved strip, so signals can never squeeze them
 						    out. min-h-9 is what the 22px buttons plus their hover fill need. */}
-						{(!compact || (isTodo && !isDraft)) && <div
+						<div
 							data-testid="task-card-action-row"
-							className={`flex min-h-9 min-w-0 items-center gap-1 px-2 py-1.5 ${!compact && signalGroups.length > 0 ? "border-t border-edge" : ""}`}
+							className={`flex min-h-9 min-w-0 items-center gap-1 px-2 py-1.5 ${signalGroups.length > 0 ? "border-t border-edge" : ""}`}
 						>
-							{!compact && isActive && task.worktreePath && (
+							{isActive && task.worktreePath && (
 								<Tooltip content={t("openIn.menuTitle")} detail={t("ttip.openIn.menu")}>
 									<button
 										onClick={(e) => {
@@ -1833,10 +1326,10 @@ function TaskCard({ task, project, dispatch, navigate, agents, onLaunchVariants,
 									</button>
 								</Tooltip>
 							)}
-							{!compact && devServerControl}
-							{!compact && watchButton}
+							{devServerControl}
+							{watchButton}
 							<div className="flex-1" />
-							{!compact && isActive && !spawnVariantHidden && (
+							{isActive && !spawnVariantHidden && (
 								<Tooltip content={t("task.addVariant")} detail={t("ttip.task.addVariant")}>
 									<button
 										onClick={(e) => {
@@ -1868,8 +1361,8 @@ function TaskCard({ task, project, dispatch, navigate, agents, onLaunchVariants,
 									</button>
 								</Tooltip>
 							)}
-						</div>}
-					</div>}
+						</div>
+					</div>
 				</div>
 			</div>
 
@@ -1978,27 +1471,7 @@ function TaskCard({ task, project, dispatch, navigate, agents, onLaunchVariants,
 				document.body,
 			)}
 
-			{compact && summaryPreviewPos && createPortal(
-				<div
-					data-testid="workspace-task-summary-preview"
-					className="pointer-events-none fixed z-50 w-[22.5rem] max-w-[calc(100vw-1rem)] overflow-hidden rounded-xl border border-edge-active bg-overlay shadow-2xl shadow-black/50"
-					style={{ left: summaryPreviewPos.left, top: summaryPreviewPos.top }}
-				>
-					<div className="border-b border-edge px-3 py-2.5">
-						<div className="text-nano font-semibold uppercase tracking-[0.08em] text-fg-muted">{t("workspaceCard.fullTitle")}</div>
-						<div className="mt-1 line-clamp-3 break-words text-sm font-semibold leading-snug text-fg streamer-private">{displayTitle}</div>
-					</div>
-					<div className="px-3 py-2.5">
-						<div className="text-nano font-semibold uppercase tracking-[0.08em] text-fg-muted">{t("workspaceCard.latestUpdate")}</div>
-						<p className={`mt-1 line-clamp-5 whitespace-pre-wrap break-words text-xs leading-relaxed ${latestUpdate ? "text-fg-2" : "italic text-fg-muted"}`}>
-							{latestUpdate ?? t("workspaceCard.noLatestUpdate")}
-						</p>
-					</div>
-				</div>,
-				document.body,
-			)}
-
-			{!compact && <TerminalPreviewPopover
+			<TerminalPreviewPopover
 				{...preview.state}
 				taskId={task.id}
 				projectId={project.id}
@@ -2008,9 +1481,12 @@ function TaskCard({ task, project, dispatch, navigate, agents, onLaunchVariants,
 				attentionReasons={bellReasons}
 				task={task}
 				agents={agents}
-			/>}
+			/>
 		</div>
 	);
 }
 
-export default TaskCard;
+const EMPTY_GROUP: Task[] = [];
+
+// Every board-level change re-renders the host; memo keeps that to the cards whose own props changed.
+export default memo(TaskCard);

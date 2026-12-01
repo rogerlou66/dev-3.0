@@ -1,4 +1,5 @@
 import type { AgentLaunchRequest, Project, Task } from "../shared/types";
+import type { ApprovalReason } from "../shared/approval-reason";
 import { agentLaunchAutoApproveMs, buildTaskDialogSubject, DEFAULT_PRIORITY, getTaskTitle } from "../shared/types";
 import { type ExternalSenderRequester, isExternalSenderRequester } from "../shared/external-senders";
 import { type AgentRequestRequester, createAgentRequest, getAgentRequestState, setAgentLaunchDialog } from "./agent-requests";
@@ -35,6 +36,8 @@ export type SessionApprovalSubject = Pick<AgentLaunchRequest, "resume"> | Pick<A
 export interface SessionApprovalAnswer {
 	approved: boolean;
 	stale?: boolean;
+	/** A resume dialog's account pick, when the user changed it. */
+	resumeAccountId?: string | null;
 }
 
 /**
@@ -47,7 +50,8 @@ export interface SessionApprovalAnswer {
  * with it, and a resume can never be pending alongside a hibernate.
  *
  * Any agent pick a dialog reports back is ignored — none of these commands
- * offers an agent choice.
+ * offers an agent choice. A resume dialog's Claude account pick is the one
+ * exception, handed back as `resumeAccountId`.
  */
 export async function askSessionApproval(opts: {
 	project: Project;
@@ -56,6 +60,8 @@ export async function askSessionApproval(opts: {
 	subject: SessionApprovalSubject;
 	/** Raised when a request of this kind is already waiting for this task. */
 	alreadyPending: string;
+	/** Why the requester asks (`--reason`). */
+	reason?: ApprovalReason;
 }): Promise<SessionApprovalAnswer> {
 	const { project, task, requester } = opts;
 	const push = getPushMessage();
@@ -65,19 +71,25 @@ export async function askSessionApproval(opts: {
 	// pass too, then JOIN the first one's decision — one approval acting twice.
 	if (getAgentRequestState("launch", task.id).state === "pending") throw new Error(opts.alreadyPending);
 	const subject = buildTaskDialogSubject(task, project);
+	const reasonField = opts.reason ? { reason: opts.reason } : {};
 	const { requestId, decision, autoApproveAt } = createAgentRequest("launch", task.id, project.id, {
-		autoApproveAfterMs, dialog: { taskTitle: getTaskTitle(task), subject, requester: launchRequesterSummary(requester) },
+		autoApproveAfterMs, dialog: { taskTitle: getTaskTitle(task), subject, requester: launchRequesterSummary(requester), ...reasonField },
 	});
 	const request: AgentLaunchRequest = {
 		requestId, taskId: task.id, projectId: project.id, taskTitle: getTaskTitle(task), targetStatus: task.status,
 		scratch: false, ...launchRequesterFields(requester),
 		subject, defaultPriority: task.priority ?? DEFAULT_PRIORITY,
-		canAddVariants: false, autoApproveAt, ...opts.subject,
+		canAddVariants: false, autoApproveAt, ...opts.subject, ...reasonField,
 	};
 	setAgentLaunchDialog(request);
 	push("agentLaunchRequested", request);
 	const answer = await decision;
-	return { approved: answer.approved, ...(answer.stale ? { stale: true } : {}) };
+	const resumeAccountId = answer.launch?.resumeAccountId;
+	return {
+		approved: answer.approved,
+		...(answer.stale ? { stale: true } : {}),
+		...(answer.approved && resumeAccountId !== undefined ? { resumeAccountId } : {}),
+	};
 }
 
 /** The approved request must still be about the run the dialog showed. */

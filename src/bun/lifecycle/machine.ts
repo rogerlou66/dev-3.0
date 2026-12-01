@@ -103,7 +103,7 @@ function preparationFailureEffects(
 		effect({ type: "destroyTaskPty" }, "abort"),
 		effect({ type: "killDevServer" }),
 	];
-	if (!preserveWorkspace && state.facts.projectKind === "git" && (state.facts.hasWorktree || state.runtime.phase === "preparing")) {
+	if (!preserveWorkspace && state.facts.usesWorktrees && (state.facts.hasWorktree || state.runtime.phase === "preparing")) {
 		// The folder at the derived path may be a stale leftover holding work (the
 		// failure can come before createWorktree ever judged it, or from a restart):
 		// judge it first; a refusal makes the three effects below keep everything.
@@ -174,6 +174,20 @@ function needsYouSoundEffects(
 ): LifecycleEffect[] {
 	if (event.clientPlayedSound || target.status === oldStatus || !isNeedsYouSoundStatus(target.status)) return [];
 	return [effect({ type: "emitTaskSound", status: target.status as "review-by-user" | "user-questions" })];
+}
+
+/**
+ * The red badge for a move that newly lands in User questions. Skipped for a
+ * move the user made in the UI and for a move that sets `skipQuestionsBadge`.
+ */
+function questionsBadgeEffects(
+	oldStatus: TaskStatus,
+	target: LifecycleColumn,
+	event: Extract<LifecycleEvent, { type: "moveRequested" }>,
+): LifecycleEffect[] {
+	if (event.clientPlayedSound || event.skipQuestionsBadge) return [];
+	if (target.status === oldStatus || target.status !== "user-questions") return [];
+	return [effect({ type: "raiseQuestionsAttention" })];
 }
 
 function moveTransition(
@@ -395,9 +409,16 @@ function moveTransition(
 				// cleanup script or the diff capture above.
 				effect({ type: "reapWorktreeProcesses", allowDerivedPath }),
 			);
-			if (state.facts.projectKind === "git") {
+			if (state.facts.usesWorktrees) {
 				effects.push(effect({ type: "removeWorktree", allowDerivedPath }, "abort", teardownFailed));
+			} else if (state.facts.opsWorktree) {
+				effects.push(effect({ type: "removeTaskWorkspace", allowDerivedPath: true }, "abort", teardownFailed));
+			} else if (state.facts.attachedRepoInFolder) {
+				effects.push(effect({ type: "removeAttachedWorktree", approvedAttachedRepo: event.approvedAttachedRepo ?? null }));
 			}
+		} else if (!skipCleanup && state.facts.opsWorktree) {
+			// After a reset or a failed preparation the path is gone from the record, but the worktree may not be.
+			effects.push(effect({ type: "removeTaskWorkspace", allowDerivedPath: true }, "abort", teardownFailed));
 		}
 		effects.push(
 			effect({ type: "persistTerminalTask", status: terminalStatus }, "abort"),
@@ -429,6 +450,7 @@ function moveTransition(
 				runtime: nextRuntime,
 			}, "abort"),
 			...needsYouSoundEffects(oldStatus, target, event),
+			...questionsBadgeEffects(oldStatus, target, event),
 			effect({ type: "clearMergeThrottle" }),
 			effect({ type: "push", message: "taskUpdated", view: "current" }),
 			effect({ type: "notifyStatusChange", from: oldStatus, to: target.status }),
@@ -458,6 +480,7 @@ function resetTransition(
 	const consentHolds = taskResetConsentMatches({
 		worktreePath: state.facts.worktreePath ?? null,
 		lifecycleStartedAt: state.facts.lifecycleStartedAt ?? null,
+		attachedRepo: state.facts.attachedRepo ?? null,
 	}, event.consent);
 	if (!needsReset || !consentHolds) {
 		return { next: state, effects: [effect({ type: "reject", message: RESET_CONSENT_STALE_ERROR }, "abort")] };
@@ -481,9 +504,14 @@ function resetTransition(
 			// The discarded run's conversation is kept, exactly as on cancellation.
 			effect({ type: "dumpTaskConversations" }),
 			effect({ type: "reapWorktreeProcesses" }),
-			...(state.facts.projectKind === "git"
+			...(state.facts.usesWorktrees
 				? [effect({ type: "resetWorktree" }, "abort", failed)]
-				: []),
+				// An owned Operations worktree goes like a git one; its branch is kept.
+				: state.facts.opsWorktree
+					? [effect({ type: "removeTaskWorkspace" }, "abort", failed)]
+					: state.facts.attachedRepoInFolder
+						? [effect({ type: "removeAttachedWorktree", approvedAttachedRepo: event.consent.approvedAttachedRepo })]
+						: []),
 			effect({ type: "persistResetTask", consent: event.consent }, "abort", failed),
 			effect({ type: "push", message: "taskUpdated", view: "current" }),
 			effect({ type: "notifyStatusChange", from: status, to: "todo" }),
@@ -568,9 +596,14 @@ function bootTransition(
 			effect({ type: "runCleanupScript", toStatus: terminalStatus, allowDerivedPath: true }),
 			effect({ type: "captureCompletedDiffStats", allowDerivedPath: true }),
 			effect({ type: "reapWorktreeProcesses", allowDerivedPath: true }),
-			...(state.facts.projectKind === "git"
+			...(state.facts.usesWorktrees
 				? [effect({ type: "removeWorktree", allowDerivedPath: true }, "abort", teardownFailed)]
-				: []),
+				: state.facts.opsWorktree
+					? [effect({ type: "removeTaskWorkspace", allowDerivedPath: true }, "abort", teardownFailed)]
+					: state.facts.attachedRepoInFolder
+						// Boot recovery has no approval to show: only an already-removed worktree is settled.
+						? [effect({ type: "removeAttachedWorktree", approvedAttachedRepo: null })]
+						: []),
 			effect({ type: "persistTerminalTask", status: terminalStatus }, "abort"),
 			effect({ type: "push", message: "taskUpdated", view: "current" }),
 		],
@@ -649,10 +682,8 @@ export function transition(state: LifecycleState, event: LifecycleEvent): Transi
 					// touch the worktree until the task's terminal tree is confirmed gone.
 					effect({ type: "destroyTaskPty" }, "abort"),
 					effect({ type: "killDevServer" }),
-					// Hibernation exists to reclaim memory: a detached agent daemon
-					// (watcher, headless browser, MCP server) squatting the worktree
-					// defeats the entire point. The worktree itself survives.
-					effect({ type: "reapWorktreeProcesses" }),
+					// Only manual confirmation authorizes killing unrelated cwd holders.
+					...(event.inactivity ? [] : [effect({ type: "reapWorktreeProcesses" })]),
 					effect({ type: "releasePorts" }),
 					effect({ type: "persistRuntime", runtime, taskPatch: { hibernated: true } }, "abort"),
 					effect({ type: "push", message: "taskUpdated", view: "current" }),
@@ -705,11 +736,17 @@ export function transition(state: LifecycleState, event: LifecycleEvent): Transi
 					}),
 					effect({
 						type: "removeTaskWorkspace",
-						allowDerivedPath: state.runtime.phase === "preparing",
+						allowDerivedPath: state.runtime.phase === "preparing" || !!state.facts.opsWorktree,
 					}),
 				);
+			} else if (state.facts.opsWorktree) {
+				effects.push(effect({ type: "removeTaskWorkspace", allowDerivedPath: true }));
 			}
-			effects.push(effect({ type: "deleteTaskRecord" }, "abort"));
+			effects.push(
+				effect({ type: "deleteTaskRecord" }, "abort"),
+				// Without it a deleted task lingers in every list the deleting view does not own.
+				effect({ type: "push", message: "taskRemoved" }),
+			);
 			return { next: state, effects };
 		}
 		case "preparationStageChanged": {
@@ -758,7 +795,7 @@ export function transition(state: LifecycleState, event: LifecycleEvent): Transi
 					// here" — the branch is still merged, so without this the merge poller
 					// re-offers completion seconds later (issue: prompt on reopen). Only
 					// this head is silenced: work merged after the reopen prompts again.
-					...(TERMINAL_STATUSES.has(event.origin.status) && state.facts.projectKind === "git"
+					...(TERMINAL_STATUSES.has(event.origin.status) && state.facts.usesWorktrees
 						? [effect({ type: "dismissMergePromptForCurrentHead" })]
 						: []),
 					effect({ type: "push", message: "taskUpdated", view: "current" }),
@@ -802,9 +839,12 @@ export function transition(state: LifecycleState, event: LifecycleEvent): Transi
 		}
 		case "teardownFailed": {
 			if (state.runtime.phase !== "tearing-down" || state.runtime.runId !== event.runId) return unchanged(state);
+			// Marked failed so the task's surfaces stop showing "Shutting down…" and offer recovery.
+			const runtime: LifecycleRuntime = { ...state.runtime, failed: true };
 			return {
-				next: state,
+				next: { ...state, runtime },
 				effects: [
+					effect({ type: "persistRuntime", runtime }),
 					effect({ type: "push", message: "taskUpdated", view: "current" }),
 					effect({ type: "reject", message: event.error }, "abort"),
 				],
@@ -997,7 +1037,7 @@ export function transition(state: LifecycleState, event: LifecycleEvent): Transi
 export type LifecycleActivity = "mergeWatch" | "prWatch";
 
 export function activitiesFor(state: LifecycleState): LifecycleActivity[] {
-	if (!state.facts.hasWorktree || state.facts.projectKind === "virtual") return [];
+	if (!state.facts.hasWorktree || !state.facts.usesWorktrees) return [];
 	const activities: LifecycleActivity[] = [];
 	if (MERGE_ELIGIBLE_STATUSES.has(state.column.status)) activities.push("mergeWatch");
 	if (

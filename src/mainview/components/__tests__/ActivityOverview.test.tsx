@@ -1,11 +1,13 @@
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import ActivityOverview from "../ActivityOverview";
+import { COORDINATOR_TITLE } from "../TaskRoleBand";
 import { I18nProvider } from "../../i18n";
 import type { Project, Task } from "../../../shared/types";
 import { getTaskTitle } from "../../../shared/types";
 import type { Route } from "../../state";
 import { setStreamerMode } from "../../streamer-mode";
+import { _resetMixedOrderStore } from "../../mixed-order-store";
 
 vi.mock("../../rpc", () => ({
 	api: {
@@ -15,6 +17,8 @@ vi.mock("../../rpc", () => ({
 			getSpaces: vi.fn(() => Promise.resolve({ version: 1, spaces: [], order: [] })),
 			reorderSpaces: vi.fn(),
 			reorderSpaceProjects: vi.fn(),
+			reorderMixedOrder: vi.fn(),
+			setDigitSlots: vi.fn(),
 			createSandboxProject: vi.fn(),
 			checkHarnessReadiness: vi.fn(() => Promise.resolve({ harnesses: [], usable: ["builtin-claude"], noneInstalled: false })),
 		},
@@ -266,8 +270,8 @@ describe("ActivityOverview", () => {
 		// Special identity: bracketed name, SYSTEM badge, and the ⌘0 hint.
 		expect(await screen.findByText("[ Operations ]")).toBeInTheDocument();
 		expect(screen.getByText("System")).toBeInTheDocument();
-		expect(screen.getByText("⌘0")).toBeInTheDocument();
-		expect(screen.getByText("Code-driven tasks · no git")).toBeInTheDocument();
+		expect(screen.getByText(/^(⌘|Ctrl\+|G )0$/)).toBeInTheDocument();
+		expect(screen.getByText("Code-driven tasks · repo optional")).toBeInTheDocument();
 		// The synthetic on-disk path must never be shown to the user.
 		expect(screen.queryByText("/home/user/.dev3.0/ops/operations")).not.toBeInTheDocument();
 	});
@@ -431,7 +435,7 @@ describe("ActivityOverview", () => {
 		const live = await screen.findByText("Live task");
 		const dead = screen.getByText("Dead session");
 		expect(live.compareDocumentPosition(dead) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-		expect(screen.getByTestId("activity-disconnected-badge")).toBeInTheDocument();
+		expect(screen.getByTestId("activity-no-agent-badge")).toBeInTheDocument();
 	});
 
 	it("shows custom-column tasks as rows labeled with the column name", async () => {
@@ -807,6 +811,8 @@ describe("ActivityOverview row complete action", () => {
 		expect(mockedMove).toHaveBeenCalledWith(
 			expect.objectContaining({ newStatus: "completed", alwaysConfirm: true }),
 		);
+		// The Activity row asks in the centred modal; only the Active Tasks sidebar anchors it.
+		expect(mockedMove.mock.calls[0][0].anchor).toBeUndefined();
 		await waitFor(() => expect(screen.queryByTestId("activity-row-complete")).toBeNull());
 	});
 
@@ -1129,6 +1135,13 @@ describe("ActivityOverview — coordinator rows", () => {
 		expect(screen.getByText("1 agent working")).toBeInTheDocument();
 	});
 
+	it("paints the coordinator row's title in the accent ink", async () => {
+		mockTasks([coordinator("c1", 10, "Run the migration", { status: "in-progress" })]);
+		renderActivityOverview();
+
+		expect((await screen.findByText("Run the migration")).className).toContain(COORDINATOR_TITLE);
+	});
+
 	it("lists a waiting coordinator once, above the ordinary attention rows, with no Complete check", async () => {
 		mockTasks([ordinary("t2", 2, "Copy pass", "user-questions"), coordinator("c1", 10, "Lead onboarding", { status: "user-questions" })]);
 		renderActivityOverview();
@@ -1155,7 +1168,7 @@ describe("ActivityOverview — coordinator rows", () => {
 		]);
 		renderActivityOverview();
 		await screen.findByText("Infra lead");
-		expect(rows().map((r) => r.getAttribute("data-coordinator-state"))).toEqual(["live", "live", "disconnected", "hibernated"]);
+		expect(rows().map((r) => r.getAttribute("data-coordinator-state"))).toEqual(["live", "live", "no-agent", "hibernated"]);
 		const hibernated = rows()[3];
 		expect(hibernated.textContent).toContain("Hibernated");
 		// A parked coordinator must not claim an agent is working.
@@ -1169,5 +1182,390 @@ describe("ActivityOverview — coordinator rows", () => {
 		await userEvent.setup().click(await screen.findByText("Infra lead"));
 		expect(navigate).toHaveBeenCalledWith({ screen: "project", projectId: "p1", activeTaskId: "c-hib" });
 		expect(mockedMove).not.toHaveBeenCalled();
+	});
+});
+
+// With "Number keys follow spaces" on, the dashboard is ONE list in digit order:
+// spaces and standalone projects interleaved, instead of space groups plus Home.
+describe("ActivityOverview — mixed top-level order", () => {
+	const names = ["chisim", "polymarket", "bus", "pollex", "Nerd-Dictum", "voxscript", "ds_api", "dev-3.0", "aux"];
+	const board: Project[] = names.map((n) => ({ ...mockProject, id: n, name: n, path: `/tmp/${n}` }));
+	const hands = { id: "sp_hands", name: "hands.ru", parentId: null, projectIds: ["bus", "pollex", "voxscript", "ds_api", "aux"], createdAt: 1 };
+
+	function mockSpaces(extra: Record<string, unknown> = {}) {
+		(mockedApi.request.getSpaces as ReturnType<typeof vi.fn>).mockResolvedValue({
+			version: 1,
+			spaces: [hands],
+			order: ["sp_hands"],
+			...extra,
+		});
+	}
+
+	function renderMixed(on = true, selectedSpaceId: string | null = null) {
+		return render(
+			<I18nProvider>
+				<ActivityOverview
+					projects={board}
+					navigate={vi.fn()}
+					dispatch={vi.fn()}
+					bellCounts={new Map()}
+					onRemoveProject={vi.fn()}
+					onOpenAddProject={vi.fn()}
+					digitsFollowSpaces={on}
+					selectedSpaceId={selectedSpaceId}
+				/>
+			</I18nProvider>,
+		);
+	}
+
+	/** Top-level blocks in document order: a space group's testid or a standalone project's id. */
+	function topLevel(): string[] {
+		const all = document.querySelectorAll<HTMLElement>('[data-testid^="space-group-"], [data-help-id="dashboard.project-row"]');
+		return Array.from(all)
+			.filter((el) => !el.parentElement?.closest('[data-testid^="space-group-"]'))
+			.map((el) => el.getAttribute("data-testid") ?? el.querySelector('[data-hint-id^="project:"]')!.getAttribute("data-hint-id")!.slice(8));
+	}
+
+	beforeEach(() => {
+		vi.clearAllMocks();
+		_resetMixedOrderStore();
+		localStorage.clear();
+		mockedApi.request.getAllProjectTasks.mockResolvedValue([]);
+		mockedApi.request.reorderMixedOrder.mockResolvedValue({} as never);
+		mockSpaces();
+	});
+
+	afterEach(() => {
+		Reflect.deleteProperty(window, "__electrobunWebviewId");
+	});
+
+	it("off: keeps the grouped dashboard with its Home block and no space grip", async () => {
+		renderMixed(false);
+		await screen.findByTestId("space-group-sp_hands");
+		expect(screen.getByTestId("space-group-rest")).toHaveTextContent("Home");
+		expect(screen.getByTestId("space-header-sp_hands").parentElement!.querySelector("[data-reorder-grip]")).toBeNull();
+	});
+
+	it("on: one interleaved list with no Home heading, standalone rows not indented", async () => {
+		renderMixed();
+		await screen.findByTestId("space-group-sp_hands");
+		expect(screen.queryByTestId("space-group-rest")).toBeNull();
+		expect(topLevel()).toEqual(["chisim", "polymarket", "space-group-sp_hands", "Nerd-Dictum", "dev-3.0"]);
+		const standalone = screen.getByText("chisim").closest('[data-help-id="dashboard.project-row"]')!;
+		expect(standalone.closest(".border-l")).toBeNull();
+		expect(within(screen.getByTestId("space-group-sp_hands")).getAllByText(/^(bus|pollex|voxscript|ds_api|aux)$/)).toHaveLength(5);
+	});
+
+	it("on with no spaces at all: a flat, draggable list in the stored order", async () => {
+		(mockedApi.request.getSpaces as ReturnType<typeof vi.fn>).mockResolvedValue({
+			version: 1,
+			spaces: [],
+			order: [],
+			mixedOrder: ["aux", "chisim"],
+		});
+		renderMixed();
+		await screen.findByText("aux");
+		expect(topLevel().slice(0, 3)).toEqual(["aux", "chisim", "polymarket"]);
+		expect(document.querySelector("[data-reorder-grip]")).not.toBeNull();
+	});
+
+	it("on: follows the stored mixedOrder", async () => {
+		mockSpaces({ mixedOrder: ["dev-3.0", "sp_hands"] });
+		renderMixed();
+		await screen.findByTestId("space-group-sp_hands");
+		// Projects the saved order never named follow in board order.
+		expect(topLevel()).toEqual(["dev-3.0", "space-group-sp_hands", "chisim", "polymarket", "Nerd-Dictum"]);
+	});
+
+	it("on: puts a ⌘N hint on the first nine entries (desktop only)", async () => {
+		(window as Window & { __electrobunWebviewId?: number }).__electrobunWebviewId = 1;
+		const mac = vi.spyOn(navigator, "platform", "get").mockReturnValue("MacIntel");
+		renderMixed();
+		await screen.findByTestId("space-group-sp_hands");
+		expect(screen.getByTestId("digit-key-chisim")).toHaveTextContent("⌘1");
+		expect(screen.getByTestId("digit-key-sp_hands")).toHaveTextContent("⌘3");
+		expect(screen.getByTestId("digit-key-dev-3.0")).toHaveTextContent("⌘5");
+		mac.mockRestore();
+	});
+
+	it("on: labels keys G N in remote mode, where the digits follow G", async () => {
+		renderMixed();
+		await screen.findByTestId("space-group-sp_hands");
+		expect(screen.getByTestId("digit-key-chisim")).toHaveTextContent("G 1");
+		expect(document.body.textContent).not.toContain("⌘1");
+	});
+
+	it("on: puts a drag grip on the space header", async () => {
+		renderMixed();
+		const header = (await screen.findByTestId("space-header-sp_hands")).parentElement!;
+		const grip = header.querySelector("[data-reorder-grip]");
+		expect(grip).not.toBeNull();
+		expect(grip).toHaveAttribute("title", "Drag space");
+	});
+
+	it("on: Move up on a space steps within the mixed order, not the space order", async () => {
+		const user = userEvent.setup();
+		// The write stays out, so the order on screen is the shown-at-once one.
+		mockedApi.request.reorderMixedOrder.mockReturnValue(new Promise(() => {}));
+		renderMixed();
+		await user.click(await screen.findByTestId("space-menu-sp_hands"));
+		await user.click(screen.getByTestId("space-move-up-sp_hands"));
+		expect(mockedApi.request.reorderMixedOrder).toHaveBeenCalledWith({
+			ids: ["chisim", "sp_hands", "polymarket", "Nerd-Dictum", "dev-3.0"],
+		});
+		expect(mockedApi.request.reorderSpaces).not.toHaveBeenCalled();
+		// The new order shows at once, before the push confirms it.
+		await waitFor(() => expect(topLevel()).toEqual(["chisim", "space-group-sp_hands", "polymarket", "Nerd-Dictum", "dev-3.0"]));
+	});
+
+	it("on: a standalone row's down button steps within the mixed order", async () => {
+		const user = userEvent.setup();
+		renderMixed();
+		const row = (await screen.findByText("polymarket")).closest<HTMLElement>('[data-help-id="dashboard.project-row"]')!;
+		await user.click(within(row).getByTitle("Move project down"));
+		expect(mockedApi.request.reorderMixedOrder).toHaveBeenCalledWith({
+			ids: ["chisim", "sp_hands", "polymarket", "Nerd-Dictum", "dev-3.0"],
+		});
+	});
+
+	it("on: puts the old order back and toasts when the write fails", async () => {
+		const user = userEvent.setup();
+		mockedApi.request.reorderMixedOrder.mockRejectedValue(new Error("boom"));
+		renderMixed();
+		await user.click(await screen.findByTestId("space-menu-sp_hands"));
+		await user.click(screen.getByTestId("space-move-up-sp_hands"));
+		await waitFor(() => expect(topLevel()).toEqual(["chisim", "polymarket", "space-group-sp_hands", "Nerd-Dictum", "dev-3.0"]));
+	});
+
+	it("on, but filtered to Home: rows offer no reorder, since the digits ignore the flat order", async () => {
+		renderMixed(true, "home");
+		await screen.findByTestId("space-group-rest");
+		expect(document.querySelector("[data-reorder-grip]")).toBeNull();
+		const row = screen.getByText("chisim").closest<HTMLElement>('[data-help-id="dashboard.project-row"]')!;
+		expect(row.querySelector("[data-reorder-grip]")).toBeNull();
+		expect(within(row).getByTitle("Move project up")).toBeDisabled();
+		expect(within(row).getByTitle("Move project down")).toBeDisabled();
+	});
+
+	it("shows the ⌘0 hint on Operations whenever the setting is on, search and filter included", async () => {
+		(window as Window & { __electrobunWebviewId?: number }).__electrobunWebviewId = 1;
+		const ops: Project = { ...mockProject, id: "ops", name: "Operations", kind: "virtual", builtin: true };
+		render(
+			<I18nProvider>
+				<ActivityOverview projects={[ops, ...board]} navigate={vi.fn()} dispatch={vi.fn()} bellCounts={new Map()} onRemoveProject={vi.fn()} onOpenAddProject={vi.fn()} digitsFollowSpaces selectedSpaceId="home" />
+			</I18nProvider>,
+		);
+		await screen.findByTestId("space-group-rest");
+		const opsRow = screen.getByTestId("space-group-rest").parentElement!.querySelector('[data-help-id="dashboard.ops-board"]')!;
+		expect(opsRow.querySelector("kbd")?.textContent).toMatch(/^(⌘|Ctrl\+|G )0$/);
+	});
+
+	it("on, but filtered to Home: falls back to the grouped path with no space grip", async () => {
+		renderMixed(true, "home");
+		await screen.findByTestId("space-group-rest");
+		expect(screen.getByTestId("space-group-rest")).toHaveTextContent("Home");
+		expect(screen.queryByTestId("space-group-sp_hands")).toBeNull();
+	});
+
+	it("on, but filtered to one space: renders the grouped path with no space grip", async () => {
+		renderMixed(true, "sp_hands");
+		const header = (await screen.findByTestId("space-header-sp_hands")).parentElement!;
+		expect(header.querySelector("[data-reorder-grip]")).toBeNull();
+	});
+});
+
+describe("ActivityOverview — mixed order on a narrow viewport", () => {
+	const originalInnerWidth = window.innerWidth;
+	const originalMatchMedia = window.matchMedia;
+	const names = ["chisim", "bus", "pollex"];
+	const board: Project[] = names.map((n) => ({ ...mockProject, id: n, name: n, path: `/tmp/${n}` }));
+	const hands = { id: "sp_hands", name: "hands.ru", parentId: null, projectIds: ["bus", "pollex"], createdAt: 1 };
+
+	beforeEach(() => {
+		vi.clearAllMocks();
+		_resetMixedOrderStore();
+		mockedApi.request.getAllProjectTasks.mockResolvedValue([]);
+		mockedApi.request.reorderMixedOrder.mockResolvedValue({} as never);
+		mockedApi.request.reorderSpaceProjects.mockResolvedValue({} as never);
+		(mockedApi.request.getSpaces as ReturnType<typeof vi.fn>).mockResolvedValue({ version: 1, spaces: [hands], order: ["sp_hands"] });
+		Object.defineProperty(window, "innerWidth", { configurable: true, value: 390 });
+		Object.defineProperty(window, "matchMedia", {
+			configurable: true,
+			value: (query: string) => ({
+				matches: true,
+				media: query,
+				onchange: null,
+				addEventListener: vi.fn(),
+				removeEventListener: vi.fn(),
+				addListener: vi.fn(),
+				removeListener: vi.fn(),
+				dispatchEvent: vi.fn(),
+			}),
+		});
+	});
+
+	afterEach(() => {
+		Object.defineProperty(window, "innerWidth", { configurable: true, value: originalInnerWidth });
+		Object.defineProperty(window, "matchMedia", { configurable: true, value: originalMatchMedia });
+	});
+
+	async function openSheetOf(name: string, selectedSpaceId: string | null = null) {
+		const user = userEvent.setup();
+		render(
+			<I18nProvider>
+				<ActivityOverview projects={board} navigate={vi.fn()} dispatch={vi.fn()} bellCounts={new Map()} onRemoveProject={vi.fn()} onReorderProjects={vi.fn()} digitsFollowSpaces selectedSpaceId={selectedSpaceId} />
+			</I18nProvider>,
+		);
+		const row = (await screen.findByText(name)).closest<HTMLElement>('[data-help-id="dashboard.project-row"]')!;
+		await user.click(within(row).getByTitle("Project actions"));
+		return { user, sheet: screen.getByTestId("activity-project-action-sheet") };
+	}
+
+	it("steps a standalone project within the mixed list", async () => {
+		const { user, sheet } = await openSheetOf("chisim");
+		await user.click(within(sheet).getByText("Move project down"));
+		expect(mockedApi.request.reorderMixedOrder).toHaveBeenCalledWith({ ids: ["sp_hands", "chisim"] });
+	});
+
+	it("steps a project inside a space within that space, not the flat order", async () => {
+		const { user, sheet } = await openSheetOf("bus");
+		expect(within(sheet).getByText("Move project up").closest("button")).toBeDisabled();
+		await user.click(within(sheet).getByText("Move project down"));
+		expect(mockedApi.request.reorderSpaceProjects).toHaveBeenCalledWith({ spaceId: "sp_hands", projectIds: ["pollex", "bus"] });
+		expect(mockedApi.request.reorderMixedOrder).not.toHaveBeenCalled();
+	});
+
+	it("sends one space step at a time: Move is off while the request is out, and the next tap steps from the answer", async () => {
+		const third: Project = { ...mockProject, id: "third", name: "third", path: "/tmp/third" };
+		board.push(third);
+		hands.projectIds = ["bus", "pollex", "third"];
+		let settle!: (value: never) => void;
+		mockedApi.request.reorderSpaceProjects.mockReturnValueOnce(new Promise<never>((resolve) => { settle = resolve; }));
+		try {
+			const { user, sheet } = await openSheetOf("bus");
+			const down = within(sheet).getByText("Move project down").closest("button")!;
+			await user.click(down);
+			await user.click(down);
+			expect(mockedApi.request.reorderSpaceProjects).toHaveBeenCalledTimes(1);
+			expect(mockedApi.request.reorderSpaceProjects).toHaveBeenLastCalledWith({ spaceId: "sp_hands", projectIds: ["pollex", "bus", "third"] });
+			expect(down).toBeDisabled();
+			await act(async () => settle({} as never));
+			await waitFor(() => expect(down).not.toBeDisabled());
+		} finally {
+			board.pop();
+			hands.projectIds = ["bus", "pollex"];
+		}
+	});
+
+	it("offers no Move actions for a row outside the mixed list and outside a space", async () => {
+		const { sheet } = await openSheetOf("chisim", "home");
+		expect(within(sheet).queryByText("Move project up")).toBeNull();
+		expect(within(sheet).queryByText("Move project down")).toBeNull();
+	});
+});
+
+describe("ActivityOverview — number key slots", () => {
+	const names = ["alpha", "beta", "gamma", "delta"];
+	const board: Project[] = names.map((n) => ({ ...mockProject, id: n, name: n, path: `/tmp/${n}` }));
+	const space = { id: "sp_x", name: "Space X", parentId: null, projectIds: ["gamma", "delta"], createdAt: 1 };
+
+	beforeEach(() => {
+		vi.clearAllMocks();
+		_resetMixedOrderStore();
+		mockedApi.request.getAllProjectTasks.mockResolvedValue([]);
+		(mockedApi.request.getSpaces as ReturnType<typeof vi.fn>).mockResolvedValue({ version: 1, spaces: [space], order: ["sp_x"], digitSlots: [null, "delta"] });
+		// Like the host: store the pins, then push the new file.
+		mockedApi.request.setDigitSlots.mockImplementation(async ({ slots }) => {
+			const file = { version: 1, spaces: [space], order: ["sp_x"], digitSlots: slots };
+			window.dispatchEvent(new CustomEvent("rpc:spacesUpdated", { detail: { file } }));
+			return file as never;
+		});
+	});
+
+	function renderBoard(follow = false) {
+		return render(
+			<I18nProvider>
+				<ActivityOverview projects={board} navigate={vi.fn()} dispatch={vi.fn()} bellCounts={new Map()} onReorderProjects={vi.fn()} digitsFollowSpaces={follow} />
+			</I18nProvider>,
+		);
+	}
+
+	it("labels every row and space header with its key, pinned keys marked, and a click on a key pins the entry to it", async () => {
+		renderBoard();
+		const delta = await screen.findByTestId("digit-key-delta");
+		await waitFor(() => expect(delta).toHaveAttribute("data-pinned", "true"));
+		// The test page is remote, where a key is G then the digit.
+		expect(delta).toHaveTextContent("G 2");
+		expect(screen.getByTestId("digit-key-gamma")).toHaveTextContent("G 1");
+		expect(screen.getByTestId("digit-key-gamma")).not.toHaveAttribute("data-pinned");
+		expect(screen.getByTestId("digit-key-alpha")).toHaveTextContent("G 3");
+		await userEvent.click(screen.getByTestId("digit-key-sp_x"));
+		const keypad = await screen.findByTestId("digit-keypad");
+		expect(within(keypad).getByTestId("digit-keypad-2")).toHaveTextContent("delta");
+		await userEvent.click(within(keypad).getByTestId("digit-keypad-1"));
+		await waitFor(() => expect(mockedApi.request.setDigitSlots).toHaveBeenCalledWith({ slots: ["sp_x", "delta", null, null, null, null, null, null, null] }));
+		expect(screen.queryByTestId("digit-keypad")).toBeNull();
+		expect(mockedApi.request.reorderMixedOrder).not.toHaveBeenCalled();
+	});
+
+	it("a digit typed after focus leaves the keypad goes to that field and pins nothing", async () => {
+		renderBoard();
+		const chip = await screen.findByTestId("digit-key-alpha");
+		expect(chip).toHaveAccessibleName("G 3 opens alpha. Click to change");
+		await userEvent.click(chip);
+		await screen.findByTestId("digit-keypad");
+		// Focus moves without a click (Tab, a shortcut), so only focus loss can close it.
+		const search = screen.getByTestId("dashboard-project-search");
+		act(() => search.focus());
+		await userEvent.keyboard("5");
+		expect(search).toHaveValue("5");
+		expect(screen.queryByTestId("digit-keypad")).toBeNull();
+		expect(mockedApi.request.setDigitSlots).not.toHaveBeenCalled();
+	});
+
+	it("arrow keys walk the keypad grid and Enter pins the focused key", async () => {
+		renderBoard();
+		await userEvent.click(await screen.findByTestId("digit-key-alpha"));
+		const keypad = await screen.findByTestId("digit-keypad");
+		expect(within(keypad).getByTestId("digit-keypad-3")).toHaveFocus();
+		await userEvent.keyboard("{ArrowDown}");
+		expect(within(keypad).getByTestId("digit-keypad-6")).toHaveFocus();
+		await userEvent.keyboard("{ArrowLeft}");
+		expect(within(keypad).getByTestId("digit-keypad-5")).toHaveFocus();
+		await userEvent.keyboard("{Enter}");
+		await waitFor(() => expect(mockedApi.request.setDigitSlots).toHaveBeenCalledWith({ slots: [null, "delta", null, null, "alpha", null, null, null, null] }));
+	});
+
+	it("Escape closes the keypad while a space is on the board", async () => {
+		renderBoard();
+		await userEvent.click(await screen.findByTestId("digit-key-alpha"));
+		await screen.findByTestId("digit-keypad");
+		await userEvent.keyboard("{Escape}");
+		await waitFor(() => expect(screen.queryByTestId("digit-keypad")).toBeNull());
+		expect(mockedApi.request.setDigitSlots).not.toHaveBeenCalled();
+	});
+
+	it("drops a pin that no longer resolves on the next write, and offers Unpin all while only such pins are stored", async () => {
+		(mockedApi.request.getSpaces as ReturnType<typeof vi.fn>).mockResolvedValue({ version: 1, spaces: [space], order: ["sp_x"], digitSlots: ["gone"] });
+		renderBoard();
+		await userEvent.click(await screen.findByTestId("digit-key-alpha"));
+		expect(await screen.findByTestId("digit-keypad-unpin-all")).toBeInTheDocument();
+		await userEvent.click(screen.getByTestId("digit-keypad-3"));
+		await waitFor(() => expect(mockedApi.request.setDigitSlots).toHaveBeenCalledWith({ slots: [null, null, "alpha", null, null, null, null, null, null] }));
+	});
+
+	it("the digit picks the key, Unpin puts one key back and Unpin all clears every pin", async () => {
+		renderBoard(true);
+		await waitFor(() => expect(screen.getByTestId("digit-key-delta")).toHaveAttribute("data-pinned", "true"));
+		await userEvent.click(screen.getByTestId("digit-key-alpha"));
+		await screen.findByTestId("digit-keypad");
+		await userEvent.keyboard("4");
+		await waitFor(() => expect(mockedApi.request.setDigitSlots).toHaveBeenCalledWith({ slots: [null, "delta", null, "alpha", null, null, null, null, null] }));
+		await userEvent.click(screen.getByTestId("digit-key-delta"));
+		await userEvent.click(await screen.findByTestId("digit-keypad-unpin"));
+		await waitFor(() => expect(mockedApi.request.setDigitSlots).toHaveBeenLastCalledWith({ slots: [null, null, null, "alpha", null, null, null, null, null] }));
+		await userEvent.click(screen.getByTestId("digit-key-alpha"));
+		await userEvent.click(await screen.findByTestId("digit-keypad-unpin-all"));
+		await waitFor(() => expect(mockedApi.request.setDigitSlots).toHaveBeenLastCalledWith({ slots: [] }));
 	});
 });

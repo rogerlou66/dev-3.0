@@ -6,8 +6,8 @@ import type { TaskStatus } from "./task-status";
 import type { TaskPriority } from "./task-priority";
 import type { TaskType } from "./task-type";
 import type { Project } from "./project";
-import type { ScheduledLaunch } from "./agent-launch";
-import type { ScheduledMessage } from "./scheduled-messages";
+import type { LaunchAfter, ScheduledLaunch } from "./agent-launch";
+import type { ScheduledMessage, TaskMessageDraft } from "./scheduled-messages";
 import type { KeepAliveState } from "./keep-alive";
 import type { PrWatch } from "../pr-watch";
 import type { LiveArtifact, SharedArtifact, SharedImage } from "./shared-media";
@@ -58,6 +58,8 @@ export interface TaskRuntimeState {
 	 * instances share `~/.dev3.0`; boot recovery must leave a live peer's run alone.
 	 */
 	ownerPid?: number;
+	/** A `tearing-down` run that stopped on an error: the task is waiting for a retry, not closing. */
+	failed?: true;
 	updatedAt: number;
 }
 
@@ -151,6 +153,9 @@ export interface Task {
 	 * account the usage-balanced router picked.
 	 */
 	accountId?: string | null;
+	/** AWS profile entry picked for a Bedrock agent (see LaunchVariant). Persisted so
+	 *  Retry, respawn and recovery launch on the same AWS account. */
+	bedrockProfile?: string | null;
 	/** Why Auto chose `accountId`, recorded at the launch that routed it. */
 	accountPick?: { reason: AccountPickReason; at: string } | null;
 	createdAt: string;
@@ -169,6 +174,17 @@ export interface Task {
 	 */
 	codexScanFloorAt?: string | null;
 	/**
+	 * Set by the agent-exit probe when the main agent exited and its pane shows only
+	 * a shell; cleared when the agent runs again. Drives the "No agent" mark.
+	 */
+	agentExitedAt?: string;
+	/**
+	 * Why the launched agent died: set by the launch wrapper's exit report, cleared only by
+	 * the next launch of the agent. `neverStarted` means no conversation
+	 * was created, so `sessionId` must never be resumed.
+	 */
+	launchFailure?: { exitCode: number | null; at: string; output: string | null; neverStarted: boolean; sessionId: string };
+	/**
 	 * Legacy manual position inside a column. Nothing reads or writes it any more —
 	 * in-column order is derived from priority + the activity clock (see
 	 * sortTasks.ts). Declared only so older values already sitting in `tasks.json`
@@ -186,6 +202,11 @@ export interface Task {
 	 */
 	terminalBackend?: TerminalBackendIdentity;
 	labelIds?: string[];
+	/**
+	 * The subset of `labelIds` the user put there through the app. An agent's
+	 * `dev3 label set` keeps these; only `label remove <id>` naming one drops it.
+	 */
+	userLabelIds?: string[];
 	existingBranch?: string | null;
 	notes?: TaskNote[];
 	/**
@@ -273,6 +294,8 @@ export interface Task {
 	watched?: boolean;
 	/** When true, merge detection reports the merge without suggesting completion. */
 	manualCompletion?: boolean;
+	/** Opt-in: `task move --status completed --force` completes this task without the approval dialog. */
+	selfCompletion?: boolean;
 	/** Persisted agent session state for recovery after tmux/app crash. */
 	sessionState?: TaskSessionState | null;
 	/**
@@ -358,6 +381,29 @@ export interface Task {
 	 * removed but a fixed folder is never auto-removed. Ignored for git projects.
 	 */
 	opsWorkDir?: string | null;
+	/**
+	 * For a git project with the git workflow off: this task gets its own worktree
+	 * and branch instead of sharing the project folder, and keeps the task-level
+	 * git tooling (diff, Git bar). Columns and review stay board-level. Chosen
+	 * while the task is in To Do; ignored on every other project kind.
+	 */
+	ownWorktree?: boolean;
+	/**
+	 * Virtual ("Operations") tasks only: absolute top level of a local git repo the
+	 * user attached to read its diff here. Read-only — never written to or removed.
+	 */
+	attachedRepo?: string | null;
+	/**
+	 * Set with `attachedRepo` at creation: the task works in its own git worktree
+	 * (new branch from `baseBranch`) of that repo instead of a plain folder.
+	 */
+	opsWorktree?: boolean;
+	/**
+	 * `"project"` when this task's dir was created under `<project>/.dev3/worktrees/`.
+	 * Stamped once at creation from the project's `storageRoot`, never recomputed,
+	 * so flipping that setting cannot move a live task. Absent means `~/.dev3.0`.
+	 */
+	taskDirLocation?: "project";
 	/** Last-launch timestamps (ISO) per package.json script — used to sort the Scripts dropdown. */
 	scriptLastRunAt?: Record<string, string>;
 	/** Last-used placement per package.json script — pre-selects it in the placement picker. */
@@ -423,6 +469,13 @@ export interface Task {
 	 */
 	scheduledLaunch?: ScheduledLaunch | null;
 	/**
+	 * Conditional launch ("start after"): fires when the prerequisite task
+	 * completes or its PR merges, checked on the scheduled-launch tick. Only
+	 * meaningful on a `todo` task; cleared when it fires, when the task leaves
+	 * To Do, or when the prerequisite can no longer satisfy it.
+	 */
+	launchAfter?: LaunchAfter | null;
+	/**
 	 * Pending scheduled messages ("Send later") — one-shot texts queued to this
 	 * task's live agent/pane, delivered by the bun scheduled-message scheduler
 	 * when each item's `at` passes. Unlike {@link Task.scheduledLaunch} this is a
@@ -433,6 +486,8 @@ export interface Task {
 	 * See {@link ScheduledMessage}.
 	 */
 	scheduledMessages?: ScheduledMessage[] | null;
+	/** The user's unsent message to this task's agent; see {@link TaskMessageDraft}. */
+	messageDraft?: TaskMessageDraft | null;
 	/**
 	 * `dev3 pr watch` subscriptions: the app messages the agent once when the
 	 * watched PR event happens, then removes the watch. At most one per kind.
@@ -503,6 +558,22 @@ export function splitIntervalByHour(startMs: number, endMs: number): Record<stri
 export const AGENT_TIME_STATUSES: readonly TaskStatus[] = ["in-progress", "review-by-ai"];
 
 export const TERMINAL_STATUSES: readonly TaskStatus[] = ["completed", "cancelled"];
+
+/** An Operations task whose work dir is a worktree of its attached repo. */
+export function isOpsWorktreeTask(task: Pick<Task, "opsWorktree" | "attachedRepo">): boolean {
+	return task.opsWorktree === true && !!task.attachedRepo;
+}
+
+/**
+ * An Operations task whose attached repo lives strictly inside its own managed folder, which is
+ * deleted with the task. The folder itself being the repo does not count: closing keeps it.
+ * A user-chosen folder (`opsWorkDir`) is never deleted.
+ */
+export function isAttachedRepoInTaskFolder(task: Pick<Task, "opsWorktree" | "attachedRepo" | "worktreePath" | "opsWorkDir">): boolean {
+	const { attachedRepo, worktreePath } = task;
+	if (!attachedRepo || !worktreePath || task.opsWorktree || task.opsWorkDir) return false;
+	return attachedRepo.startsWith(`${worktreePath}/`);
+}
 
 /**
  * The branch a task's changes should be *compared against* — the base for the

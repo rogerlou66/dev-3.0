@@ -25,6 +25,7 @@ import { randomUUID } from "node:crypto";
 import { createLogger } from "./logger";
 import { SHARED_MEDIA_ROUTE, serveSharedMedia } from "./shared-media-stream";
 import { FILE_LINK_ROUTE, serveFileLink } from "./file-links";
+import { PTY_SERVER_HOST, hasPtyAccessToken, isLoopbackAddress, ptyHttpUrl } from "./pty-server-access";
 import { spawn } from "./spawn";
 import { getUserShell } from "./shell-env";
 import {
@@ -39,9 +40,11 @@ import {
 } from "./native-task-panes";
 import { paneSessionKey, parsePaneSessionKey } from "../shared/pane-session-key";
 import { deferHeldAgentMessagesForTask, flushHeldAgentMessagesForTask } from "./agent-message-hold";
+import { recordTaskActivity } from "./task-activity";
 import { scanHumanTerminalInput } from "../shared/human-terminal-input";
 import { ptyOutputRecorder } from "./freeze-diagnostics/pty-output";
-import { forgetSession, noteBytesIn, noteFlush, noteQueued } from "./pty-throughput";
+import { forgetSession, noteBytesIn, noteFlush, noteQueued, noteWindow } from "./pty-throughput";
+import { batchWindowMs, isBackedUp } from "./pty-backpressure";
 import { PTY_WS_CLOSE } from "../shared/pty-ws-close-codes";
 import { nativeTaskSessionId, type TerminalLaunchSpec } from "./task-terminal-backend";
 import {
@@ -52,6 +55,7 @@ import {
 	projectTerminalSessionName,
 	activeTmuxConfigPath,
 	setActiveTmuxTheme,
+	type TmuxTheme,
 	TMUX_PANE_DIMMING_OPTION,
 	TMUX_PANE_TITLES_OPTION,
 	parseWindowLayout,
@@ -74,7 +78,7 @@ const log = createLogger("pty");
  * explicit toggles that override the server-wide choice; without one the server
  * keeps whatever the last toggle — from this or another dev3 instance — set.
  */
-export async function applyTmuxTheme(theme: "dark" | "light", opts: { appearancePreset?: "default" | "cmux" | "clarity"; paneDimming?: boolean; paneTitles?: boolean } = {}): Promise<void> {
+export async function applyTmuxTheme(theme: TmuxTheme, opts: { appearancePreset?: "default" | "cmux" | "clarity"; paneDimming?: boolean; paneTitles?: boolean } = {}): Promise<void> {
 	const configPath = setActiveTmuxTheme(theme, opts.appearancePreset);
 	// Source the themed config on every known socket (typically just "dev3")
 	const sockets = new Set<string>();
@@ -163,6 +167,7 @@ interface PtySession {
 	 * deleting `taskId` for pane 2 would drop pane 1 instead.
 	 */
 	registryKey: string;
+	lastOutputAt: number;
 	/** Guards against two concurrent reattach attempts for one native session. */
 	nativeAttaching: boolean;
 	/** The host binding is being replaced; no viewer may be told it is the writer. */
@@ -176,8 +181,6 @@ interface PtySession {
 	tmuxSocket: string;
 	tmuxSessionName: string;
 	sessionType: PtySessionType;
-	lastOutputTime: number;
-	idleNotified: boolean;
 	/** Streaming decoder that buffers incomplete multi-byte UTF-8 sequences
 	 *  across PTY data chunks, preventing U+FFFD replacement characters. */
 	decoder: TextDecoder;
@@ -226,9 +229,31 @@ export function registerExternalPtySession(key: string, session: ExternalPtySess
 		if (externalSessions.get(key) === session) externalSessions.delete(key);
 	};
 }
+/** Session key → sockets outside this module that carry the session's output. */
+const backpressureProbes = new Map<string, Set<() => number>>();
+
+/**
+ * Report how many bytes a socket this module cannot see still owes a viewer.
+ *
+ * The remote proxy's browser-facing socket is the only one that ever backs up:
+ * every socket in `session.clients` is loopback. Returns an unregister function.
+ */
+export function registerBackpressureProbe(sessionKey: string, probe: () => number): () => void {
+	let probes = backpressureProbes.get(sessionKey);
+	if (!probes) {
+		probes = new Set();
+		backpressureProbes.set(sessionKey, probes);
+	}
+	probes.add(probe);
+	return () => {
+		const current = backpressureProbes.get(sessionKey);
+		if (!current) return;
+		current.delete(probe);
+		if (current.size === 0) backpressureProbes.delete(sessionKey);
+	};
+}
 let onPtyDiedCallback: ((taskId: string) => void) | null = null;
 let onBellCallback: ((taskId: string) => void) | null = null;
-let onIdleCallback: ((taskId: string) => void) | null = null;
 let onPaneExitedCallback: ((taskId: string, paneId: string) => void) | null = null;
 let onOsc52CopyCallback: ((payload: { taskId: string; text: string; len: number }) => void) | null = null;
 
@@ -238,10 +263,6 @@ export function setOnPtyDied(fn: (taskId: string) => void): void {
 
 export function setOnBell(fn: (taskId: string) => void): void {
 	onBellCallback = fn;
-}
-
-export function setOnIdle(fn: (taskId: string) => void): void {
-	onIdleCallback = fn;
 }
 
 export function setOnPaneExited(fn: (taskId: string, paneId: string) => void): void {
@@ -307,6 +328,7 @@ export function createSession(
 		proc: null,
 		native: null,
 		registryKey: taskId,
+		lastOutputAt: Date.now(),
 		nativeAttaching: false,
 		nativeRecovering: false,
 		nativeStream: null,
@@ -315,8 +337,6 @@ export function createSession(
 		tmuxSocket,
 		tmuxSessionName,
 		sessionType,
-		lastOutputTime: Date.now(),
-		idleNotified: false,
 		decoder: new TextDecoder("utf-8", { fatal: false }),
 		pendingData: "",
 		batchTimer: null,
@@ -339,8 +359,10 @@ export function createSession(
 /** Feed one chunk of PTY bytes through the same pipeline both backends share. */
 function ingestPtyOutput(session: PtySession, data: string | Uint8Array): void {
 	const str = typeof data === "string" ? data : session.decoder.decode(data, { stream: true });
-	session.lastOutputTime = Date.now();
-	session.idleNotified = false;
+	if (session.backend === "native") {
+		session.lastOutputAt = Date.now();
+		recordTaskActivity(session.taskId, session.lastOutputAt);
+	}
 	const cleaned = handleOsc52(str, session);
 	checkForBell(cleaned, session.taskId);
 	if (!cleaned) return;
@@ -473,6 +495,7 @@ export async function createNativeTaskSession(
 		proc: null,
 		native: null,
 		registryKey: taskId,
+		lastOutputAt: Date.now(),
 		nativeAttaching: false,
 		nativeRecovering: false,
 		nativeStream: new NativeBridgeJournal(),
@@ -481,8 +504,6 @@ export async function createNativeTaskSession(
 		tmuxSocket: "",
 		tmuxSessionName: "",
 		sessionType: "task",
-		lastOutputTime: Date.now(),
-		idleNotified: false,
 		decoder: new TextDecoder("utf-8", { fatal: false }),
 		pendingData: "",
 		batchTimer: null,
@@ -559,6 +580,7 @@ export async function reattachNativeTaskSession(taskId: string, projectId: strin
 		proc: null,
 		native: null,
 		registryKey: taskId,
+		lastOutputAt: Date.now(),
 		nativeAttaching: false,
 		nativeRecovering: false,
 		nativeStream: new NativeBridgeJournal(),
@@ -567,8 +589,6 @@ export async function reattachNativeTaskSession(taskId: string, projectId: strin
 		tmuxSocket: "",
 		tmuxSessionName: "",
 		sessionType: "task",
-		lastOutputTime: Date.now(),
-		idleNotified: false,
 		decoder: new TextDecoder("utf-8", { fatal: false }),
 		pendingData: "",
 		batchTimer: null,
@@ -649,6 +669,7 @@ export async function ensureNativePanePtySession(
 		proc: null,
 		native: null,
 		registryKey: key,
+		lastOutputAt: Date.now(),
 		nativeAttaching: false,
 		nativeRecovering: false,
 		nativeStream: new NativeBridgeJournal(),
@@ -657,8 +678,6 @@ export async function ensureNativePanePtySession(
 		tmuxSocket: "",
 		tmuxSessionName: "",
 		sessionType: "task",
-		lastOutputTime: Date.now(),
-		idleNotified: false,
 		decoder: new TextDecoder("utf-8", { fatal: false }),
 		pendingData: "",
 		batchTimer: null,
@@ -959,6 +978,13 @@ export function getActiveSessionIds(): Array<{ taskId: string; tmuxSocket: strin
 
 export function getSessionTmuxName(key: string): string {
 	return sessions.get(key)?.tmuxSessionName ?? computeTmuxSessionName(key, "task");
+}
+
+/** Detached native sessions have no observable output clock in this process. */
+export function getNativeTaskOutputTime(taskId: string, paneIds: string[]): number | null {
+	const native = [...sessions.values()].filter(session => session.taskId === taskId && session.backend === "native" && session.native && !session.nativeAttaching);
+	if (!paneIds.length || paneIds.some(id => !native.some(session => session.native?.paneId === id))) return null;
+	return native.length ? Math.max(...native.map(session => session.lastOutputAt)) : null;
 }
 
 export function getSessionType(key: string): PtySessionType | null {
@@ -1319,16 +1345,18 @@ function effectiveNativeRole(session: PtySession, ws: any): NativeStreamRole {
  * A plain Enter means he submitted his own line: the input box is his no longer, so the
  * held messages land right away and he watches them arrive instead of wondering where
  * they went. Anything else — including Shift+Enter, which is a newline he is still
- * writing — only pushes the hold back, so nothing is ever typed mid-word.
+ * writing — only pushes the hold back, so nothing is ever typed mid-word. Mouse and
+ * focus reports alone do neither: a click into the pane starts no draft.
  *
  * The bracketed-paste flag rides on the client, because a paste large enough to be
  * split across frames would otherwise have its content read as keypresses.
  */
 export function noteHumanTerminalInput(session: PtySession, ws: any, data: string): void {
+	recordTaskActivity(session.taskId);
 	const scan = scanHumanTerminalInput(data, ws.inBracketedPaste === true);
 	ws.inBracketedPaste = scan.inPaste;
 	if (scan.submitted) flushHeldAgentMessagesForTask(session.taskId);
-	else deferHeldAgentMessagesForTask(session.taskId);
+	else if (scan.typed) deferHeldAgentMessagesForTask(session.taskId);
 }
 
 /**
@@ -1867,15 +1895,59 @@ function settleNativeStream(session: PtySession): void {
 }
 
 /**
- * Enqueue PTY data for batched delivery to the WebSocket.
- * Instead of sending every chunk immediately (which for Claude Code means
- * thousands of tiny WS messages per second), we accumulate data and flush
- * at ~60fps.
+ * Bytes still queued in the slowest socket that carries this session's output.
+ *
+ * `session.clients` are all loopback sockets (the desktop renderer, or the
+ * remote proxy), so their own buffers stay near zero however slow the viewer is.
+ * The tunnel-facing socket lives in remote-access-server and reports itself
+ * through a probe — see registerBackpressureProbe.
+ */
+function bufferedBytesFor(session: PtySession): number {
+	let worst = 0;
+	for (const client of session.clients) {
+		const buffered = typeof client?.getBufferedAmount === "function" ? Number(client.getBufferedAmount()) : 0;
+		if (Number.isFinite(buffered) && buffered > worst) worst = buffered;
+	}
+	for (const probe of backpressureProbes.get(session.registryKey) ?? []) {
+		try {
+			const buffered = Number(probe());
+			if (Number.isFinite(buffered) && buffered > worst) worst = buffered;
+		} catch { /* probe owner is gone; close() will unregister it */ }
+	}
+	return worst;
+}
+
+/**
+ * Enqueue PTY data for delivery to the WebSocket.
+ *
+ * The chunk that OPENS a window goes out immediately, and everything that
+ * arrives while the window is open is coalesced into one trailing flush. That
+ * keeps the message rate an agent's output produces bounded (Claude Code would
+ * otherwise push thousands of tiny frames per second) without making a lone
+ * keystroke echo — the only chunk in its window — wait out the full 16 ms.
+ *
+ * While a viewer's socket is behind, the leading-edge send is skipped and the
+ * window widens instead: a backed-up socket is exactly what cannot absorb an
+ * immediate send. Nothing is ever dropped — the ANSI stream is stateful.
  */
 function enqueuePtyData(session: PtySession, data: string): void {
 	session.pendingData += data;
-	if (session.batchTimer) return;
-	session.batchTimer = setTimeout(() => flushPendingData(session), PTY_BATCH_INTERVAL_MS);
+	if (session.batchTimer) {
+		// A window is already open, so these bytes really are held until it closes.
+		noteQueued(session.registryKey, session.pendingData.length);
+		return;
+	}
+
+	const buffered = bufferedBytesFor(session);
+	if (!isBackedUp(buffered)) flushPendingData(session);
+	// What the flush LEFT: nothing on the happy path, everything while the socket is
+	// backed up — which is the backlog this gauge exists to show. Sampling before the
+	// flush instead froze it at the last chunk's size, so an idle session reported a
+	// permanent multi-KB queue.
+	noteQueued(session.registryKey, session.pendingData.length);
+	const windowMs = batchWindowMs(buffered, PTY_BATCH_INTERVAL_MS);
+	noteWindow(session.registryKey, buffered, windowMs);
+	session.batchTimer = setTimeout(() => flushPendingData(session), windowMs);
 }
 
 async function configureTmux(tmuxSessionName: string, socket: string): Promise<void> {
@@ -1900,7 +1972,7 @@ async function configureTmux(tmuxSessionName: string, socket: string): Promise<v
 	// || true prevents errors if the app isn't running (e.g. during shutdown).
 	try {
 		await tmux.setWindowHook(tmuxSessionName, "pane-exited",
-			`run-shell "curl -s 'http://localhost:${ptyWsPort}/pane-exited?session=${tmuxSessionName}&pane=#{hook_pane}' || true"`,
+			`run-shell "curl -s '${ptyHttpUrl(ptyWsPort, `/pane-exited?session=${tmuxSessionName}&pane=#{hook_pane}`)}' || true"`,
 			{ socket, bestEffort: true },
 		);
 	} catch (err) {
@@ -1925,23 +1997,23 @@ async function setupTiledLayout(session: PtySession): Promise<void> {
 			return;
 		}
 		// Create 3 more panes (4 total), then apply tiled layout for 2×2 grid.
-		// We always split the active pane — no pane-index arithmetic needed,
-		// so pane-base-index setting doesn't matter.
+		// Each split targets the previously created pane (a split never moves
+		// focus), so pane order matches creation order and pane-base-index is moot.
 		// -c sets the working directory — without it, new panes inherit the
 		// tmux server's start dir (e.g. /Applications/dev-3.0.app/Contents/MacOS/).
+		let splitTarget = s;
 		for (let i = 0; i < 3; i++) {
 			// A single failed split is ignored (as before) — the layout below
 			// still tiles whatever panes were created.
 			try {
-				await tmux.splitWindow({ target: s, orientation: "vertical", cwd: session.cwd, socket: sock });
+				const { paneId } = await tmux.splitWindow({ target: splitTarget, orientation: "vertical", printPaneId: true, cwd: session.cwd, socket: sock });
+				if (paneId) splitTarget = paneId;
 			} catch (err) {
 				if (!(err instanceof TmuxError)) throw err;
 			}
 		}
 		// tiled layout arranges 4 panes as a 2×2 grid automatically
 		await tmux.selectLayout(s, "tiled", { socket: sock, bestEffort: true });
-		// Return focus to pane 1 (base-index 1 in tmux config)
-		await tmux.selectPane(`${s}:1.1`, { socket: sock, bestEffort: true });
 		log.info("Tiled 2×2 layout created", { tmuxSession: s, sessionType: session.sessionType });
 	} catch (err) {
 		log.error("Failed to create tiled terminal layout", {
@@ -2149,25 +2221,6 @@ function spawnPty(session: PtySession, cols: number, rows: number): void {
 	}, 200);
 }
 
-// ── Idle detection ──────────────────────────────────────────────────
-// If a PTY session produces no output for IDLE_THRESHOLD_MS, fire the
-// idle callback once.  The flag resets as soon as new output arrives.
-const IDLE_THRESHOLD_MS = 15_000;
-const IDLE_CHECK_INTERVAL_MS = 5_000;
-
-setInterval(() => {
-	const now = Date.now();
-	for (const session of sessions.values()) {
-		if (!sessionShell(session)) continue;
-		if (session.idleNotified) continue;
-		if (now - session.lastOutputTime >= IDLE_THRESHOLD_MS) {
-			session.idleNotified = true;
-			log.info("Terminal idle detected", { taskId: shortId(session.taskId) });
-			onIdleCallback?.(session.taskId);
-		}
-	}
-}, IDLE_CHECK_INTERVAL_MS);
-
 /** Attempts and pause used to mint the generation token; a fresh server may not answer yet. */
 const SERVER_TOKEN_ATTEMPTS = 3;
 const SERVER_TOKEN_RETRY_MS = 150;
@@ -2202,18 +2255,17 @@ function findTaskIdByTmuxSession(tmuxSessionName: string): string | null {
 	return null;
 }
 
-export const PTY_SERVER_HOSTNAME = "127.0.0.1";
-
-function isLoopbackAddress(address: string | undefined): boolean {
-	return address === "127.0.0.1" || address === "::1" || address === "::ffff:127.0.0.1";
-}
+export const PTY_SERVER_HOSTNAME = PTY_SERVER_HOST;
 
 const ptyServer = Bun.serve({
-	hostname: PTY_SERVER_HOSTNAME,
+	hostname: PTY_SERVER_HOST,
 	port: 0,
 	fetch(req, server) {
 		try {
 			const url = new URL(req.url, "http://localhost");
+
+			// The bind is already loopback; this holds the line if that ever changes.
+			if (!isLoopbackAddress(server.requestIP(req)?.address)) return new Response("Forbidden", { status: 403 });
 
 			// Handle pane-exited notifications from tmux hook
 			if (url.pathname === "/pane-exited") {
@@ -2232,8 +2284,6 @@ const ptyServer = Bun.serve({
 			}
 
 			if (url.pathname.startsWith(SHARED_MEDIA_ROUTE)) {
-				// Loopback only: the server listens on every interface, the token is not the only guard.
-				if (!isLoopbackAddress(server.requestIP(req)?.address)) return new Response("Forbidden", { status: 403 });
 				// The desktop page is a different origin (views://); CORS lets its download fetch read the bytes.
 				return serveSharedMedia(req, url.pathname, { "Access-Control-Allow-Origin": "*" }).catch((err) => {
 					log.error("Shared media stream failed", { error: String(err) });
@@ -2242,17 +2292,23 @@ const ptyServer = Bun.serve({
 			}
 
 			if (url.pathname.startsWith(FILE_LINK_ROUTE)) {
-				// The desktop preview's audio/video: loopback only, media only (never a page on this origin).
-				if (!isLoopbackAddress(server.requestIP(req)?.address)) return new Response("Forbidden", { status: 403 });
+				// The desktop preview's audio/video: media only (never a page on this origin).
 				return serveFileLink(req, url, { mediaOnly: true });
 			}
 
-			log.debug("PTY server fetch", { url: req.url });
+			// A tunnel or local proxy makes any caller look like loopback, and a task id is
+			// no secret (PR footers carry it): the terminal itself needs this launch's token.
+			if (!hasPtyAccessToken(url)) {
+				log.warn("PTY upgrade refused: missing or wrong access token", { path: url.pathname });
+				return new Response("Unauthorized", { status: 401 });
+			}
+
+			log.debug("PTY server fetch", { session: url.searchParams.get("session")?.slice(0, 8) ?? "none" });
 			if (server.upgrade(req, { data: { url } } as any)) return;
 			return new Response("PTY WebSocket server", { status: 200 });
 		} catch (err) {
 			log.error("PTY server fetch handler error", {
-				url: req.url,
+				url: req.url.split("?")[0], // the query carries the access token
 				error: String(err),
 				stack: (err as Error)?.stack ?? "no stack",
 			});
@@ -2496,4 +2552,4 @@ const ptyServer = Bun.serve({
 });
 
 ptyWsPort = ptyServer.port ?? 0;
-log.info(`PTY WebSocket server running on ws://localhost:${ptyWsPort}`);
+log.info(`PTY WebSocket server running on ws://${PTY_SERVER_HOST}:${ptyWsPort}`);

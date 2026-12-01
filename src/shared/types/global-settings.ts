@@ -2,6 +2,7 @@ import type { ResourceLevels } from "./system-resources";
 import type { TerminalBackendIdentity } from "../terminal-backend-identity";
 import type { ShellFlavor } from "../posix-shell";
 import type { FavoriteAgentConfig } from "./coding-agents";
+import type { LogRetentionValue } from "../log-retention";
 
 // ---- External Apps ("Open in...") ----
 
@@ -75,6 +76,16 @@ export type AgentTrafficExperiment = "1" | "2";
 /** What an install with no recorded preference renders. */
 export const DEFAULT_AGENT_TRAFFIC_EXPERIMENT: AgentTrafficExperiment = "2";
 
+/** How the user rearranged the task header. Item ids are `taskHeader` registry ids. */
+export interface TaskHeaderUserLayout {
+	/** Per bar or group: the user's order of its items. Ids not listed keep their default place after these. */
+	order?: Record<string, string[]>;
+	/** Items the user moved to their bar's More menu. */
+	overflow?: string[];
+	/** Extension items the user brought out of More into the bar. */
+	pinned?: string[];
+}
+
 export interface GlobalSettings {
 	defaultAgentId: string;
 	defaultConfigId: string;
@@ -86,8 +97,11 @@ export interface GlobalSettings {
 	 */
 	taskSortOrder: "oldest-first" | "newest-first";
 	appearancePreset?: "default" | "cmux" | "clarity";
-	theme?: "dark" | "light" | "system";
+	theme?: "system" | "dark" | "light" | "beige" | "clarity" | "cmux";
 	resolvedTheme?: "dark" | "light";
+	/** Beige theme tone, each 0 … 1 (see shared/beige-palette.ts); drives the tmux palette. */
+	beigeDepth?: number;
+	beigeWarmth?: number;
 	/**
 	 * Retained only so older app versions sharing settings.json keep their stored
 	 * value. Current versions neither create nor read this field.
@@ -104,6 +118,8 @@ export interface GlobalSettings {
 	cloneBaseDirectory?: string;
 	/** Last position of the Add Project dialog's auto-configure switch. Absent = off. */
 	autoConfigureNewProjects?: boolean;
+	/** Last position of the Add Project dialog's "keep dev3 data in the project folder" switch. Absent = off. */
+	newProjectsStoreInProject?: boolean;
 	customBinaryPaths?: Record<string, string>; // requirementId → custom binary path
 	agentBinaryPaths?: Record<string, string>; // agentId → resolved binary path
 	/**
@@ -113,6 +129,13 @@ export interface GlobalSettings {
 	 * points wherever the user wants and is never second-guessed.
 	 */
 	agentCustomBinaryPaths?: Record<string, string>;
+	/**
+	 * agentId → the custom path the user chose in a build that enforces it. Only a
+	 * custom path equal to its entry here is strict (a broken one fails the launch);
+	 * one saved earlier, or rewritten by an older build, keeps the PATH fallback it
+	 * was saved under, with a warning. See decisions/2026/11/04/grandfather-stale-custom-agent-paths.md.
+	 */
+	strictAgentCustomBinaryPaths?: Record<string, string>;
 	/**
 	 * Beta: reorder right-to-left text (Hebrew, Arabic) for display in terminal
 	 * panes. Display-only — copied text keeps its logical order, while mouse
@@ -144,6 +167,12 @@ export interface GlobalSettings {
 	/** Original installation cohort; manual transitions are tracked by the host. */
 	simplifiedModeSource?: "fresh" | "existing";
 	/**
+	 * The user's own arrangement of the task header's bars (bible §5.1, §5.10): one
+	 * layout for every task. Hiding is not here: hidden items live in `hiddenControls`
+	 * with every other hideable control. Local only — never sent anywhere.
+	 */
+	taskHeaderLayout?: TaskHeaderUserLayout;
+	/**
 	 * Which agent-traffic presentation the surface renders: `"1"` is the 3D orbit
 	 * of planets, `"2"` the flat animated node graph. Absent means Experiment 2 —
 	 * the default for a fresh install and for anyone upgrading, because having
@@ -160,10 +189,11 @@ export interface GlobalSettings {
 	lowBatteryAnnounced?: boolean;
 	playSoundOnTaskComplete?: boolean;
 	/**
-	 * Chime when a task enters Your Review or User questions. Off unless an
-	 * explicit `true`: those moves happen at the end of every agent turn.
+	 * Chime when a task enters Has Questions / Your Review. Each is off unless an
+	 * explicit `true`; one never stored is seeded by the legacy `playSoundOnTaskNeedsYou`.
 	 */
-	playSoundOnTaskNeedsYou?: boolean;
+	playSoundOnTaskQuestions?: boolean;
+	playSoundOnTaskReview?: boolean;
 	externalApps?: ExternalApp[]; // user-configured apps for "Open in..." menus
 	tipsDisabled?: boolean;
 	/**
@@ -171,6 +201,13 @@ export interface GlobalSettings {
 	 * Disabled unless explicitly enabled.
 	 */
 	autoCleanupTaskHistory?: boolean;
+	/**
+	 * How long the agent message log and the notification log keep their days: a day
+	 * count or "forever". Absent = 30 days. Host-owned: written only by `setLogRetention`.
+	 */
+	logRetentionDays?: LogRetentionValue;
+	/** Inject the short agent protocol at launch instead of the full one. Off unless true; `DEV3_LEAN_PROTOCOL=1` also turns it on. */
+	leanAgentProtocol?: boolean;
 	/**
 	 * Set the first time the user opens help mode. Until then the header's `?`
 	 * rests highlighted on the main screens — help mode is the product's only
@@ -185,6 +222,8 @@ export interface GlobalSettings {
 	 */
 	completedTours?: string[];
 	taskOpenMode?: "split" | "fullscreen"; // how active tasks open when clicked
+	/** ⌘1–⌘9 address spaces and standalone projects in the dashboard's mixed order instead of projects. */
+	digitsFollowSpaces?: boolean;
 	/**
 	 * What Cmd/Ctrl+Click on a file path in terminal output does:
 	 * in-app preview modal (default), OS default app, or reveal in the file
@@ -207,6 +246,8 @@ export interface GlobalSettings {
 	artifactTemplate?: "off" | "custom";
 	/** The user's own starter folder for `"custom"`. Absent = `~/.dev3.0/artifact-template-custom`, seeded from the dev3 template. */
 	artifactTemplatePath?: string;
+	remoteConfirmTabClose?: boolean;
+	remoteAutoFullscreen?: boolean;
 	preventSleepWhileRunning?: boolean; // keep a sleep inhibitor running while the app is open
 	skipQuitDialog?: boolean; // suppress the "tmux keeps running" quit confirmation
 	/**
@@ -265,12 +306,20 @@ export interface GlobalSettings {
 	 * injection and the indicator.
 	 */
 	agentRateLimitTracking?: boolean;
+	/** Prefix dev3's Claude statusLine segment with the session's account label (email
+	 *  when it has none). Default off; needs `agentRateLimitTracking`, which injects the wrapper. */
+	statusLineShowAccount?: boolean;
 	/**
 	 * Harnesses whose default for new launches is "Auto" — the usage-balanced
 	 * router — instead of the registry's specific default account. The registry
 	 * `activeId` stays untouched so older builds keep a valid default.
 	 */
 	autoAccountDefault?: { claude?: true; codex?: true };
+	/**
+	 * Logins Auto never picks, in any project — e.g. a personal account kept out
+	 * of a work pool. Same keys as `Project.autoAccountExclusions`.
+	 */
+	autoAccountExclusions?: string[];
 	/**
 	 * Remembered state of the Watch toggle in the launch/create-variant modal.
 	 * When a task is launched, the toggle's on/off choice is persisted here and
@@ -279,6 +328,12 @@ export interface GlobalSettings {
 	watchByDefault?: boolean;
 	/** When false, merged branches show a notice instead of a completion prompt. */
 	suggestCompletingTasksAfterMerge?: boolean;
+	/**
+	 * How a merge or agent completion offer asks: a modal that waits for an
+	 * answer, or a bar on the task's terminal that blocks nothing. Undefined ⇒
+	 * {@link DEFAULT_COMPLETION_OFFER_STYLE}.
+	 */
+	completionOfferStyle?: CompletionOfferStyle;
 	/**
 	 * Minutes the agent-launch dialog waits before approving itself, so a
 	 * requesting agent is not blocked on a user who stepped away. `0` disables
@@ -289,6 +344,10 @@ export interface GlobalSettings {
 	agentLaunchAutoApproveMinutes?: number;
 	/** Where the CPU and disk readouts turn yellow / red. Sparse: absent keys use the defaults. */
 	resourceLevels?: Partial<ResourceLevels>;
+	/** Inactivity before a hibernation suggestion; absent or 0 disables it. */
+	autoHibernateMinutes?: number;
+	/** Confirmation delay for an explicitly enabled suggestion, in whole minutes. */
+	autoHibernateConfirmMinutes?: number;
 	/** Retired PR backlink preference, retained for N-2 on-disk readability. */
 	prOriginTaskLink?: boolean;
 	/**
@@ -411,6 +470,10 @@ export type ShortcutOverrides = Record<string, ShortcutOverride>;
 
 /** Behavior of Cmd/Ctrl+Click on a file path in terminal output. */
 export type TerminalPathOpenMode = "preview" | "system" | "reveal";
+
+export type CompletionOfferStyle = "dialog" | "inline";
+/** The dialog answers fastest, so a finished task's agent, worktree and memory go soonest. */
+export const DEFAULT_COMPLETION_OFFER_STYLE: CompletionOfferStyle = "dialog";
 
 /** A path candidate resolved against a task worktree / project directory. */
 export interface ResolvedTerminalPath {

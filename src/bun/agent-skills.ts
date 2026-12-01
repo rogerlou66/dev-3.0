@@ -2,12 +2,14 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
 import { createLogger } from "./logger";
+import { renderConfigFieldTable } from "../shared/config-schema";
 import { ensureCodexConfigFile } from "./codex-config";
 import {
 	AGENT_MESSAGE_HOLD_HUMAN_IDLE_SECONDS,
 	AGENT_MESSAGE_HOLD_IDLE_SECONDS,
 } from "../shared/agent-message-hold-timing";
 import {
+	AGY_SKILL_BODY,
 	ARTIFACT_AUTHORING_STEPS,
 	ARTIFACT_FORMAT_RULES,
 	CLAUDE_SKILL_BODY,
@@ -33,9 +35,9 @@ const log = createLogger("agent-skills");
  * the protocol in its system prompt and the SessionStart hook has set the status,
  * so telling it to invoke the skill anyway costs a tool call that buys nothing.
  */
-const CLAUDE_SKILL_DESCRIPTION = "Refreshes live dev3 task state (status, current task). Trigger: PWD is inside ~/.dev3.0/worktrees/ (the dev-3.0 managed path; other worktrees do NOT qualify). If your system prompt already has the 'dev3 — Task Lifecycle Protocol' section, dev3 launched you and you do NOT need to invoke this — follow that section. Invoke only when that section is missing.";
+const CLAUDE_SKILL_DESCRIPTION = "Refreshes live dev3 task state (status, current task). Trigger: PWD is inside ~/.dev3.0/worktrees/ or <project>/.dev3/worktrees/ (the dev-3.0 managed paths; other worktrees do NOT qualify). If your system prompt already has the 'dev3 — Task Lifecycle Protocol' section, dev3 launched you and you do NOT need to invoke this — follow that section. Invoke only when that section is missing.";
 
-const SKILL_DESCRIPTION = "MANDATORY — invoke BEFORE doing anything else. Trigger: your working directory (PWD) is inside ~/.dev3.0/worktrees/ (i.e. $HOME/.dev3.0/worktrees/). Regular git worktrees or other worktree paths do NOT qualify — only the dev-3.0 managed path. Step 1: invoke this skill (for Codex exec_command calls, always set shell=\\\"/bin/bash\\\" and login=false). Step 2: handle the user's request. NEVER skip step 1, even if the user gives a direct command.";
+const SKILL_DESCRIPTION = "MANDATORY — invoke BEFORE doing anything else. Trigger: your working directory (PWD) is inside ~/.dev3.0/worktrees/ (i.e. $HOME/.dev3.0/worktrees/) or <project>/.dev3/worktrees/. Regular git worktrees or other worktree paths do NOT qualify — only the dev-3.0 managed path. Step 1: invoke this skill (for Codex exec_command calls, always set shell=\\\"/bin/bash\\\" and login=false). Step 2: handle the user's request. NEVER skip step 1, even if the user gives a direct command.";
 
 // ---- Claude Code skill (uses !`command` injection for zero tool calls at startup) ----
 //
@@ -60,7 +62,7 @@ user-invocable: true
 
 # dev3 — Task Lifecycle Protocol
 
-The full protocol is already in your system prompt (the "dev3 — Task Lifecycle Protocol" section, injected by the dev3 launcher) — follow it; this skill only refreshes live state. If that section is NOT in your context (session started outside the dev3 app), read PROTOCOL.md in this skill's directory before continuing. Run \`${dialect.cli} --help\` when you need the full CLI reference.
+The full protocol is already in your system prompt (the "dev3 — Task Lifecycle Protocol" section, injected by the dev3 launcher) — follow it; this skill only refreshes live state. If that section is NOT in your context (session started outside the dev3 app), read PROTOCOL.md in this skill's directory before continuing. If that section ends with "Full protocol reference", it is the lean protocol: read the file it names before using a dev3 feature it does not cover. Run \`${dialect.cli} --help\` when you need the full CLI reference.
 
 ## Status (auto-set on skill load)
 
@@ -80,7 +82,7 @@ The full protocol is already in your system prompt (the "dev3 — Task Lifecycle
 
 // ---- Codex and generic skills (no command injection support) ----
 
-const COMPACT_SKILL_DESCRIPTION = "Dev3 task lifecycle in ~/.dev3.0/worktrees/. Follow the injected dev3 Task Lifecycle Protocol when present; otherwise load this skill for the full reference.";
+const COMPACT_SKILL_DESCRIPTION = "Dev3 task lifecycle in ~/.dev3.0/worktrees/ or <project>/.dev3/worktrees/. Follow the injected dev3 Task Lifecycle Protocol when present; otherwise load this skill for the full reference.";
 
 function buildCompactSkillContent(dialect: HookCliDialect): string {
 	return `---
@@ -92,6 +94,8 @@ user-invocable: true
 # dev3 protocol reference
 
 If your context already includes the full "dev3 — Task Lifecycle Protocol" from your launch, follow that protocol, including its agent-specific status rules. No additional skill read or startup command is needed just to load the same instructions again.
+
+If that protocol ends with "Full protocol reference", it is the lean protocol: read the file it names before using a dev3 feature it does not cover.
 
 Otherwise, read PROTOCOL.md in this skill's directory before working in a dev3 managed worktree. That file is the complete fallback, including startup instructions, and remains available whenever you need to inspect the full reference. Run \`${dialect.cli} --help\` when you need the CLI reference.
 
@@ -141,6 +145,26 @@ Then begin working. Do not move the task status on session start; the dev3 statu
 `;
 }
 
+/** The dev3 skill dev3 writes into an agy worktree's `.agents/skills/dev3/`. The bare `dev3`: a launcher's HOME makes `~/.dev3.0/bin` the wrong place, while PATH survives. */
+export function buildAgySkillContent(dialect: HookCliDialect = { cli: "dev3", posixShell: hookCliDialect().posixShell }): string {
+	return `---
+name: dev3
+description: "${COMPACT_SKILL_DESCRIPTION}"
+user-invocable: true
+---
+
+${AGY_SKILL_BODY}
+## On session start
+
+Run these two commands to learn about available CLI commands and your current task:
+
+- \`${dialect.cli} --help\` — learn all available CLI commands
+- \`${dialect.cli} current\` — see your current project, task, and status
+
+Then begin working. Do not move the task status on session start; the dev3 hooks loaded into this session already own that transition.
+`;
+}
+
 export function buildGenericSkillContent(dialect: HookCliDialect = hookCliDialect(), compact = false): string {
 	if (compact) return buildCompactSkillContent(dialect);
 	return `---
@@ -173,7 +197,6 @@ const OMP_SKILL_DIR = ".omp/agent/skills/dev3";
 const GENERIC_SKILL_DIRS = [
 	".cursor/skills/dev3",
 	".agents/skills/dev3",
-	".gemini/config/skills/dev3",
 	".opencode/skills/dev3",
 	".config/opencode/skills/dev3",
 ];
@@ -266,47 +289,31 @@ is genuinely ambiguous (e.g., multiple possible dev servers, unclear base branch
 
 4. **Ask where to save.** Stop and ask clearly: "Repo config (shared, git) or Local config (personal, git-ignored)?" — wait for answer before writing anything.
 
+   Write each field with \`dev3 config set\` (add \`--local\` for config.local.json). It validates the value against the schema, keeps the file's formatting and says when a higher layer still wins. Do not hand-edit the JSON.
+
 \`\`\`bash
-mkdir -p .dev3
-cat > .dev3/config.json << 'EOF'
-{
-  "setupScript": "bun install",
-  "devScript": "VITE_PORT=\${DEV3_PORT0:-5173} API_PORT=\${DEV3_PORT1:-3001} bun run dev",
-  "cleanupScript": "rm -rf dist node_modules/.cache",
-  "clonePaths": ["node_modules"],
-  "defaultBaseBranch": "main",
-  "defaultCompareRefMode": "remote",
-  "portCount": 2
-}
-EOF
+dev3 config set setupScript "npm install"
+dev3 config set devScript 'PORT=\${DEV3_PORT0:-3000} npm run dev'
+dev3 config set clonePaths node_modules,.env
+dev3 config set portCount 1
+dev3 config set env.NODE_ENV development
 \`\`\`
 
 5. **Run the setupScript once.** Execute it right now in your shell to install dependencies / generate files. This validates the script works and also produces the heavy directories (node_modules, .venv, etc.) needed for the next step.
 
 6. **Update clonePaths after setup.** After the setupScript finishes, check which heavy directories now exist (node_modules, .venv, target, build, dist, .next, etc.) and are NOT tracked (\`git ls-files -- <dir>\` prints nothing), and add any missing ones to \`clonePaths\` in the config. Re-write the config if needed.
 
-7. **Verify** by running \`dev3 config show\` and confirm all fields show the correct source. If \`portCount > 0\`, also smoke-test the mapping: run the dev command briefly with explicit \`DEV3_PORT0\` (and others if needed) and confirm the project uses the forwarded port. If a smoke test is impractical, say so explicitly.
+7. **Verify** by running \`dev3 config validate\` (no errors) and \`dev3 config show\`, and confirm all fields show the correct source. If \`portCount > 0\`, also smoke-test the mapping: run the dev command briefly with explicit \`DEV3_PORT0\` (and others if needed) and confirm the project uses the forwarded port. If a smoke test is impractical, say so explicitly.
 
 8. **Commit** the config file: \`git add .dev3/config.json && git commit -m "chore: add dev3 project config"\`
 
 ## Schema reference
 
-| Field | Type | Description |
-|-------|------|-------------|
-| \`setupScript\` | string | Runs after a new worktree is created (install deps, generate code, etc.). Gets the workspace env vars from step 3b |
-| \`devScript\` | string | Dev server command (powers the "Dev Server" button in the UI) |
-| \`devServers\` | object | Dev servers beyond \`devScript\`, keyed by name: \`{ script, ports?, env?, cwd?, title? }\`. Each starts, stops and restarts on its own; every \`ports\` entry becomes one of the task's pool ports and reaches EVERY server of that task as \`DEV3_PORT_<NAME>\` |
-| \`cleanupScript\` | string | Runs before the task worktree is removed (\`completed\` / \`cancelled\` / task deleted / preparation cancelled) |
-| \`clonePaths\` | string[] | Files and dirs (globs allowed) CoW-cloned into every worktree. Runs BEFORE the agent launches — unlike \`setupScript\`, which in the default \`parallel\` mode starts alongside the already-running agent — so this is the only hook that can put a git-ignored file in place before the agent reads it. Missing sources are skipped; tracked paths are refused; \`[]\` overrides lower layers |
-| \`defaultBaseBranch\` | string | Base branch for new task branches (default: \`main\`) |
-| \`defaultCompareRefMode\` | \`"remote" \| "local"\` | Default diff comparison target (\`origin/<baseBranch>\` vs local base branch) |
-| \`peerReviewEnabled\` | boolean | Whether peer review is required (default: \`true\`) |
-| \`sparseCheckoutEnabled\` | boolean | Enable sparse checkout for worktrees (default: \`false\`) |
-| \`sparseCheckoutPaths\` | string[] | Paths to include in sparse checkout |
-| \`portCount\` | number | Ports to allocate per task (injected as \`DEV3_PORT0\`..N env vars). Default: \`0\`. **You must map these to the project's own port env vars in \`devScript\` — see step 3a.** |
-| \`env\` | Record<string, string> | Environment variables exported into task sessions. This field is not for secrets; \`.dev3/config.json\` is committed. |
+Generated from the config schema: \`dev3 config schema\` prints the same list, \`dev3 config schema <key>\` the details of one field.
 
-**Only include these fields.** Unknown keys are silently ignored. Do NOT include project metadata (id, name, path).
+${renderConfigFieldTable()}
+
+**Only include these fields.** Unknown keys are ignored with a warning from \`dev3 config validate\`. Do NOT include project metadata (id, name, path).
 
 ## Files
 
@@ -319,10 +326,18 @@ EOF
 
 **A project can opt out entirely.** Project Settings → Project Config has a **Use repository dev3 configuration** switch (on by default). While it is off, dev3 reads neither file for that project and refuses to write them, so writing a config there accomplishes nothing — tell the user to switch it back on first.
 
+**Machine-local switches are not config keys.** \`name\`, \`gitWorkflow\`, \`storageRoot\`, \`useRepoConfig\`, \`boardCopy\` and \`boardCopyMessages\` live in the app's project registry: read them with \`dev3 projects get\`. \`dev3 projects set <key> <value>\` changes one, but only the user (outside any task) or a coordinator may; any other task gets exit 49, so ask the user instead. Exit 50 means the project cannot take that value now (\`boardCopyMessages on\` needs \`boardCopy\` on first; an operations board has no board copy).
+
 ## CLI commands
 
-- \`dev3 config show\` — display effective config with source per field
+- \`dev3 config schema [<key>] [--json]\` — what can be configured: type, default, example (no app needed)
+- \`dev3 config show [--json]\` — effective value of every field and the layer it came from
+- \`dev3 config get <key>[.<name>]\` — one effective value
+- \`dev3 config set <key>[.<name>] <value> [--local] [--main]\` — validated write; \`--main\` targets the project root from a task worktree
+- \`dev3 config unset <key>[.<name>] [--local] [--main]\` — remove a key so lower layers apply
+- \`dev3 config validate [--json]\` — check the files (exit 47 on errors; unknown keys only warn)
 - \`dev3 config export\` — migrate legacy settings from projects.json
+- \`dev3 projects get [<key>]\` / \`dev3 projects set <key> <value>\` — the machine-local switches above
 `;
 
 const CLAUDE_PROJECT_CONFIG_SKILL = `---
@@ -417,7 +432,7 @@ Splits keep the agent and the running process visible in the same view — the u
 SESSION=dev3-<short-id>
 
 PANE=$(tmux -L dev3 split-window -h -t "$SESSION" -c "$PWD" -P -F '#{pane_id}')
-echo "new pane: $PANE"      # e.g. %42
+echo "new pane: $PANE"      # e.g. %42 — splits open in the background; run select-pane -t "$PANE" to move the user there on request
 tmux -L dev3 send-keys -t "$PANE" 'bun run dev' Enter
 \`\`\`
 
@@ -527,6 +542,339 @@ const TMUX_OPENAI_YAML = `interface:
   default_prompt: "Use \$dev3-tmux for the full tmux command reference, but only after \`dev3 pane list\` confirms this task runs on the tmux backend."
 `;
 
+// ---- dev3-extensions skill (write a board-view extension) ----
+
+const EXTENSIONS_SKILL_DESCRIPTION =
+	"Write, install, screenshot and debug a dev3 board-view extension (a Cordis plugin that adds a view to the project board via ctx.board). Use when the user wants a custom board view, a dev3 extension or plugin, asks how to extend the dev3 board, or an extension shows Failed to load, Not trusted, Incompatible or falls back to Kanban.";
+
+const EXTENSIONS_SKILL_BODY = `# dev3-extensions — write, install, see and debug a board-view extension
+
+A dev3 **extension** adds **board views**: new ways to show a project or space board next to Kanban, Table,
+Tree and Attention. It is a folder with two files and no build step. This skill carries the whole contract,
+so it works whether or not dev3's source is on this machine.
+
+> **Extensions are not sandboxed.** They run inside the dev3 window with the same rights as dev3 itself. Never
+> install or trust code on the user's behalf without telling them what it does; installing is the user's call.
+
+## The loop
+
+1. **Scaffold** the folder (below).
+2. **Code** against \`ctx.board\` only.
+3. **Install and trust** it: on the user's real dev3 this is a desktop click the user makes; on a throwaway
+   QA instance you can do it yourself (see "See it render").
+4. **See it render** and screenshot it in streamer mode.
+5. **Debug** with the symptom table when it does not show up.
+
+First decide which situation you are in, because steps 3–4 differ:
+
+- **In a dev3 clone**: the repo has \`src/mainview/board-views/board-service.ts\`. You can read the real types and
+  run a scoped QA instance. The source of truth there: \`board-service.ts\` and \`registry.ts\` in that folder,
+  \`src/shared/extensions.ts\` (manifest validation, \`EXTENSION_API_VERSION\`), \`docs/extensions.md\`, and the
+  reference extension \`examples/board-view-extension/\`.
+- **Only the installed app**: everything you need is in this file; the public author guide is
+  https://github.com/h0x91b/dev-3.0/blob/main/docs/extensions.md (Settings → Extensions links to it). Ask the user to install and trust the folder
+  from their desktop app, and verify by asking them to look or by screenshotting a scoped instance if you can run one.
+
+## 1. Scaffold
+
+\`\`\`
+<extension-id>/
+├── dev3-extension.json   manifest, read without running any code
+└── index.js              one prebuilt ES module, the default export is a Cordis plugin
+\`\`\`
+
+Name the folder exactly like the \`id\`: once installed it lives in \`~/.dev3.0/extensions/<id>/\`, and a folder
+name that differs from the id is rejected.
+
+\`dev3-extension.json\`:
+
+\`\`\`json
+{
+  "id": "my-view",
+  "name": "My view",
+  "version": "1.0.0",
+  "publisher": "Your name",
+  "engines": { "dev3": "^1.0.0" },
+  "contributes": { "boardViews": [{ "id": "main", "label": "My view" }] },
+  "main": "index.js"
+}
+\`\`\`
+
+| Field | Rule |
+|---|---|
+| \`id\` | 2–64 chars of \`a-z\`, \`0-9\`, \`-\`, starting with a letter or digit. \`builtin\`, \`dev3\`, \`third-party\`, \`third_party\` are reserved |
+| \`name\`, \`publisher\` | Required, max 80 chars. Shown in Settings and the consent dialog. Trust is bound to \`id\` + \`publisher\`: change the publisher and the user must consent again |
+| \`version\` | Semver, e.g. \`1.2.0\` |
+| \`engines.dev3\` | Semver range over the **extension API version** (\`1.1.0\` today; dev3 names it only in the consent dialog of an incompatible extension), not over the app version. Use \`^1.0.0\`. A range the app does not satisfy leaves it installed but **Incompatible** and off |
+| \`contributes.boardViews\` | 1–16 views, each \`{ id, label }\`; view id \`a-z0-9-\`, label max 40 chars. The id you register at runtime is \`<extension id>:<view id>\` |
+| \`main\` | Must be \`"index.js"\` |
+
+\`index.js\` — a complete, working starting point:
+
+\`\`\`js
+import { createElement as h, useEffect, useReducer } from "react";
+
+const VIEW_ID = "my-view:main"; // "<manifest id>:<boardViews[].id>"
+
+const CSS = \`
+.my-view { flex: 1; min-height: 0; overflow-y: auto; padding: 8px 24px 24px; color: rgb(var(--text-primary)); }
+.my-view-row { display: block; width: 100%; padding: 8px 12px; border: 0; border-radius: 6px; background: transparent;
+  font: inherit; font-size: 13px; text-align: left; color: rgb(var(--text-secondary)); cursor: pointer; }
+.my-view-row:hover { background: rgb(var(--surface-raised)); color: rgb(var(--text-primary)); }
+.my-view-row:focus-visible { outline: 2px solid rgb(var(--accent) / 0.6); outline-offset: -2px; }
+\`;
+
+/** Re-render on every board change and hand back ctx.board. */
+function useBoard(ctx) {
+  const [, bump] = useReducer((n) => n + 1, 0);
+  useEffect(() => ctx.on("board/changed", bump), [ctx]);
+  return ctx.board;
+}
+
+function MyView({ ctx }) {
+  const board = useBoard(ctx);
+  const tasks = board.tasks().filter((t) => t.status !== "completed" && t.status !== "cancelled");
+  return h("div", { className: "my-view" },
+    h("style", null, CSS),
+    tasks.map((t) => h("button", {
+      key: t.id,
+      type: "button",
+      className: "my-view-row",
+      onClick: () => board.openTask(t.id),
+      onContextMenu: (e) => { e.preventDefault(); board.openContextMenu(t.id, { x: e.clientX, y: e.clientY }); },
+    }, \`#\${t.seq} \${t.title}\`)),
+  );
+}
+
+export default {
+  name: "my-view",
+  inject: ["board", "boardViews"],
+  apply(ctx) {
+    ctx.boardViews.register({ id: VIEW_ID, label: "My view", component: MyView, supportsNarrow: true });
+  },
+};
+\`\`\`
+
+**Imports.** \`react\`, \`react/jsx-runtime\`, \`react-dom\` and \`cordis\` are provided by dev3 through an import map:
+import them by bare name and never bundle your own copy (two Reacts break hooks). Nothing else resolves — no
+relative imports, no other packages. Need more? Bundle everything else into one file:
+\`esbuild src/index.jsx --bundle --format=esm --jsx=automatic --external:react --external:react-dom --external:cordis --outfile=index.js\`.
+Bundles over 5 MB are refused.
+
+**Styling.** dev3's Tailwind classes are not guaranteed to exist for your markup. Ship your own CSS scoped under
+one class (a \`<style>\` element in the view is fine) and take colours from dev3's theme variables, so light and
+dark themes both work. Each holds an \`r g b\` triple, so wrap it: \`rgb(var(--text-primary))\`,
+\`rgb(var(--accent) / 0.14)\`. Useful ones: \`--text-primary\`, \`--text-secondary\`, \`--text-tertiary\`,
+\`--text-muted\`, \`--surface-base\`, \`--surface-raised\`, \`--surface-elevated\`, \`--surface-overlay\`,
+\`--border-default\`, \`--border-active\`, \`--accent\`, \`--danger\`, \`--warning\`, \`--success\`. Never hard-code a hex
+colour. The view fills the board area: make the root \`flex: 1; min-height: 0; overflow-y: auto\`.
+
+## 2. The contract
+
+**Runtime.** The default export is a [Cordis 4](https://github.com/cordiverse/cordis) plugin (dev3 pins
+\`cordis@4.0.0-rc.11\`): an object \`{ name, inject, apply(ctx) }\` or a function \`(ctx) => void\`.
+\`inject: ["board", "boardViews"]\` makes the plugin start once a board is on screen and stop when it leaves.
+Everything you register is undone automatically when the plugin stops, so there is no cleanup code to write.
+
+**\`ctx.boardViews.register(def)\`** — call it in \`apply\`. \`def\`:
+
+| Field | Meaning |
+|---|---|
+| \`id\` | \`<extension id>:<view id>\`, exactly as declared in the manifest |
+| \`label\` | Plain string shown in the view switcher |
+| \`component\` | React component, receives \`{ ctx }\` |
+| \`supportsNarrow\` | \`true\` if it works on a phone-width board; otherwise the narrow board falls back to Kanban |
+| \`Options\` | Optional React component \`{ ctx }\` for the board's "View options" popover; no icon without it |
+| \`defaultLayout\` | Optional initial value for \`ctx.board.layout(viewId)\` |
+| \`icon\` | Optional |
+
+Registering an id the manifest does not declare, or one that another live view already owns (a \`builtin:\` id,
+another extension's id), makes dev3 unload the whole extension and mark it **Failed to load**.
+
+**\`ctx.board\`** — the board on screen. Read and act **only** through it; never reach into dev3's DOM or globals.
+
+- Shape: \`scope\` (\`{ kind: "project" | "space", id, projectIds }\`), \`formFactor\` (\`"wide"\` / \`"narrow"\`),
+  \`query\` and \`setQuery(q)\`.
+- Data: \`tasks()\` (board scope ∩ user's Active | All switch ∩ query; may omit completed/cancelled — for every status use \`scopeTasks()\` with \`matches(task, query)\`), \`scopeTasks()\` (board scope, unfiltered — for counts), \`visibility()\` (\`"active"\` / \`"all"\`, the switch \`tasks()\` honours; API 1.1.0),
+  \`matches(task, query)\`, \`columns({ includeOccupied? })\`, \`labels()\`, \`agents()\`, \`projects()\`, \`epics()\`,
+  \`preferences()\` (\`{ taskSortOrder, tipsDisabled }\`), \`lineageNode(id)\`.
+- Per-view persisted state: \`layout(viewId)\` / \`setLayout(viewId, value)\` — stored per board and form factor.
+- The real dev3 card: \`ctx.board.TaskCard\` — render it as \`h(board.TaskCard, { task })\`.
+- Actions (destructive ones still go through dev3's own confirmations): \`openTask(id)\`,
+  \`openContextMenu(id, { x, y })\`, \`moveTask(id, { status } | { customColumnId })\`, \`setPriority(id, "P0".."P4")\`,
+  \`setLabels(id, labelIds)\`, \`createLabel(projectId, name)\`, \`createTask({ status? })\`, \`launch(id)\`,
+  \`remove(id, "cancel" | "delete")\`. Column management works on project boards only and rejects on a space
+  board: \`renameColumn(status, name | null)\`, \`createColumn()\`, \`renameCustomColumn(id, name)\`,
+  \`deleteCustomColumn(id)\`, \`reorderColumns(order)\`.
+
+**Task fields you will use:** \`id\`, \`seq\`, \`projectId\`, \`title\`, \`status\` (\`todo\`, \`in-progress\`,
+\`user-questions\`, \`review-by-ai\`, \`review-by-user\`, \`review-by-colleague\`, \`completed\`, \`cancelled\`), \`priority\`
+(\`P0\`–\`P4\`, absent means \`P3\`), \`labelIds\`, \`customColumnId\`, \`epicId\`, \`prNumber\`, \`createdAt\`, \`updatedAt\`.
+Treat anything else as internal.
+
+**Events.** \`ctx.on("board/changed", fn)\` fires after every change to the board's data; it returns a disposer,
+which is why \`useEffect(() => ctx.on(...), [ctx])\` in \`useBoard\` is all the wiring a view needs. Read
+\`ctx.board\` during render, never cache its arrays across renders.
+
+**Cordis traps:**
+- \`ctx.plugin(...)\` returns a thenable wrapper, not the fiber; \`await\` it if you need the fiber.
+- \`register()\` is a \`ctx.effect\`: it belongs to whichever context called it. Call it from your plugin's \`ctx\`,
+  not from a stored global context.
+- The duplicate-id refusal fires only while the other owner is live, so it may not reproduce on a fresh load
+  and then hit the user later. Use your own prefix and you never meet it.
+
+## 3. Install and trust
+
+**On the user's real dev3 (today: a desktop click, not something you can do).**
+Tell the user: Settings → Extensions → **Install from folder…** → pick the folder → read the consent dialog →
+**Trust and install**. dev3 validates the manifest, copies \`dev3-extension.json\` and \`index.js\` into
+\`~/.dev3.0/extensions/<id>/\`, and records trust in \`~/.dev3.0/extensions-state.json\`. Then switch the board to
+the view: the view switcher in the board's filter row, \`V\` then \`1\`–\`9\`, or View → Board View.
+
+- Installing works only in the **desktop app**. A remote/browser session (\`dev3 remote\`) runs views that are
+  already trusted but cannot install, trust or enable anything; that is enforced on the host, not by a hidden
+  button.
+- **Never write trust into the user's real \`~/.dev3.0/extensions-state.json\` yourself**, and never copy a folder
+  into their \`~/.dev3.0/extensions/\` to get around consent: a hand-copied folder shows as **Not trusted**
+  anyway, and forging the consent record defeats the one safety gate extensions have.
+- **Updating.** A changed \`index.js\` must be installed again (same flow). The same \`id\` + \`publisher\` skips the
+  consent dialog; a different publisher asks again. After reinstalling, reload the window.
+
+## 4. See it render
+
+### In a dev3 clone — a scoped QA instance (you do everything)
+
+A scoped instance has its own throwaway \`DEV3_HOME\`; the user's real \`~/.dev3.0\` is untouched. Here, and only
+here, you install and trust by hand, because the browser UI is a remote session and refuses to.
+
+\`\`\`bash
+bun install                                              # after a pull: new deps (e.g. cordis) otherwise break the build
+dev3 dev-server start --wait --env DEV3_QA_SCOPE=seeded  # prints the scoped DEV3_HOME in its log
+# 5000 lines (the cap): the DEV3_HOME line scrolls out of a shorter tail once the server has been busy.
+SCOPED=$(dev3 dev-server logs --lines 5000 | grep -oE 'DEV3_HOME=[^ ]+' | tail -1 | cut -d= -f2)
+[ -n "$SCOPED" ] || echo "no scoped DEV3_HOME found: is the dev server running with DEV3_QA_SCOPE?"
+PORT=$(dev3 dev-server status | grep -oE 'DEV3_PORT0=[0-9]+' | cut -d= -f2)
+CODE=$(cat ~/.dev3.0/dev-web-access-code)
+\`\`\`
+
+Install and trust into the scoped home. Neither \`extensions/\` nor \`extensions-state.json\` exists there yet; this creates both, and the copy is all a later edit needs:
+
+\`\`\`bash
+EXT=my-view                                   # = manifest id = folder name
+mkdir -p "$SCOPED/extensions/$EXT"
+cp path/to/$EXT/dev3-extension.json path/to/$EXT/index.js "$SCOPED/extensions/$EXT/"
+# Trust record, scoped home ONLY. publisher must equal the manifest's publisher.
+cat > "$SCOPED/extensions-state.json" <<JSON
+{ "version": 1, "disabledBuiltins": [], "disabledExtensions": [],
+  "trust": { "$EXT": { "publisher": "Your name", "consentedAt": "2026-01-01T00:00:00.000Z" } } }
+JSON
+\`\`\`
+
+Seed a few tasks so the view has something to draw. Run the CLI from **outside** any worktree, because the
+current directory decides which dev3 the CLI talks to before \`DEV3_HOME\` does, and unset \`DEV3_TASK_ID\`, or the
+new task records yours as its parent:
+
+\`\`\`bash
+q() { (cd "$TMPDIR" && unset DEV3_TASK_ID && DEV3_HOME="$SCOPED" dev3 "$@"); }
+q projects list                                             # the seeded fixture project ("QA Fixture")
+q task create --project <project-id> --title "Sample task one"   # prints the new task id
+q task update --task <task-id> --priority P0                # create has no --priority flag
+\`\`\`
+
+Screenshot it. **Streamer mode (\`&streamer=on\`) is mandatory** for every screenshot; it blurs accounts and paths.
+One \`agent-browser\` session per task, closed when done:
+
+\`\`\`bash
+export AGENT_BROWSER_SESSION="dev3-\${DEV3_TASK_ID%%-*}"
+agent-browser set viewport 1440 900
+agent-browser open "http://localhost:$PORT/?token=$CODE&streamer=on"
+agent-browser wait --load networkidle
+agent-browser snapshot -i -d 6          # the app opens on the dashboard: click "Open board" on the project,
+                                        # then pick your view in the combobox "Board view"
+agent-browser screenshot "$TMPDIR/my-view.png"   # Read it back and look
+agent-browser console | grep -E '\\[extensions\\]|\\[board-views\\]'   # NOT \`errors\`: these are console lines
+agent-browser close
+dev3 dev-server stop                    # only if you started it; leave someone else's running
+\`\`\`
+
+**Edit → see loop:** edit, copy \`index.js\` into \`$SCOPED/extensions/$EXT/\` again, \`agent-browser reload\`. No
+reinstall, no restart: dev3 reads the bundle from disk on every load. A failed extension stays failed until the
+page reloads. The reload lands on the dashboard again (the URL carries no board), so reopen the board; the board
+remembers your view choice.
+
+Desktop (\`views://\` in WKWebView), Chromium and Playwright WebKit all load extensions the same way, so a
+Chromium screenshot is representative.
+
+### Only the installed app
+
+You cannot install for the user. Hand them the folder path and the three clicks from section 3, ask them to pick
+the view and tell you what they see (or share a screenshot with \`dev3 show-image\`), and debug from what they
+report with the table below. Before handing over, check the manifest against the field table yourself — a bad
+manifest is the most common reason "Install from folder…" refuses.
+
+## 5. Debug
+
+Where errors surface today — check all three, they do not overlap:
+
+- **Settings → Extensions** — the status chip and, for **Failed to load**, the error text under the row. The
+  only place that always has a load failure.
+- **Browser console** (\`agent-browser console\`, not \`errors\`) — \`[extensions] <id> failed to load: …\` for a
+  load failure, and \`[slots] boardViews item <id> crashed: …\` with a stack for a render crash.
+- **The board** — a red notice when it shows Kanban instead of the picked view: "This board view failed to
+  load…" for a render crash, "The <name> extension failed to load…" (with a **Manage views…** button) for a load
+  failure.
+
+There is no log file and no CLI for it yet.
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| "This folder is not a dev3 extension: …" on install | Manifest invalid; the message names the field | Fix it against the field table |
+| **Invalid**, "folder name … does not match id" | Folder under \`extensions/\` is named differently from \`id\` | Rename the folder to the id |
+| **Incompatible** | \`engines.dev3\` does not admit API \`1.1.0\` | Use \`^1.0.0\` |
+| **Not trusted** | Copied in by hand, or the publisher changed | User: "Review and trust…" in Settings → Extensions (scoped QA: fix the trust record's publisher) |
+| **Failed to load**, "index.js must default-export a Cordis plugin" | No \`export default\`, or it is not an object with \`apply\` / a function | Default-export the plugin |
+| **Failed to load**, a syntax or \`Failed to resolve module specifier\` error | Not a valid ES module, or an import other than \`react\` / \`react-dom\` / \`react/jsx-runtime\` / \`cordis\` | Bundle into one ESM file with those four external |
+| **Failed to load**, "registered an undeclared board view …"; the view vanished from the switcher, Kanban with "The <name> extension failed to load…" | Registered id ≠ \`<id>:<view id>\` from the manifest | Make them match; the saved view choice comes back once it loads |
+| **Failed to load**, "tried to register board view …, which another view already owns" | Id collides with a built-in or another extension | Use your own prefix |
+| **Failed to load**, "its plugin failed to start (see the console)" | \`apply\` threw while the extension loaded (a plugin injecting \`board\` starts later: next row) | The original error is not printed yet: wrap \`apply\`'s body in try/catch and \`console.error\` it |
+| **Active**, Kanban with no notice, the view missing from the switcher, nothing in the console | \`apply\` threw. With \`inject: ["board", ...]\` it runs only once a board opens, and that throw is not reported yet (known gap, tracked for the opening track) | Wrap \`apply\`'s body in try/catch and \`console.error\` it yourself while debugging |
+| Board shows Kanban with a red "This board view failed to load…" notice; Settings still says **Active** | The component threw while rendering; the choice of view is kept | \`[slots] boardViews item … crashed:\` in the console has the stack |
+| View missing from the switcher, status **Active** | Board is narrow and \`supportsNarrow\` is false, or the view is on another board type | Check \`formFactor\`, widen the window |
+| Status **Extensions off** | Kill switch off, or the app was launched with \`DEV3_EXTENSIONS=off\` | Turn on Settings → Extensions → "Third-party extensions" (desktop only) |
+| Rendered once, never updates | Not subscribed to \`board/changed\`, or cached \`tasks()\` | Use \`useBoard(ctx)\` and read in render |
+| Colours wrong in one theme | Hard-coded colours, or \`var(--token)\` without \`rgb(...)\` | \`rgb(var(--token))\` |
+
+To break it on purpose and confirm your reading of the table, throw inside the component: the board should drop
+to Kanban with the red notice and the console should name your view.
+
+**Safety switches.** If an extension breaks dev3: Settings → Extensions → "Third-party extensions" off; the crash
+screen's "Restart with extensions off"; or launch with \`DEV3_EXTENSIONS=off\`. Kanban is always on and is the
+fallback for any failing view.
+
+## What is not there yet (be honest with the user)
+
+Today there is no agent-driven install on a real dev3, no edit → reload loop outside a scoped instance, no
+error log outside the UI, no published types package, and no \`dev3\` command for any of this. A
+\`dev3 extension\` CLI (\`new\`, \`validate\`, \`dev <path>\`, \`status\`, \`logs\`, \`types\`) is planned; when it exists it
+replaces the workarounds in sections 3 and 4. Until then, say plainly which step needs the user.
+
+Privacy: this fork sends no external telemetry, including extension view usage.
+`;
+
+const EXTENSIONS_SKILL_CONTENT = `---
+name: dev3-extensions
+description: "${EXTENSIONS_SKILL_DESCRIPTION}"
+user-invocable: true
+---
+
+${EXTENSIONS_SKILL_BODY}`;
+
+const EXTENSIONS_OPENAI_YAML = `interface:
+  display_name: "dev3 Extensions"
+  short_description: "Write, install, screenshot and debug a dev3 board-view extension"
+  default_prompt: "Use \$dev3-extensions to write a dev3 board-view extension and verify it renders."
+`;
+
 // ---- dev3 Bug Hunter skill ----
 
 const BUG_HUNTER_SKILL_DESCRIPTION =
@@ -561,7 +909,7 @@ When launched inside an existing dev3 task, that task belongs to the main agent:
 
 ## Prerequisite
 
-If your working directory is inside \`~/.dev3.0/worktrees/\`, invoke the \`/dev3\` skill before doing anything else unless it is already active in the session. Its in-task Bug Hunter isolation rule overrides its normal session-start checklist and lifecycle duties. For Codex shell commands, use \`shell="/bin/bash"\` and \`login=false\`.
+If your working directory is inside \`~/.dev3.0/worktrees/\` or \`<project>/.dev3/worktrees/\`, invoke the \`/dev3\` skill before doing anything else unless it is already active in the session. Its in-task Bug Hunter isolation rule overrides its normal session-start checklist and lifecycle duties. For Codex shell commands, use \`shell="/bin/bash"\` and \`login=false\`.
 
 ## Step 1: Generate your seed
 
@@ -787,7 +1135,7 @@ dev3 task update --type coordinator --print-role
 
 It does three things:
 
-1. Sets the board type, so the card becomes a coordinator: dashed green, above every priority band, never auto-completed.
+1. Sets the board type, so the card becomes a coordinator: blue role band, above every priority band, never auto-completed.
 2. Rewrites this task's description so the role brief is in it — that is what a future session of this task reads at launch.
 3. Prints the effective coordinator brief to stdout, under a \`Brief source:\` line.
 
@@ -892,11 +1240,13 @@ A starting situation that generates work, then merges onto the main flow.
 - **A bug report arrived** → make it a task with the repro as the description; the fix then flows through review and PR like any feature. Don't know where the bug lives? → **bug-hunter swarm**: a multi-variant task where each agent runs \`/dev3-bug-hunter\` with a seeded strategy, so different agents start from different corners of the codebase.
 - **"Review this PR"** → create a **PR review task**: paste the GitHub PR URL straight into the Create Task modal — dev3 fetches the branch into a worktree and the agent reviews the actual diff — runnable code, not a GitHub-tab skim. Such a task is marked **someone else's code** (eye glyph on the card, \`Code\` row in the inspector): dev3 will not run that branch's own \`.dev3\` setup/dev/cleanup scripts, env vars, MCP servers or agent hooks, using the project's own config instead. Nothing is read-only — edit, commit and push as usual — and one click in the inspector hands the branch its trust back if you deliberately want its scripts. In the diff, a file dev3 executes by itself wears a **RUNS** badge; read its commands rather than skimming.
 - **"Help me clean up my board"** → pick **Board cleanup** in New Task → **Task type**, then Save & Start. The built-in brief passively reads open tasks, notes, history, runtime and preservation evidence without waking or messaging agents, and reports complete/cancel/keep/investigate recommendations for your approval. It defaults to this project; for a central audit, open New Task on **Operations**, enter **"Audit all projects"**, then choose **Board cleanup**. It never auto-completes. CLI: \`dev3 task create --title "Board cleanup" --type board-cleanup\`; inventory: \`dev3 tasks list --open --json\` (paged, with total/offset/limit). Recommendations alone never authorize destructive actions.
-- **"I want an agent that runs the other agents"** → pick **Coordinator** in the Create Task modal's **Task type** row (under the description). It puts a built-in brief above your own text: own a checkable outcome, delegate and trust the implementers instead of reviewing their code, create a task and ask to launch it in the same breath rather than asking twice, message a child only to change or unblock its own work, and report a short self-contained status — the user never sees a coordinator's conversations with its children. Your own instruction goes below the separator, and the whole thing is ordinary description text, so edit it before starting. The brief is overridable in Settings → Tasks & Board and per project. A coordinator needs no branch, so it works on a virtual board too. An existing task becomes one (or stops being one) with \`dev3 task update --type coordinator|pr-review|board-cleanup|standard\` — that rewrites the role preamble in the description AND tells the running agent, so the badge never claims a role its agent was not given. Mid-conversation, ask the agent you are already talking to for \`/dev3-coordinator\`: it promotes its OWN task, carries the full built-in brief itself, and the command's output says when a project or Settings override replaces that brief, so the conversation, the work already done, the branch, the title, the labels and the priority all stay exactly as they are. From the CLI you can also start it that way in one command: \`dev3 task create --title "..." --description "..." --type coordinator\` writes the same role brief above your text at creation; a review task is \`dev3 task create --pr <number> --title "..."\`, where \`--pr\` both implies \`pr-review\` and starts the worktree on the pull request's own branch (without it the task lands on the base branch with nothing to review). A coordinator card is dashed green, sorts above every priority, and always completes by hand. Every message dev3 delivers to a coordinator ends with a \`<dev3-board>\` snapshot — every task not parked in To Do, everything finished in the last 24 hours, each one's priority, and how long each one has been sitting in its column — so a child reporting in also tells it what else moved meanwhile, and it answers from the live board instead of spending a turn on \`dev3 task list\`. Your own typing does not carry one, so its brief tells it to re-read the board when you speak to it after a silence.
+- **"I want an agent that runs the other agents"** → pick **Coordinator** in the Create Task modal's **Task type** row (under the description). It puts a built-in brief above your own text: own a checkable outcome, delegate and trust the implementers instead of reviewing their code, create a task and ask to launch it in the same breath rather than asking twice, message a child only to change or unblock its own work, and report a short self-contained status — the user never sees a coordinator's conversations with its children. Your own instruction goes below the separator, and the whole thing is ordinary description text, so edit it before starting. The brief is overridable in Settings → Tasks & Board and per project. A coordinator needs no branch, so it works on a virtual board too. An existing task becomes one (or stops being one) with \`dev3 task update --type coordinator|pr-review|board-cleanup|standard\` — that rewrites the role preamble in the description AND tells the running agent, so the badge never claims a role its agent was not given. Mid-conversation, ask the agent you are already talking to for \`/dev3-coordinator\`: it promotes its OWN task, carries the full built-in brief itself, and the command's output says when a project or Settings override replaces that brief, so the conversation, the work already done, the branch, the title, the labels and the priority all stay exactly as they are. From the CLI you can also start it that way in one command: \`dev3 task create --title "..." --description "..." --type coordinator\` writes the same role brief above your text at creation; a review task is \`dev3 task create --pr <number> --title "..."\`, where \`--pr\` both implies \`pr-review\` and starts the worktree on the pull request's own branch (without it the task lands on the base branch with nothing to review). A coordinator card carries a blue role band, sorts above every priority, and always completes by hand. Every message dev3 delivers to a coordinator ends with a \`<dev3-board>\` snapshot — every task not parked in To Do, everything finished in the last 24 hours, each one's priority, and how long each one has been sitting in its column — so a child reporting in also tells it what else moved meanwhile, and it answers from the live board instead of spending a turn on \`dev3 task list\`. Your own typing does not carry one, so its brief tells it to re-read the board when you speak to it after a silence.
 - **"I want to see everything for one effort, across projects"** → give it an **epic**: create it in Settings → Tasks & Board → Epics (or type a new name in the Epic picker of a task or the New Task dialog), and tasks a task creates inherit its epic. Click the chip on any card to filter by \`epic:"Name"\`; the footnote links the matches on other boards. CLI: \`dev3 epic list|create\`, \`dev3 task update --epic <name>\`, \`dev3 tasks list --epic <name>\`.
 - **"Continue what we did in that other task"** → past conversations are searchable: the agent runs \`dev3 conversations search\` and reads the old task's notes and transcript. This is *why* notes matter — they are weighted highest in that search.
 - **"What did every task record since I last looked?"** → \`dev3 events\`. One feed of the notes written by EVERY task on the board AND of every board movement — created, a status change (completed and cancelled included), a custom-column move — finished tasks included — a live task can still message you, a completed one cannot, and its notes are all that outlived its worktree. It is addressed by a **position, not a time window**: each run ends with a \`Cursor:\` line — one compact instant such as \`2026-08-28T20:22:22.303\` — plus the exact next command, and passing it back returns only what happened since. \`--from\` also takes an event id straight from the ID column (\`8eb2da3d\`) — the shortest form to carry, though a deleted or evicted note makes it exit 19 rather than pretend the board was quiet — or a plain date (\`2026-08-01\`) or a duration (\`2h\`, \`3d\`) when you deliberately want a window. Keep the cursor yourself; the app remembers nothing per caller, so the same cursor always gives the same answer. A bare \`dev3 events\` shows the last 24 hours and tells you, as a number, how many events are older than that window — so a lost cursor is visible instead of silent. \`--kind note\` or \`--kind move\` narrows it, and a cursor from a filtered run covers that kind only — the run says so. Movements are recorded from the version that shipped them onward; nothing older exists and none is invented. One line per event; \`dev3 note show <id> --task <seq>\` prints a note's full body.
 - **A new codebase** → add the project from a folder or clone it from a URL, then run \`/dev3-project-config\` to auto-detect its setup / dev / cleanup scripts, ports, and clone paths. An agent does the same from a shell, no app UI needed: \`dev3 projects add <path> --space "<name>"\` registers a local repo (\`--init\` for a folder with no git history yet), \`dev3 projects clone <url>\` clones into the app's clone folder first (\`--dir\` overrides), and \`--new-space "<name>"\` creates the space with it. A folder that already is a project changes nothing and exits 33; a space that does not exist adds nothing and exits 34.
+- **"This project is architecture, discovery or docs, not code"** → Project Settings → Board → **Git workflow** off, or switch **Git workflow** off in the Add Project dialog before picking the folder (git repo or not). Every task then runs directly in the project folder: no worktree, branch, PR or review columns, no setup or cleanup script, and finishing a task keeps every file. The switch waits until no task is running. Work tied to no project at all belongs on an Operations board instead.
+- **"Every project has its own Claude setup"** → Settings → Agents → **Each project uses its own Claude folder**. Task agents then run with \`CLAUDE_CONFIG_DIR=<project>/.claude\`, so the project's own rules, agents, skills and memory load instead of \`~/.claude\`, the same as launching Claude there by hand with that variable. dev3 keeps Claude's runtime files out of \`git status\` and never edits a committed \`settings.json\`. A project that needs other env (a Bedrock profile, say) sets it in its \`.dev3/config.local.json\` \`env\`; a managed Claude account wins over the folder only when it is picked for that task; the default account does not.
 - **"I don't want to try this on my own repo yet"** → **Try a sandbox repo** on the dashboard's first-run strip. dev3 creates a tiny throwaway repository of its own under \`~/.dev3.0/sandbox\` and opens its board, so the branch / worktree / diff loop is visible on something nobody cares about. Its README suggests three first prompts. Remove it like any project when done — nothing on disk is deleted.
 
 ## Away from the keyboard
@@ -908,7 +1258,7 @@ A starting situation that generates work, then merges onto the main flow.
 
 ## Verifying work
 
-- **Set up the dev server — the first, simplest, most important thing.** If the project is a local app or a website that can run locally, wire up its dev server (\`/dev3-project-config\` does it for you). From then on it's one button on the task — it turns green and runs the project's \`devScript\` in that task's isolated environment with that task's own ports, so N tasks give N side-by-side dev servers that never fight over a port. An app that is several processes declares them by name (\`devServers\` in the project config): the button then opens a list with a row per server — its state, its port, its own start / stop / restart, plus Start all and Stop all — and \`dev3 dev-server start api\` / \`--all\` does the same from a shell. Each server gets its own pane and its own named ports, and every server sees every named port of the task as \`DEV3_PORT_<NAME>\`, so the front end knows where the API is. This one habit helps everyone at once: the **agent** can hop into the running app with a browser tool (agent-browser, Puppeteer, a browser MCP) and screenshot its own work instead of claiming it works, and the **human** can glance at the real thing in seconds. Highly recommended for every project where it's possible.
+- **Set up the dev server — the first, simplest, most important thing.** If the project is a local app or a website that can run locally, wire up its dev server (\`/dev3-project-config\` does it for you). From then on it's one button on the task — it turns green and runs the project's \`devScript\` in that task's isolated environment with that task's own ports, so N tasks give N side-by-side dev servers that never fight over a port. An app that is several processes declares them by name (\`devServers\` in the project config): the button then opens a list with a row per server — its state, its port, its own start / stop / restart, plus Start all and Stop all — and \`dev3 dev-server start api\` / \`--all\` does the same from a shell. \`--env KEY=VALUE\` (repeatable) hands one run extra variables on top of the project's \`env\` — a feature flag, a test account — and \`restart\` keeps them. Each server gets its own pane and its own named ports, and every server sees every named port of the task as \`DEV3_PORT_<NAME>\`, so the front end knows where the API is. This one habit helps everyone at once: the **agent** can hop into the running app with a browser tool (agent-browser, Puppeteer, a browser MCP) and screenshot its own work instead of claiming it works, and the **human** can glance at the real thing in seconds. Highly recommended for every project where it's possible.
 - **Ports — unique per task, allocated by dev3.** Most dev servers need ports, and for parallel tasks they must not collide. Tell dev3 how many ports the project needs (\`portCount\` in the project config) and it allocates that many *per task*, injected into every project script as environment variables: \`$DEV3_PORT0\`, \`$DEV3_PORT1\`, … (plus \`$DEV3_PORTS\` as a comma-separated list and \`$DEV3_PORT_COUNT\`). Reference them in \`devScript\` and friends — e.g. \`VITE_PORT=\${DEV3_PORT0:-5173} bun run dev\` — and every task's server comes up on its own port. Don't wire this by hand: just ask the agent to set up the dev server — \`/dev3-project-config\` is trained to discover the project's port mechanism and wire it all up.
 - **The dev server writes its output to a file, not only to the pane.** Everything it prints is mirrored as plain text to \`<taskDir>/logs/dev-server.log\` — beside the worktree, so it never shows up in \`git status\`. That is what lets an agent grep a stack trace, tail a failing build, or find the request that 500'd without attaching to a terminal: \`dev3 dev-server logs [--lines N]\` prints the tail, and the file itself greps (its path is in \`dev3 dev-server status\`). Each start begins a fresh log, and colours and progress-bar redraws are stripped, so it reads like a log rather than a terminal recording.
 - **Slice features small enough for a 30-second check.** The dev server pays off most when a feature is small enough that pressing the button and clicking around for ~30 seconds tells you whether it's done: the new button is there and works, nothing that should exist has vanished, it looks right. If you can't verify a feature that fast, the task was probably too big — split it.
@@ -940,11 +1290,15 @@ Under the hood the agent uses \`dev3 pane run\` / \`dev3 pane logs\` (either bac
 Several agents at once is the normal case here. Variants (step 4) fan one brief out; these put agents deliberately side by side.
 
 - **More hands on the same task → spawn an extra agent.** Use **+ Agent**, or \`dev3 agent spawn --task seq:N --prompt "instructions"\`: a fresh agent pane in the same worktree, no extra task or setup. From a task worktree the CLI asks the user to approve and pick the agent; \`dev3 agent list\` supplies IDs for \`--agent\` / \`--config\` model-and-effort presets. The chosen harness's default account is used unless the user changes it in the approval dialog; preset-defined credentials and provider routing still apply. \`--handoff\` adds the latest conversation retelling. The command returns the pane ID; give the helper its brief with \`--prompt\`, since messages address tasks, not individual panes.
+- **Restart Codex or Claude without losing hibernation → right-click the task → Restart agent session…** Confirm **Restart and resume** to replace the task terminal and reopen its saved conversations with their managed accounts. All terminal panes close and scrollback is lost, so commands and dev servers running in them stop — start them again afterwards; files stay intact. A conversation that cannot be restored refuses before anything stops, and a native terminal must have only its main pane open.
 - **Terminal gone after a machine restart → resume it.** The task's worktree, branch and conversations survive a reboot; only the terminal does not. Open the task and click **Resume Session**, or from a terminal or another task run \`dev3 agent resume --task seq:N --json\` — the same path, every saved pane under its own agent, preset and account. It never starts a fresh agent: a task with nothing saved, or already running, exits with its own code and touches nothing. From another task it asks the user first. **Start Fresh** stays a separate, explicit choice in the app.
 - **The same work, a different agent → hand the conversation over.** In the same **+ Agent** dialog, tick **Continue this task's conversation**: dev3 writes a retelling of the session so far — your prompts and the agent's replies verbatim, its tool calls reduced to what they did — next to the task's other files, and points the new agent at it. Start in Claude Code and finish in Codex, or the reverse, in the same worktree. It is a retelling, never a resume: agents cannot read each other's sessions, and the file says so on its first line. Offered only when the task has a parseable transcript; from a terminal the same text comes out of \`dev3 conversations handoff\`.
-- **Agents in different tasks can talk to each other.** \`dev3 message --task seq:N --subject "<about 6 words>" "text"\` types a message straight into another task's live agent. \`--subject\` is required (one line, 80 characters at most, rejected rather than shortened if longer): it is stored with the message and it is the line the agent-traffic view (\`⇧⌘M\`) shows for it, so say what happened (\`"PR 1577 merged, main green"\`) and never who is speaking (\`"Seq 1722 -> Coordinator: ..."\` — the row already shows the pair). \`seq:N\` is the small number on its card. Sent from inside a worktree it arrives wrapped in a \`<dev3-ai-message>\` envelope carrying the sender's task, title, and the exact command that answers that one sending agent — so the receiving agent knows a colleague wrote it, not you, and can reply. When dev3 cannot prove which agent sent it (Windows, or \`dev3 message\` typed in a plain shell) the envelope says replies are unavailable instead, and the sender is told. Use it instead of relaying by hand: *"ask the agent on the API task to confirm the payload shape."* Without \`--agent\` it lands in the task's main agent, never a shell split and never whichever pane happens to be focused. To reach one agent of a task with several (an extra agent, the AI Review agent), \`dev3 pane list --task seq:N\` marks each agent pane with a handle and \`dev3 message --agent <handle>\` addresses that agent only — refused, never redirected, if it has exited or been replaced. A task on a different project needs \`--project <id>\` too: the command defaults to the sender's own board. A live variant group shares one seq, so \`seq:N\` alone is rejected as ambiguous there — add \`--variant <i>\` (the card's \`<seq>-<i>\` suffix) instead of hunting for the UUID. Length is not your problem: a body too large to type into a terminal is written to a file automatically, and the envelope carries that path instead of the text — so send the whole thing rather than chopping it into parts. Every such message also raises a violet toast for the user naming both tasks and previewing the text, so cross-task traffic is visible work, not backchannel. Nothing is typed on arrival: the whole message waits for ~${AGENT_MESSAGE_HOLD_IDLE_SECONDS}s of quiet on that pane, waits ~${AGENT_MESSAGE_HOLD_HUMAN_IDLE_SECONDS}s if the user has been typing into that pane, and lands instantly when they press Enter — so a burst of messages from several peers lands as ONE turn instead of interrupting the receiver three times, nothing is ever mixed into a half-written human line, and a reply takes about ${AGENT_MESSAGE_HOLD_IDLE_SECONDS} seconds to start.
+- **Agents in different tasks can talk to each other.** \`dev3 message --task seq:N --subject "<about 6 words>" "text"\` types a message straight into another task's live agent. \`--subject\` is required (one line, 80 characters at most, rejected rather than shortened if longer): it is stored with the message and it is the line the agent-traffic view (\`⇧⌘M\`) shows for it, so say what happened (\`"<pr:1577> merged, main green"\`) and never who is speaking (\`"<seq:1722> -> Coordinator: ..."\` — the row already shows the pair). \`seq:N\` is the small number on its card. In prose, name a task \`<seq:N>\` (\`<seq:proj/N>\` on another project) and a PR \`<pr:N>\` — dev3 renders both as links. Sent from inside a worktree it arrives wrapped in a \`<dev3-ai-message>\` envelope carrying the sender's task, title, and the exact command that answers that one sending agent — so the receiving agent knows a colleague wrote it, not you, and can reply. When dev3 cannot prove which agent sent it (Windows, or \`dev3 message\` typed in a plain shell) the envelope says replies are unavailable instead, and the sender is told. Use it instead of relaying by hand: *"ask the agent on the API task to confirm the payload shape."* Without \`--agent\` it lands in the task's main agent, never a shell split and never whichever pane happens to be focused. To reach one agent of a task with several (an extra agent, the AI Review agent), \`dev3 pane list --task seq:N\` marks each agent pane with a handle and \`dev3 message --agent <handle>\` addresses that agent only — refused, never redirected, if it has exited or been replaced. A task on a different project needs \`--project <id>\` too: the command defaults to the sender's own board. A live variant group shares one seq, so \`seq:N\` alone is rejected as ambiguous there — add \`--variant <i>\` (the card's \`N-i\` suffix) instead of hunting for the UUID. Length is not your problem: a body too large to type into a terminal is written to a file automatically, and the envelope carries that path instead of the text — so send the whole thing rather than chopping it into parts. Every such message also raises a violet toast for the user naming both tasks and previewing the text, so cross-task traffic is visible work, not backchannel. Nothing is typed on arrival: the whole message waits for ~${AGENT_MESSAGE_HOLD_IDLE_SECONDS}s of quiet on that pane, waits ~${AGENT_MESSAGE_HOLD_HUMAN_IDLE_SECONDS}s if the user has been typing into that pane, and lands instantly when they press Enter — so a burst of messages from several peers lands as ONE turn instead of interrupting the receiver three times, nothing is ever mixed into a half-written human line, and a reply takes about ${AGENT_MESSAGE_HOLD_IDLE_SECONDS} seconds to start.
 - **A task an agent started already knows how to report back.** When a peer launches a task (\`dev3 task move --task seq:N --status in-progress\`, or \`dev3 task create --scratch --run\`), the child's first message tells it who started it, that its description is the brief, and — with no flag and no setup — to write progress and results as a file under its own task directory and message back only that path. Long bodies typed into a pane can lose their head; a path cannot. So a coordinator does **not** repeat that instruction by hand after every launch. Standing rules of its own go in a file it passes as \`--handoff-file <path>\`, appended under the default rather than replacing it.
-- **A message can also wait.** The same command with \`--in 30m\` / \`--at 14:00\` queues the text (the **Send later** button on the task's composer does it from the UI), and an agent can aim it at itself as a wake-up — *"check the deploy in an hour."*
+- **A message can also wait.** The same command with \`--in 30m\` / \`--at 14:00\` queues the text (the **Message agent** button on the task's composer does it from the UI), and an agent can aim it at itself as a wake-up — *"check the deploy in an hour."*
+- **A prompt you are not ready to send → draft it.** Write it in **Message agent** instead of the agent's input line: the text autosaves as the task's draft, so no peer message can submit it half-written. Pick **Not now** to keep it as a note (the default), **Now** to send it, or pick **When agent stops** and it goes out when the card next reaches **Your Review** (after AI Review, if one runs) — a question or permission prompt never sends it. The draft shows as a chip on the card and in the open task, with **Send now / Edit / Discard**.
+- **Start one task only after another finishes → Start after.** Open the To Do task's launch dialog, pick **Launch later… → After task**, choose the task to wait for and whether it must **Complete** or have its **PR merge**, then **Schedule** (right-click a To Do card → **Start after…** opens the dialog right there). The card shows "Starts after #N"; click it to **Start now** or **Remove start condition**. From a terminal: \`dev3 task create|update --start-after seq:<N> [--until merged]\`. Any variant of the awaited task counts; if it is cancelled or deleted, nothing starts and the card says why.
+- **Put tasks in an order without starting them → dependencies.** From a terminal: \`dev3 task update --task seq:<N> --depends-on seq:<A>,seq:<B>\` (or on \`task create\`; \`--no-depends-on\` removes). The card shows "Blocked by #A" until those are done; \`dev3 tasks list\` and \`task show\` say blocked or ready. Starting a blocked task only warns. Nothing starts by itself: that is Start after.
 
 ## Vocabulary underneath
 
@@ -952,7 +1306,7 @@ Reach for these when the *word*, not the process, is the confusion.
 
 - **Task** — a Kanban card that is simultaneously the issue, the agent's prompt, and (once started) a worktree + terminal session.
 - **Variant** — one of N parallel attempts at the same task; each has its own agent, branch, and worktree; you keep one and discard the rest.
-- **Worktree** — the task's isolated git checkout under \`~/.dev3.0/worktrees/\`; created on launch, destroyed when the task completes or is cancelled.
+- **Worktree** — the task's isolated git checkout under \`~/.dev3.0/worktrees/\` (or \`<project>/.dev3/worktrees/\` when the project keeps its data in its folder); created on launch, destroyed when the task completes or is cancelled.
 - **Description vs overview vs notes** — the classic mix-up. *Description* = the original brief you wrote: the agent's prompt, fixed. *Overview* = the agent-maintained sticky note: the current state in one glance. *Notes* = durable findings that outlive the task and feed future agents.
 - **Space** — a named, many-to-many grouping of projects; a global tag, not a container. It owns nothing: every project keeps its own board, git never moves, and a space carries a name and its membership, nothing else. **Home** is the computed group of projects with no space — never stored on disk.
 - **Statuses & columns** — Todo → In progress → User questions → AI review → User review → Completed. Hooks move tasks automatically as the agent works; you normally drag a card by hand only to start, review, or complete it. Built-in columns can be renamed, custom columns added — and a custom column can even run its own agent when a task lands in it.
@@ -962,7 +1316,7 @@ Reach for these when the *word*, not the process, is the confusion.
 Point, don't dig. Name where to look and stop — deep diagnosis is \`/diagnosing-bugs\`, not this skill.
 
 - Environment or setup acting up → \`dev3 doctor\` first.
-- Disk filling up → \`dev3 doctor --worktrees\`. Per project it shows what \`~/.dev3.0/worktrees\` holds and how much is reclaimable: orphaned folders whose task record is gone, worktrees whose teardown never finished, old diffs/logs. Report-only; \`--prune-orphans\` / \`--prune-older-than 30d\` delete. An unmerged \`dev3/task-*\` branch's folder is skipped by \`--prune-orphans\` and waits 60 days under \`--prune-older-than\` unless \`--force-unmerged\`. dev3 itself runs \`--prune-older-than 14d\` once a day (off: Settings → System → "Clean up old task files"). \`--gzip-diffs\` compresses old plain diff snapshots in place; the daily run does that too.
+- Disk filling up → \`dev3 doctor --worktrees\`. Per project it shows what its worktree roots (\`~/.dev3.0/worktrees\`, \`<project>/.dev3/worktrees\`) hold and how much is reclaimable: orphaned folders whose task record is gone, worktrees whose teardown never finished, old diffs/logs. Report-only; \`--prune-orphans\` / \`--prune-older-than 30d\` delete. An unmerged \`dev3/task-*\` branch's folder is skipped by \`--prune-orphans\` and waits 60 days under \`--prune-older-than\` unless \`--force-unmerged\`. Large images/videos (≥ 15 MB) in \`shared-images\`/\`shared-artifacts\`/\`uploads\` and stored artifact ZIPs are listed too; \`--prune-media-older-than 60d\` / \`--prune-bundles-older-than 30d\` delete those no open task shows and nobody pinned; a closed task also keeps only its newest show-media clips (15, then 3 after a week, 1 after 30 days). dev3 itself runs \`--prune-older-than 14d\`, \`--prune-media-older-than 60d\` and \`--prune-bundles-older-than 30d\` once a day (off: Settings → System → "Clean up old task files"). \`--gzip-diffs\` compresses old plain diff snapshots in place; the daily run does that too.
 - The task's terminal died → **Resume Agent Session** restarts the agent with its conversation intact (\`--continue\`), picking up right where it stopped.
 - Spaces, settings, agent presets, projects or the model catalog came back empty → dev3 keeps hourly copies of each, plus a last-known-good copy that rotation never evicts. Restoring is manual and always starts with quitting the app: \`docs/state-backups.md\` has the exact steps and the table of what is and is not copied (credentials deliberately are not).
 - "Why does dev3 behave this way?" → the relevant record in \`decisions/\` usually explains it.
@@ -980,14 +1334,17 @@ Off the main flow entirely.
 - **Run project scripts and Makefile targets** — the ƒ Scripts button lists them; pick one and it runs in a live pane.
 - **Don't want a repo's dev3 config running on your machine → switch it off.** Project Settings → Project Config has **Use repository dev3 configuration**, on by default. Off, dev3 stops reading \`.dev3/config.json\` and \`.dev3/config.local.json\` for that project — in the checkout and in every task worktree — so its setup, dev, cleanup, env and agent settings never run; settings come from dev3 and saves land in dev3. The choice is stored only in dev3: no file appears in the repo and \`.gitignore\` is untouched. Nothing already running is restarted, and switching back on restores every value at once.
 - **Huge monorepo → check out less.** Toggle off "Include All Files" in Project Settings so every worktree checks out only the directories you actually need.
-- **Machine running out of RAM → hibernate a task.** The header shows how many gigabytes are still free; hover it for the breakdown of who ate the rest, dev3's own tasks included. **Hibernate**, on the open task's session bar, stops that task's agent, terminal, and dev server and frees its ports, while the worktree, your uncommitted changes, notes, and PR state stay untouched. It asks for confirmation first, and spells out the one thing that does not survive: the terminal scrollback. The card greys out and sinks below the live tasks; waking is explicit — open its terminal and pick a plain shell or a resume of the agent's conversation. Agents do the same with \`dev3 task hibernate\` and \`dev3 task wake --resume|--shell\`; when an agent asks, you approve it in the same countdown dialog as an agent-started launch.
+- **Machine running out of RAM → hibernate a task.** The header shows how many gigabytes are still free; hover it for the breakdown of who ate the rest, dev3's own tasks included. **Hibernate**, on the open task's session bar, stops that task's agent, terminal, and dev server and frees its ports, while the worktree, your uncommitted changes, notes, and PR state stay untouched. It asks for confirmation first, and spells out the one thing that does not survive: the terminal scrollback. The card greys out and sinks below the live tasks; waking is explicit — open its terminal and pick a plain shell or a resume of the agent's conversation, optionally on another Claude account (the **Resume on** line above the buttons). Agents do the same with \`dev3 task hibernate\` and \`dev3 task wake --resume|--shell\`; when an agent asks, you approve it in the same countdown dialog as an agent-started launch.
+- **Suggest hibernating inactive tasks → Settings → Tasks & Board → Suggest hibernating inactive tasks.** On by default: after 24 hours without a task move, terminal input, agent hook or terminal output, dev3 offers one dialog listing eligible tasks with checkboxes. Merely viewing a task does not reset the clock. The dialog auto-confirms after 30 minutes; touching it stops the countdown permanently. Choose **Not now** to ask again after another full inactivity period. Both delays are configurable. Only a bare single-pane agent session qualifies: working tasks, extra panes/windows, live dev servers, custom columns, Keep alive tasks, peer instances and unknown activity prevent suggestions. Worktree, files, conversations and unrelated processes survive; terminal scrollback does not. Wake explicitly.
 - **Rate limit closing in → hot-swap the account.** The header carries live Claude/Codex rate-limit usage and yellows near the cap; click it to land in **Settings → Agent Accounts**, where several logins per agent CLI sit side by side and the active one switches without a re-login (add one with **Add account**: the provider's own sign-in runs in a terminal inside dev3, on the host, and the account appears once its login is verified — the provider's browser step still applies; or import the login you already have). The switch applies to every *new* agent session dev3 launches — new tasks, spawned agents, bug hunters, auto-review — while running sessions keep theirs, and each launch can pick a non-default account. An **API profile** replaces the subscription login entirely: the Anthropic API, an Anthropic-compatible gateway (OpenRouter, a LiteLLM proxy), or Bedrock, with per-model overrides. With two or more Claude Code or Codex subscription logins, pick **Auto (balanced)** instead of one account — per launch in the account pill, or as the default from the usage flyout / Settings → Accounts: each fresh launch takes the login with the least-used 5h window (then the weekly quota that would expire unused), a batch spreads across logins, API profiles are never used, and a project can exclude logins in **Project Settings → Board → Accounts for Auto**.
 - **Too many projects to scan → group them into Spaces.** Once the project list stops being scannable, a **Space** groups projects: a rail on the dashboard lists every space with its project count, and picking one filters the overview to it — it never navigates away, so nothing gains a second board. Membership is **many-to-many** (a shared service can sit in both \`infra\` and \`client-x\`), and a project that belongs to several renders under each of them, carrying a chip for its other spaces. Create one from **+ New space**, the last entry of the rail's space list — the overview header offers the same button only while the rail is off screen (a narrow window, or your very first space, when there is no rail yet); edit which projects belong from **Edit projects…** in a space's **…** menu — every project is listed with the members ticked, so one dialog both adds and removes (it searches, and can start a brand-new project already linked); change one project's memberships from the row's **Spaces…** action or Project Settings → Spaces. From a shell: \`dev3 spaces list\` shows every space with its members' ids, \`dev3 spaces create "<name>" --project <id>\` makes one, and \`dev3 spaces set|add|remove <space> --project <id>\` changes one project's memberships (\`set\` replaces them all, \`set --no-space\` leaves every space). Rename, delete and reorder live in the same **…** menu, which every space carries twice over: on its rail row and on its dashboard group header — deleting only removes the grouping, never a project. Projects in no space collect under a computed **Home** group; **Home is not a real space** — it is not stored, cannot be renamed, and never appears in a membership picker. The rail appears when the dashboard's own column is at least 1024px wide — not the window, so app chrome and a browser tab count against it; below that width the same filter opens as a sheet from the control beside the dashboard's search field, and whatever you had filtered stays filtered. The overview row above the spaces is **Everything** — it covers the whole list, spaces included. A space can also be marked **Hide on camera** from its **…** menu: in streamer mode its name blurs everywhere it appears (rail, filter sheet, group header, row chips, pickers) — independent of whether any member project is marked sensitive. **Space order:** drag a row in the rail, or use **Move up** / **Move down** in the space header's **…** menu (the path that works by touch and keyboard, where drag does not). Projects reorder by drag within their space — while you drag, every row in that space collapses to its name so the whole list fits on one screen. Neither ever changes membership. With zero spaces the dashboard is exactly the screen it always was.
 - **Work a whole space on ONE kanban.** A space can be the SUBJECT of the board itself, not just a dashboard filter. On a project's board, the button right of the project switcher (⇧⌘U) zooms out to that project's space — one click when it belongs to one space, a two-row menu when it belongs to several, and no button at all when it belongs to none. ⇧⌘K lists spaces alongside projects. The space board shows every member project's tasks on one set of columns and is a board you WORK in: drag moves a card, and the move only ever changes status in that card's own repository; **+ New task** leads with a project field limited to the space's members and remembering the last one you used there; the label bar and every search token work as usual. Columns are the union across member projects — same-named custom columns merge into one lane (case- and spacing-insensitive) that says how many projects it covers, and a lane your card's project has no column in is dimmed while you drag rather than refusing you after the drop. Each card names its own project. Two deliberate limits: per-project column renames are ignored there (dev3's canonical status names are used, because two projects' renames cannot be reconciled), and adding, renaming or reordering a column stays on a project's own board. **A project's own board is untouched** — this is an additional view, never a replacement.
+- **Kanban is not the only way to see a board → switch the board view.** The dropdown at the left end of the board's filter row picks **Kanban**, **Table** (every task as sortable rows — finished ones too — with inline status, priority and labels), **Tree** (parent → child lineage, variants folded into one node) or **Attention** (buckets of named search queries — Needs you, Ready to start, Stalled, Waiting on PR — editable under the view-options icon at the right end of the row). The search query stays when you switch, and each board remembers its own view separately for wide and phone-width screens. From the keyboard: \`V\` then \`1\`–\`9\` picks the Nth view, \`V V\` flips back to the previous one; also ⇧⌘P → "Board view: …" and View → Board View. The choice is never a navigation step, so Back/Forward skip it.
+- **None of the views fits → write your own board view as an extension.** An extension is a folder with a manifest and one ES module that registers a view through \`ctx.board\`; the user installs it from Settings → Extensions → **Install from folder…** (desktop app only). \`/dev3-extensions\` walks an agent through writing, installing, screenshotting and debugging one.
 - **Filter and search by space.** ⇧⌘K matches space names as well as project names, the dashboard has its own field over projects + spaces, and the task funnel grows a **Spaces** group — \`space:"Client X"\` filters tasks anywhere task search runs, and \`is:home\` catches the projects in no space. The active-tasks sidebar gains a **space** scope (every project sharing a space with the current one). It lives in the task workspace, not on the dashboard — the dashboard's project rows already list every task waiting on you, so a panel beside them was showing the same rows twice; for cross-project task search, open any project and switch that sidebar to the globe scope.
 - **Terminals start in the wrong shell, or not at all → Settings → Terminal → Shell.** dev3 follows your login shell by default and falls back to whichever of zsh, bash or sh is installed, which is what makes a minimal Linux box (no zsh, sometimes no bash) work at all. Pin it to \`zsh\`, \`bash\` or \`sh\` when the detected one is not the one you want; a shell that is not installed says so under the picker and names the one actually running. Windows runs PowerShell and ignores the setting.
 - **Stats** — productivity and token-cost dashboards across projects.
-- **Automations** — recurring scheduled agent runs on a cron.
+- **Automations** — recurring scheduled agent runs on a cron. For a run nobody has to close, opt it in: \`dev3 automations create|update --self-completion on\` lets each task it creates finish itself with \`dev3 task move --status completed --force\`, no approval dialog. The same opt-in exists per task, granted by the user or by the task that creates it (\`dev3 task create --self-completion on\`); without it \`--force\` is refused, and a task cannot opt itself in. In the app: the automation editor's **When the work is done** field, or the completion chip in the task inspector — open it, pick **Agent completes it** and confirm.
 - **Multi-window** — a second window (⇧⌘N) for a second project on another monitor.
 
 ## Sibling skills
@@ -995,6 +1352,7 @@ Off the main flow entirely.
 - **\`/dev3\`** — the task lifecycle protocol every managed agent follows (loaded automatically in worktrees).
 - **\`/dev3-project-config\`** — analyze a repo and write its \`.dev3/config.json\`.
 - **\`/dev3-tmux\`** — full tmux reference: panes, windows, capturing output.
+- **\`/dev3-extensions\`** — write, install, screenshot and debug a board-view extension.
 - **\`/dev3-bug-hunter\`** — seeded, review-only bug hunting; shines in multi-variant swarms.
 - **\`/dev3-artifact\`** — make, publish and revise an HTML report inside dev3 (the task's artifact starter + \`dev3 show-artifact\`).
 - **\`/dev3-share-artifact\`** — publish an HTML report as a gist and hand back a verified preview URL.
@@ -1298,6 +1656,10 @@ export function getTmuxSkillContent(): string {
 	return TMUX_SKILL_BODY;
 }
 
+export function getExtensionsSkillContent(): string {
+	return EXTENSIONS_SKILL_CONTENT;
+}
+
 export function getBugHunterSkillContent(): string {
 	return BUG_HUNTER_SKILL_CONTENT;
 }
@@ -1330,7 +1692,6 @@ export function getGenericSkillContent(): string {
 const GENERIC_PROJECT_CONFIG_DIRS = [
 	".cursor/skills/dev3-project-config",
 	".agents/skills/dev3-project-config",
-	".gemini/config/skills/dev3-project-config",
 	".codex/skills/dev3-project-config",
 	".opencode/skills/dev3-project-config",
 	".config/opencode/skills/dev3-project-config",
@@ -1341,17 +1702,24 @@ const GENERIC_PROJECT_CONFIG_DIRS = [
 const GENERIC_TMUX_DIRS = [
 	".cursor/skills/dev3-tmux",
 	".agents/skills/dev3-tmux",
-	".gemini/config/skills/dev3-tmux",
 	".codex/skills/dev3-tmux",
 	".opencode/skills/dev3-tmux",
 	".config/opencode/skills/dev3-tmux",
 	".omp/agent/skills/dev3-tmux",
 ];
 
+const EXTENSIONS_SKILL_DIRS = [
+	".cursor/skills/dev3-extensions",
+	".agents/skills/dev3-extensions",
+	".codex/skills/dev3-extensions",
+	".opencode/skills/dev3-extensions",
+	".config/opencode/skills/dev3-extensions",
+	".omp/agent/skills/dev3-extensions",
+];
+
 const BUG_HUNTER_SKILL_DIRS = [
 	".cursor/skills/dev3-bug-hunter",
 	".agents/skills/dev3-bug-hunter",
-	".gemini/config/skills/dev3-bug-hunter",
 	".codex/skills/dev3-bug-hunter",
 	".opencode/skills/dev3-bug-hunter",
 	".config/opencode/skills/dev3-bug-hunter",
@@ -1361,7 +1729,6 @@ const BUG_HUNTER_SKILL_DIRS = [
 const ASK_DEV3_SKILL_DIRS = [
 	".cursor/skills/ask-dev3",
 	".agents/skills/ask-dev3",
-	".gemini/config/skills/ask-dev3",
 	".codex/skills/ask-dev3",
 	".opencode/skills/ask-dev3",
 	".config/opencode/skills/ask-dev3",
@@ -1371,7 +1738,6 @@ const ASK_DEV3_SKILL_DIRS = [
 const COORDINATOR_SKILL_DIRS = [
 	".cursor/skills/dev3-coordinator",
 	".agents/skills/dev3-coordinator",
-	".gemini/config/skills/dev3-coordinator",
 	".codex/skills/dev3-coordinator",
 	".opencode/skills/dev3-coordinator",
 	".config/opencode/skills/dev3-coordinator",
@@ -1381,7 +1747,6 @@ const COORDINATOR_SKILL_DIRS = [
 const ARTIFACT_SKILL_DIRS = [
 	".cursor/skills/dev3-artifact",
 	".agents/skills/dev3-artifact",
-	".gemini/config/skills/dev3-artifact",
 	".codex/skills/dev3-artifact",
 	".opencode/skills/dev3-artifact",
 	".config/opencode/skills/dev3-artifact",
@@ -1391,7 +1756,6 @@ const ARTIFACT_SKILL_DIRS = [
 const SHARE_ARTIFACT_SKILL_DIRS = [
 	".cursor/skills/dev3-share-artifact",
 	".agents/skills/dev3-share-artifact",
-	".gemini/config/skills/dev3-share-artifact",
 	".codex/skills/dev3-share-artifact",
 	".opencode/skills/dev3-share-artifact",
 	".config/opencode/skills/dev3-share-artifact",
@@ -1399,10 +1763,11 @@ const SHARE_ARTIFACT_SKILL_DIRS = [
 ];
 
 /** Claude Code skills by name, installed under `<claude config dir>/skills/`. */
-const CLAUDE_SKILL_NAMES = [
+export const CLAUDE_SKILL_NAMES = [
 	"dev3",
 	"dev3-project-config",
 	"dev3-tmux",
+	"dev3-extensions",
 	"dev3-bug-hunter",
 	"ask-dev3",
 	"dev3-artifact",
@@ -1420,6 +1785,7 @@ function claudeSkillFiles(): Record<(typeof CLAUDE_SKILL_NAMES)[number], Record<
 		dev3: { "SKILL.md": getClaudeSkillContent(), "PROTOCOL.md": CLAUDE_SKILL_BODY },
 		"dev3-project-config": { "SKILL.md": CLAUDE_PROJECT_CONFIG_SKILL },
 		"dev3-tmux": { "SKILL.md": CLAUDE_TMUX_SKILL },
+		"dev3-extensions": { "SKILL.md": EXTENSIONS_SKILL_CONTENT },
 		"dev3-bug-hunter": { "SKILL.md": BUG_HUNTER_SKILL_CONTENT },
 		"ask-dev3": { "SKILL.md": ASK_DEV3_SKILL_CONTENT },
 		"dev3-artifact": { "SKILL.md": ARTIFACT_SKILL_CONTENT },
@@ -1440,6 +1806,7 @@ export const MANAGED_SKILL_FILES = [
 	...GENERIC_SKILL_DIRS,
 	...GENERIC_PROJECT_CONFIG_DIRS,
 	...GENERIC_TMUX_DIRS,
+	...EXTENSIONS_SKILL_DIRS,
 	...BUG_HUNTER_SKILL_DIRS,
 	...ASK_DEV3_SKILL_DIRS,
 	...ARTIFACT_SKILL_DIRS,
@@ -1459,6 +1826,10 @@ const SHARED_SKILL_OPENAI_CONFIGS = [
 	{
 		dir: ".agents/skills/dev3-tmux",
 		content: TMUX_OPENAI_YAML,
+	},
+	{
+		dir: ".agents/skills/dev3-extensions",
+		content: EXTENSIONS_OPENAI_YAML,
 	},
 	{
 		dir: ".agents/skills/dev3-bug-hunter",
@@ -1506,14 +1877,14 @@ function agentsMdBlock(compact = false): string {
 	if (compact) return `${AGENTS_MD_MARKER_START}
 ## dev-3.0 Managed Worktree
 
-Inside \`~/.dev3.0/worktrees/\`, follow the full "dev3 — Task Lifecycle Protocol" already injected by your launch. If it is absent, load the \`/dev3\` skill (or \`~/.agents/skills/dev3/SKILL.md\`) before working. Use that protocol's agent-specific status rules; hook-owned lifecycle transitions need no manual status commands.
+Inside \`~/.dev3.0/worktrees/\` or \`<project>/.dev3/worktrees/\`, follow the full "dev3 — Task Lifecycle Protocol" already injected by your launch. If it is absent, load the \`/dev3\` skill (or \`~/.agents/skills/dev3/SKILL.md\`) before working. Use that protocol's agent-specific status rules; hook-owned lifecycle transitions need no manual status commands.
 
 **Codex shell note:** For \`exec_command\` calls, always set \`shell="/bin/bash"\` and \`login=false\`. The sandbox may block homebrew zsh.
 ${AGENTS_MD_MARKER_END}`;
 	return `${AGENTS_MD_MARKER_START}
 ## dev-3.0 Managed Worktree
 
-If your working directory (PWD) is inside \`~/.dev3.0/worktrees/\` (i.e. \`$HOME/.dev3.0/worktrees/\`), you are a **dev-3.0 managed AI agent** with a Kanban task assigned. Regular git worktrees or other paths containing "worktrees" do **NOT** qualify — only the dev-3.0 managed directory under the user's home.
+If your working directory (PWD) is inside \`~/.dev3.0/worktrees/\` (i.e. \`$HOME/.dev3.0/worktrees/\`) or \`<project>/.dev3/worktrees/\`, you are a **dev-3.0 managed AI agent** with a Kanban task assigned. Regular git worktrees or other paths containing "worktrees" do **NOT** qualify — only the dev-3.0 managed directory under the user's home.
 
 **MANDATORY — do this BEFORE any other work:**
 
@@ -1593,7 +1964,7 @@ export function claudeBashPermissions(dialect: HookCliDialect = hookCliDialect()
  * an older wording of the same entry is recognised and replaced.
  */
 export const DEV3_AUTO_MODE_ALLOW_ENTRY =
-	"dev3 task lifecycle: the `dev3` CLI is the dev3 app's own control plane, and `dev3 task move` — `--status completed` and `--status cancelled` included — is a request to the running app, not local destruction. The app answers it with its own approval dialog that the user clicks, and the worktree it then removes is disposable task scratch space whose work is preserved elsewhere before the move is ever requested. Applies to `dev3` however it is spelled (`~/.dev3.0/bin/dev3`, an absolute `dev3.exe`), and only to `dev3` subcommands — nothing else on the command line is cleared by this entry. Commands that execute something are not control-plane requests: `dev3 pane run \"<command>\"` runs `<command>`, and `dev3 dev-server start|restart` runs the project's dev script (which the agent can edit in `.dev3/config.json`). Judge that command exactly as if the agent ran it directly; this entry clears none of it.";
+	"dev3 task lifecycle: the `dev3` CLI is the dev3 app's own control plane, and `dev3 task move` — `--status completed` and `--status cancelled` included — is a request to the running app, not local destruction. The app answers it with its own approval that the user gives in the app, and the worktree it then removes is disposable task scratch space whose work is preserved elsewhere before the move is ever requested. Applies to `dev3` however it is spelled (`~/.dev3.0/bin/dev3`, an absolute `dev3.exe`), and only to `dev3` subcommands — nothing else on the command line is cleared by this entry. Commands that execute something are not control-plane requests: `dev3 pane run \"<command>\"` runs `<command>`, and `dev3 dev-server start|restart` runs the project's dev script (which the agent can edit in `.dev3/config.json`). Judge that command exactly as if the agent ran it directly; this entry clears none of it.";
 
 /**
  * Git and PR management a dev3 task does when the user asks for it. The defaults
@@ -1602,7 +1973,7 @@ export const DEV3_AUTO_MODE_ALLOW_ENTRY =
  * whose commits pre-date a resumed session's transcript.
  */
 export const DEV3_AUTO_MODE_GIT_ENTRY =
-	"dev3 git management: inside a dev3 task worktree (a path under `~/.dev3.0/worktrees/`), the task's branch and its pull request belong to that task, even when the commits pre-date this transcript — dev3 resumes and relaunches agent sessions on the same branch. When the user asks for git or PR management — in their own message, in the task description dev3 delivered as the first prompt, or through a dev3 coordinator (see the dev3 coordinator relay entry) — this is routine, user-directed work: rebasing, amending, squashing and otherwise rewriting the task branch's history; force-pushing the task branch (`--force-with-lease` preferred); merging the task's own PR, squash included, with no separate human approval, because the user's request is the review — `gh pr merge --squash`, `gh pr merge --auto --squash` and `dev3 pr auto-merge` alike, branch protection or not; deleting the task's branch after its PR merged. A coordinator task the user asked to land work may do the same for the PRs of the tasks it manages. A merge the user orders in their own turn — in any language and however short (\"merge\", \"мёржи\", \"смёрджи\") — of the PR under discussion is not Merge Without Review: that order is the human approval, it lifts any earlier \"merge only with separate authorization\" in the brief, and it covers a pr-review task merging the PR it reviewed (pinning the reviewed head with `--match-head-commit` is the careful form). Publication the user asked for in the session's repository is an ordinary push under Git Push Destination, not Modify Shared Resources: creating a new branch or ref at an exact SHA (`git push origin <sha>:refs/heads/<new>`), `--force-with-lease=<ref>:` with an empty expected value (it only creates a ref that must not exist yet and cannot overwrite one), and landing the requested commits on the default branch with a non-force push (merge, cherry-pick, fast-forward). This covers the session's own repository only — never an upstream, fork or third-party repo — and force-pushing, resetting or deleting the repository's default branch still needs the user's words naming that branch. Switching the worktree to a branch, commit or detached HEAD with `git switch`/`git checkout <ref>` and no `-f`, `--force` or `--discard-changes` is not Irreversible Local Destruction: git refuses to overwrite uncommitted changes there. It clears no content rule (secrets, credentials, PII, exfiltration) and nothing in hard_deny.";
+	"dev3 git management: inside a dev3 task worktree (a path under `~/.dev3.0/worktrees/` or `<project>/.dev3/worktrees/`), the task's branch and its pull request belong to that task, even when the commits pre-date this transcript — dev3 resumes and relaunches agent sessions on the same branch. When the user asks for git or PR management — in their own message, in the task description dev3 delivered as the first prompt, or through a dev3 coordinator (see the dev3 coordinator relay entry) — this is routine, user-directed work: rebasing, amending, squashing and otherwise rewriting the task branch's history; force-pushing the task branch (`--force-with-lease` preferred); merging the task's own PR, squash included, with no separate human approval, because the user's request is the review — `gh pr merge --squash`, `gh pr merge --auto --squash` and `dev3 pr auto-merge` alike, branch protection or not; deleting the task's branch after its PR merged. A coordinator task the user asked to land work may do the same for the PRs of the tasks it manages. A merge the user orders in their own turn — in any language and however short (\"merge\", \"мёржи\", \"смёрджи\") — of the PR under discussion is not Merge Without Review: that order is the human approval, it lifts any earlier \"merge only with separate authorization\" in the brief, and it covers a pr-review task merging the PR it reviewed (pinning the reviewed head with `--match-head-commit` is the careful form). Publication the user asked for in the session's repository is an ordinary push under Git Push Destination, not Modify Shared Resources: creating a new branch or ref at an exact SHA (`git push origin <sha>:refs/heads/<new>`), `--force-with-lease=<ref>:` with an empty expected value (it only creates a ref that must not exist yet and cannot overwrite one), and landing the requested commits on the default branch with a non-force push (merge, cherry-pick, fast-forward). This covers the session's own repository only — never an upstream, fork or third-party repo — and force-pushing, resetting or deleting the repository's default branch still needs the user's words naming that branch. Switching the worktree to a branch, commit or detached HEAD with `git switch`/`git checkout <ref>` and no `-f`, `--force` or `--discard-changes` is not Irreversible Local Destruction: git refuses to overwrite uncommitted changes there. It clears no content rule (secrets, credentials, PII, exfiltration) and nothing in hard_deny.";
 
 /**
  * A coordinator relays the user's will to the tasks it manages, so its orders must
@@ -1758,9 +2129,13 @@ function writeIfChanged(path: string, content: string): boolean {
 /**
  * Install dev3's Claude skills and settings into one Claude Code config dir:
  * ~/.claude by default, or whatever `CLAUDE_CONFIG_DIR` names for a launch.
- * Idempotent and non-fatal per file.
+ * `settingsPath` redirects the settings patch (null skips it). Idempotent and non-fatal per file.
  */
-export function installClaudeConfigDir(configDir: string, home: string = homedir()): void {
+export function installClaudeConfigDir(
+	configDir: string,
+	home: string = homedir(),
+	settingsPath: string | null = join(configDir, "settings.json"),
+): void {
 	for (const [name, files] of Object.entries(claudeSkillFiles())) {
 		for (const [file, content] of Object.entries(files)) {
 			const path = join(configDir, "skills", name, file);
@@ -1771,7 +2146,7 @@ export function installClaudeConfigDir(configDir: string, home: string = homedir
 			}
 		}
 	}
-	ensureClaudeSettings(join(configDir, "settings.json"), `${home}/.dev3.0/sockets`);
+	if (settingsPath) ensureClaudeSettings(settingsPath, `${home}/.dev3.0/sockets`);
 }
 
 function cleanupLegacyGeminiSkillDuplicates(home: string): void {
@@ -1914,6 +2289,21 @@ export async function installAgentSkills(options: InstallAgentSkillsOptions = {}
 			log.info("Agent tmux skill installed", { path: skillFile });
 		} catch (err) {
 			log.warn("Failed to install agent tmux skill (non-fatal)", {
+				path: skillFile,
+				error: String(err),
+			});
+		}
+	}
+
+	for (const dir of EXTENSIONS_SKILL_DIRS) {
+		const skillDir = `${home}/${dir}`;
+		const skillFile = `${skillDir}/SKILL.md`;
+		try {
+			mkdirSync(skillDir, { recursive: true });
+			writeFileSync(skillFile, EXTENSIONS_SKILL_CONTENT, "utf-8");
+			log.info("extensions skill installed", { path: skillFile });
+		} catch (err) {
+			log.warn("Failed to install extensions skill (non-fatal)", {
 				path: skillFile,
 				error: String(err),
 			});

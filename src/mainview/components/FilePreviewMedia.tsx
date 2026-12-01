@@ -4,6 +4,7 @@ import { api } from "../rpc";
 import { errorText } from "../file-open-browser";
 import { formatBytes } from "../utils/formatBytes";
 import { fileLinkExt } from "../../shared/file-link-types";
+import { primeFirstFrame } from "../utils/video-first-frame";
 
 interface FilePreviewMediaProps {
 	path: string;
@@ -35,7 +36,7 @@ export function enginePlays(media: "audio" | "video", mime: string): boolean {
  */
 export default function FilePreviewMedia({ path, fileName, media, mime, size, expanded, onUnplayable }: FilePreviewMediaProps) {
 	const t = useT();
-	const [playback, setPlayback] = useState<Playback>({ phase: "loading" });
+	const [playback, setPlayback] = useState<Playback>(() => (enginePlays(media, mime) ? { phase: "loading" } : { phase: "unsupported" }));
 	const [noVideoTrack, setNoVideoTrack] = useState(false);
 	const elementRef = useRef<HTMLMediaElement | null>(null);
 	const src = playback.phase === "ready" ? playback.src : null;
@@ -111,7 +112,10 @@ export default function FilePreviewMedia({ path, fileName, media, mime, size, ex
 					ref={(node) => { elementRef.current = node; }}
 					playsInline
 					// A file whose video codec the engine lacks still loads and plays its sound track.
-					onLoadedMetadata={(event) => setNoVideoTrack(event.currentTarget.videoWidth === 0)}
+					onLoadedMetadata={(event) => {
+						setNoVideoTrack(event.currentTarget.videoWidth === 0);
+						primeFirstFrame(event.currentTarget);
+					}}
 					className={`block rounded bg-black ring-1 ring-fg/10 ${expanded ? "h-full w-full object-contain" : "max-w-full max-h-[70dvh]"}`}
 				/>
 			) : (

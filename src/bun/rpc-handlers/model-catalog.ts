@@ -6,7 +6,7 @@
  */
 
 import type { ModelCatalogView, ModelSidecarStatus } from "../../shared/types";
-import { sidecarProviderKey, validateCatalog, type ModelCatalog } from "../../shared/model-catalog";
+import { keepProviderRoutingLabels, providerDisplayName, sidecarProviderKey, validateCatalog, type ModelCatalog } from "../../shared/model-catalog";
 import { createLogger } from "../logger";
 import {
 	forgetProviderKeys,
@@ -16,6 +16,7 @@ import {
 	setProviderKey,
 } from "../model-catalog-store";
 import {
+	cancelScheduledRestart,
 	getModelSidecarStatus,
 	ensureModelSidecar,
 	listSidecarModels,
@@ -30,9 +31,12 @@ function toView(catalog: ModelCatalog, keys: Record<string, string>): ModelCatal
 		providers: catalog.providers.map((p) => ({
 			id: p.id,
 			kind: p.kind,
-			label: p.label,
+			label: providerDisplayName(p),
+			// Computed from the stored label, so a rename in the draft keeps the prefix shown.
+			wireKey: p.kind === "custom" ? sidecarProviderKey(p) : undefined,
 			baseUrl: p.baseUrl,
 			apiFormat: p.apiFormat,
+			usageSource: p.usageSource,
 			hasKey: Boolean(keys[p.id]),
 		})),
 		models: catalog.models.map((m) => ({ ...m })),
@@ -47,6 +51,7 @@ function fromView(view: ModelCatalogView): ModelCatalog {
 			label: p.label,
 			baseUrl: p.baseUrl,
 			apiFormat: p.apiFormat,
+			usageSource: p.usageSource,
 		})),
 		models: view.models.map((m) => ({ ...m })),
 	};
@@ -56,7 +61,7 @@ export async function modelCatalogSave(params: {
 	catalog: ModelCatalogView;
 	providerKeys?: Record<string, string>;
 }): Promise<ModelCatalogView> {
-	const catalog = fromView(params.catalog);
+	const catalog = keepProviderRoutingLabels(loadModelCatalog(), fromView(params.catalog));
 	// The settings table blocks every one of these before its Save button lights
 	// up, but the connect flow and the recommended-models prompt both write a
 	// catalog without ever seeing that table. A bad one reaches the generated
@@ -78,8 +83,11 @@ export async function modelCatalogSave(params: {
 	forgetProviderKeys(catalog.providers);
 
 	// The sidecar reads its config once at startup, so edits need a fresh process.
+	// A queued retry counts too: the save may be the fix it is waiting for.
 	const status = getModelSidecarStatus();
-	if (status.running || status.starting) {
+	if (status.restart && !status.starting && catalog.providers.length === 0) {
+		cancelScheduledRestart();
+	} else if (status.running || status.starting || status.restart) {
 		await restartModelSidecar().catch((err) => log.warn("Sidecar restart after save failed", { error: String(err) }));
 	}
 	return toView(catalog, loadProviderKeys());

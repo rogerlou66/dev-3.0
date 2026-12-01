@@ -15,8 +15,9 @@ vi.mock("../rpc", () => ({
 	},
 	api: {
 		request: {
-			getGlobalSettings: vi.fn(),
 			resolveTerminalPaths: vi.fn(),
+			getGlobalSettings: vi.fn(),
+			resolveTaskPrRef: vi.fn(),
 			openTerminalPath,
 		},
 	},
@@ -90,6 +91,29 @@ function previewed(): Promise<OpenFilePreviewDetail> {
 	});
 }
 
+describe("task and PR references", () => {
+	const resolveTaskPrRef = api.request.resolveTaskPrRef as unknown as ReturnType<typeof vi.fn>;
+
+	it("resolves a printed <seq:N> on the terminal's own project and opens the task", async () => {
+		resolveTaskPrRef.mockResolvedValueOnce({ kind: "task", taskId: "t-3", projectId: "proj-1", projectName: "p", seq: 3, title: "x", status: "in-progress" });
+		const opened = new Promise<unknown>((resolve) =>
+			window.addEventListener("rpc:openTaskNavigation", (e) => resolve((e as CustomEvent).detail), { once: true }));
+		await activateOsc8Uri("<seq:3>", { t, taskId: "task-1", projectId: "proj-1" });
+		expect(resolveTaskPrRef).toHaveBeenCalledWith({ ref: "<seq:3>", contextProjectId: "proj-1" });
+		expect(await opened).toEqual({ taskId: "t-3", projectId: "proj-1", archived: false });
+	});
+
+	it("routes an OSC 8 seq: target (a markdown autolink) in-app instead of window.open", async () => {
+		resolveTaskPrRef.mockResolvedValueOnce(null);
+		const open = vi.spyOn(window, "open").mockReturnValue(null);
+		await activateOsc8Uri("seq:4", { t, taskId: "task-1", projectId: "proj-1" });
+		expect(resolveTaskPrRef).toHaveBeenCalledWith({ ref: "seq:4", contextProjectId: "proj-1" });
+		expect(open).not.toHaveBeenCalled();
+		expect(toast.error).toHaveBeenCalledWith(expect.stringContaining("taskRef.notFound"), expect.anything());
+		open.mockRestore();
+	});
+});
+
 describe("activateOsc8Uri", () => {
 	beforeEach(() => {
 		vi.clearAllMocks();
@@ -127,6 +151,15 @@ describe("activateOsc8Uri", () => {
 		expect(open).toHaveBeenCalledWith("https://example.com/pr/1", "_blank", "noopener,noreferrer");
 		expect(resolveTerminalPaths).not.toHaveBeenCalled();
 		open.mockRestore();
+	});
+
+	it("does not hand retired dev3 protocol links to an external application", async () => {
+		const open = vi.spyOn(window, "open").mockReturnValue(null);
+		try {
+			await activateOsc8Uri("dev3://seq/3", { t, taskId: "task-1", projectId: "proj-1" });
+			expect(open).not.toHaveBeenCalled();
+			expect(api.request.resolveTaskPrRef).not.toHaveBeenCalled();
+		} finally { open.mockRestore(); }
 	});
 
 	it("reports a failed resolve instead of throwing into the click handler", async () => {

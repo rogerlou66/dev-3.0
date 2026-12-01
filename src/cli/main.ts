@@ -20,7 +20,7 @@ import { handleBoard } from "./commands/board";
 import { handleAutomations } from "./commands/automations";
 import { handleInstallHooks } from "./commands/install-hooks";
 import { handleInstallSkills } from "./commands/install-skills";
-import { handleConfig } from "./commands/config";
+import { OFFLINE_CONFIG_SUBCOMMANDS, handleConfig } from "./commands/config";
 import { handleDevServer } from "./commands/dev-server";
 import { handleRemote } from "./commands/remote";
 import { LOCAL_HELP, expandLocalAlias, localHostError } from "./commands/local";
@@ -44,14 +44,20 @@ import { handleShowArtifact } from "./commands/show-artifact";
 import { handleLive } from "./commands/live";
 import { handleArtifactTemplate } from "./commands/artifact-template";
 import { handleInlineHtml } from "./commands/inline-html";
+import { handleAgyStatusLine } from "./commands/agy-statusline";
 import { handleStatusLine } from "./commands/statusline";
+import { handleAgyHook } from "./commands/agy-hook";
 import { handleCodexHook } from "./commands/codex-hook";
 import { handleCopilotHook } from "./commands/copilot-hook";
-import { handleAntigravityHook } from "./commands/antigravity-hook";
 import { handleCursorUsage } from "./commands/cursor-usage";
 import { handleExtensionHook } from "./commands/extension-hook";
 import { handleClaudePrompt } from "./commands/claude-prompt";
+import { handleClaudePreTool } from "./commands/claude-pre-tool";
+import { handleClaudePostTool } from "./commands/claude-post-tool";
+import { handleClaudePermission } from "./commands/claude-permission";
+import { handleClaudePostToolFailed } from "./commands/claude-post-tool-failed";
 import { handleClaudeTurnEnded } from "./commands/claude-turn-ended";
+import { handleClaudeClaim } from "./commands/claude-claim";
 import { handleClaudeSessionStart, handleNoteRecent } from "./commands/recent-notes";
 import { handleAgentExitedHook } from "./commands/agent-exited";
 import { handleClaudeStopFailure } from "./commands/claude-stop-failure";
@@ -80,8 +86,8 @@ Commands:
   dev3 task terminal-backend [--task <id>] [--to tmux|native]  Inspect/switch this task's terminal backend
   dev3 task hibernate [<id>|--task <id>] [--json]  Park a task: stop agent, terminal, dev server; keep the worktree
   dev3 task wake [<id>|--task <id>] --resume|--shell [--json]  Wake a hibernated task (resume the agent, or a plain shell)
-  dev3 task update [--task <id>] --title "..." [--description "..." | --description -] [--manual-completion on|off] [--type coordinator|pr-review|board-cleanup|standard] [--epic <name|id> | --no-epic]  Update task fields
-  dev3 task create --title "..." [--description "..." | --description -] [--pr <n> | --branch <ref>] [--type coordinator|pr-review|board-cleanup|standard] [--epic <name|id> | --no-epic]  Create a new task (To Do)
+  dev3 task update [--task <id>] --title "..." [--description "..." | --description -] [--manual-completion on|off] [--type coordinator|pr-review|board-cleanup|standard] [--epic <name|id> | --no-epic] [--depends-on <id>[,<id>...]] [--no-depends-on [<id>...]] [--start-after <id> [--until completed|merged] | --no-start-after]  Update task fields
+  dev3 task create --title "..." [--description "..." | --description -] [--pr <n> | --branch <ref>] [--type coordinator|pr-review|board-cleanup|standard] [--epic <name|id> | --no-epic] [--depends-on <id>[,<id>...]] [--start-after <id> [--until completed|merged]]  Create a new task (To Do)
   dev3 integration <command>          Local JSON task integration (see integration --help)
                                          (--pr <n> starts the worktree on that pull request's branch and implies --type pr-review)
   dev3 note add "..." [--content "..."] [--task <id>] [--source user]  Add note to a task
@@ -154,13 +160,18 @@ Commands:
   dev3 pane logs <run-id> [--lines <N>]  That run's outcome (running / exit code) + the tail of what it printed
   dev3 pane close <run-id>               Close the run's pane (kills the command)
   dev3 ui state [--json]                 Show focused task/project, foreground, user idle time + the worktree's tmux layout (ASCII pane map)
-  dev3 pr create --title "..." [--description "..."] [--base <branch>] [--draft] [--auto-merge[=squash|merge|rebase]]
+  dev3 pr create --title "..." [--description "..."] [--base <branch>] [--draft] [--assignee <login>] [--auto-merge[=squash|merge|rebase]]
                                          Push this branch and open a pull request for it via gh
                                          (needs an authenticated gh — exits 23 before pushing if not)
   dev3 pr auto-merge [<number|url>] [--strategy squash|merge|rebase] [--off]
                                          Set (or clear) auto-merge on an existing pull request —
                                          defaults to the one for the branch checked out here
-  dev3 config show                       Show effective project settings (merged)
+  dev3 config show [--json]              Effective project settings, each with the layer it came from
+  dev3 config get <key>[.<name>] [--json]  One effective value
+  dev3 config set <key>[.<name>] <value> [--local] [--main]  Validated write to .dev3/config.json (--local: config.local.json)
+  dev3 config unset <key>[.<name>] [--local] [--main]  Remove a key from that file
+  dev3 config validate [--file <path>] [--json]  Check the .dev3 config files against the schema (exit 47 on errors; no app needed)
+  dev3 config schema [<key>] [--json]    Every configurable field: type, default, example (--json: JSON Schema; no app needed)
   dev3 config export                     Export settings to .dev3/config.json
   dev3 doctor [--json]                   Check install health (app bundle, tmux shim, brew state); works without the app running
   dev3 doctor --processes [--json]       Which task owns each native terminal host/shell (seq, pane, role, pid, liveness)
@@ -171,6 +182,8 @@ Commands:
                                          Register a local git repo as a project, optionally in spaces (exit 33 if already registered)
   dev3 projects clone <git-url> [--dir <parent>] [--name "..."] [--space ...] [--new-space ...] [--no-space] [--json]
                                          Clone a repo into the app's clone folder (or --dir) and register it
+  dev3 projects get [<key>] [--project <id>] [--json]  Machine-local Project Settings switches (gitWorkflow, storageRoot, ...)
+  dev3 projects set <key> <value> [--project <id>]  Change one (user or coordinator only; exit 49 otherwise)
   dev3 spaces list [--json]             List spaces with their projects and ids
   dev3 spaces create "name" [--project <id>]...  Create a space (never empty: defaults to the current project)
   dev3 spaces set|add|remove <space>... [--project <id>]  Change a project's spaces (set REPLACES; set --no-space = none)
@@ -293,16 +306,36 @@ async function main(): Promise<void> {
 	if (command === "install-hooks") {
 		return await handleInstallHooks({ removeCursor: args.flags["remove-cursor"] === "true" });
 	}
+	if (command === "statusline" && subcommand === "agy") {
+		// Internal: Antigravity's statusLine (see commands/agy-statusline.ts). Prints
+		// nothing and always exits 0, so it can never disturb agy's own status line.
+		return await handleAgyStatusLine(
+			await Bun.stdin.text(),
+			{ noLimits: args.flags["no-limits"] === "true" },
+			socketPath || context?.socketPath || null,
+			context,
+		);
+	}
 	if (command === "statusline") {
 		// Internal: Claude Code statusLine wrapper (see commands/statusline.ts).
 		// Reads stdin, dumps rate limits, delegates to the user's original
 		// statusLine. Must work without the app running.
-		return await handleStatusLine();
+		return await handleStatusLine({ account: args.flags.account === "true" });
 	}
 	if (command === "hook" && subcommand === "codex") {
 		// Internal lifecycle adapter. It intentionally remains successful when
 		// the app is offline so a status-sync failure can never block Codex.
 		return await handleCodexHook(
+			await Bun.stdin.text(),
+			socketPath || context?.socketPath || null,
+			context,
+		);
+	}
+	if (command === "hook" && subcommand === "agy") {
+		// Internal lifecycle adapter. Answers SessionStart with the dev3 protocol and
+		// stays successful whatever happens, so agy is never blocked.
+		return await handleAgyHook(
+			rawArgs[2] ?? "",
 			await Bun.stdin.text(),
 			socketPath || context?.socketPath || null,
 			context,
@@ -329,9 +362,6 @@ async function main(): Promise<void> {
 			context,
 		);
 	}
-	if (command === "hook" && subcommand === "antigravity") {
-		return await handleAntigravityHook(args.flags.event, await Bun.stdin.text(), socketPath || context?.socketPath || null, context);
-	}
 	if (command === "hook" && subcommand === "claude-session-start") {
 		// Internal: Claude Code's SessionStart, answered with this task's recent
 		// notes as additionalContext. Always quiet and successful.
@@ -353,8 +383,32 @@ async function main(): Promise<void> {
 			context,
 		);
 	}
+	if (command === "hook" && subcommand === "claude-pre-tool") {
+		return await handleClaudePreTool(await Bun.stdin.text(), socketPath || context?.socketPath || null, context);
+	}
+	if (command === "hook" && subcommand === "claude-permission") {
+		// A prompt is on screen: Has Questions, and nothing typed into that pane.
+		return await handleClaudePermission(await Bun.stdin.text(), socketPath || context?.socketPath || null, context);
+	}
+	if (command === "hook" && subcommand === "claude-post-tool") {
+		// Status move plus the hook mailbox, in one request per tool call.
+		return await handleClaudePostTool(await Bun.stdin.text(), socketPath || context?.socketPath || null, context);
+	}
+	if (command === "hook" && subcommand === "claude-post-tool-failed") {
+		// The failed call leaves the prompt ledger; nothing moves.
+		return await handleClaudePostToolFailed(await Bun.stdin.text(), socketPath || context?.socketPath || null, context);
+	}
 	if (command === "hook" && subcommand === "claude-turn-ended") {
-		return await handleClaudeTurnEnded(await Bun.stdin.text(), socketPath || context?.socketPath || null, context);
+		return await handleClaudeTurnEnded(await Bun.stdin.text(), socketPath || context?.socketPath || null, context, process.env, args.flags["stop-target"]);
+	}
+	if (command === "hook" && subcommand === "claude-claim") {
+		// Internal: Claude Code's PreToolUse on its edit tools in a shared folder.
+		// Denies the edit only when another live task holds the file.
+		return await handleClaudeClaim(
+			await Bun.stdin.text(),
+			socketPath || context?.socketPath || null,
+			context,
+		);
 	}
 	if (command === "hook" && subcommand === "claude-stop-failure") {
 		// Internal: Claude Code fires StopFailure instead of Stop when an API error
@@ -383,6 +437,11 @@ async function main(): Promise<void> {
 		// command's output to the pane and to the run's log file, and needs no socket
 		// — a run must keep printing even if the app goes away mid-build.
 		return await handlePaneExec(rawArgs.slice(1));
+	}
+	if (command === "config" && subcommand !== undefined && OFFLINE_CONFIG_SUBCOMMANDS.has(subcommand)) {
+		// Reads the schema and local files only, so CI can validate a repo's
+		// committed config with no dev3 app on the machine.
+		return await handleConfig(subcommand, args, null, context, restArgs);
 	}
 	if (command === "doctor") {
 		// Install health check — must work precisely when the app is broken
@@ -473,7 +532,7 @@ async function main(): Promise<void> {
 			// natural mistype and used to answer "Unknown command" with no hint —
 			// the same forwarding `task list` already does for `tasks list`.
 			case "project":
-				return await handleProjects(subcommand, args, socketPath);
+				return await handleProjects(subcommand, args, socketPath, context);
 			case "spaces":
 			case "space":
 				return await handleSpaces(subcommand, args, socketPath, context);
@@ -514,7 +573,7 @@ async function main(): Promise<void> {
 			case "automations":
 				return await handleAutomations(subcommand, args, socketPath, context);
 			case "config":
-				return await handleConfig(subcommand, args, socketPath, context);
+				return await handleConfig(subcommand, args, socketPath, context, restArgs);
 			case "dev-server":
 				return await handleDevServer(subcommand, args, socketPath, context);
 			case "notify":

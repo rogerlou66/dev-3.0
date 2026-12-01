@@ -23,11 +23,15 @@ function renderSection(settings: Partial<GlobalSettings> = {}) {
 				caffeinateAvailable
 				onRemoteTunnelChange={onRemoteTunnelChange}
 				onRemotePortChange={onRemotePortChange}
+				onRemoteConfirmTabCloseToggle={vi.fn()}
+				onRemoteAutoFullscreenToggle={vi.fn()}
 				onStaticAccessCodeChange={onStaticAccessCodeChange}
 				onPreventSleepToggle={vi.fn()}
 				onResourceLevelsChange={onResourceLevelsChange}
 				onConfirmBeforeQuitToggle={vi.fn()}
 				onAutoCleanupTaskHistoryToggle={onAutoCleanupTaskHistoryToggle}
+				onLogRetentionChange={vi.fn()}
+				hostSettingsLoaded
 			/>
 		</I18nProvider>
 	);

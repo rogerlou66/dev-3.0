@@ -5,6 +5,7 @@ import { I18nProvider } from "../../i18n";
 import { OPEN_SETTINGS_SECTION_EVENT } from "../../state";
 import RateLimitIndicator from "../RateLimitIndicator";
 import type { AgentRateLimitsReport } from "../../../shared/rate-limits";
+import { parseCodexRateLimits } from "../../../shared/rate-limits";
 import type { AgentAccountsState } from "../../../shared/agent-accounts";
 
 vi.mock("../../rpc", () => ({
@@ -75,11 +76,84 @@ beforeEach(() => {
 });
 
 describe("RateLimitIndicator", () => {
+	it("colours and words the pill by the windows it shows, not by agy's hidden other-model buckets", async () => {
+		const resetsAt = Date.now() + 3_600_000;
+		mockedGet.mockResolvedValue({
+			generatedAt: Date.now(),
+			snapshots: [{
+				source: "agy",
+				accountId: "k1",
+				capturedAt: Date.now(),
+				activeAt: Date.now(),
+				windows: [
+					{ id: "gemini-5h", usedPercent: 10, resetsAt, windowMinutes: 300 },
+					{ id: "gemini-weekly", usedPercent: 20, resetsAt, windowMinutes: 10080 },
+					{ id: "3p-5h", usedPercent: 97, resetsAt, windowMinutes: 300 },
+					{ id: "3p-weekly", usedPercent: 91, resetsAt, windowMinutes: 10080 },
+				],
+				creditsBalance: null,
+				monthlyCredits: null,
+				planType: null,
+			}],
+		});
+		renderIndicator();
+		const pill = await screen.findByRole("button", { name: /Agent rate limits/ });
+		expect(pill.getAttribute("aria-label")).toContain("20% used");
+		expect(pill.getAttribute("aria-label")).not.toContain("97%");
+		expect(pill.className).toContain("text-fg-3");
+		expect(pill.className).not.toContain("text-danger");
+		expect(pill.textContent).toContain("5h10%");
+		expect(pill.textContent).not.toContain("97%");
+	});
+
 	it("renders nothing while no rate-limit data exists", async () => {
 		mockedGet.mockResolvedValue({ generatedAt: Date.now(), snapshots: [] });
 		const { container } = renderIndicator();
 		await act(async () => {});
 		expect(container.querySelector("button")).toBeNull();
+	});
+
+	it("keeps a neutral pill as the panel's way in while opted-in Kimi providers have no reading", async () => {
+		mockedGet.mockResolvedValue({
+			generatedAt: Date.now(),
+			snapshots: [],
+			usageProviders: [{ id: "k1", label: "Kimi A", source: "kimi-code" }],
+		});
+		renderIndicator();
+		await act(async () => {});
+		const pill = screen.getByRole("button", { name: "Agent rate limits: no recent data. Open agent usage and accounts" });
+		expect(pill.className).toContain("text-fg-3");
+		expect(pill.textContent).toBe("");
+		await userEvent.click(pill);
+		const panel = await screen.findByTestId("agent-usage-panel");
+		expect(within(panel).getByText("Kimi A")).toBeTruthy();
+		expect(within(panel).getByText("no recent data")).toBeTruthy();
+	});
+
+	it("holds no empty pill up for a Kimi provider that has no API key", async () => {
+		mockedGet.mockResolvedValue({
+			generatedAt: Date.now(),
+			snapshots: [],
+			usageProviders: [{ id: "k1", label: "Kimi A", source: "kimi-code", missingKey: true }],
+		});
+		const { container } = renderIndicator();
+		await act(async () => {});
+		expect(container.querySelector("button")).toBeNull();
+	});
+
+	it("keeps the neutral pill when the only other reading is credits-only Codex", async () => {
+		const credits = parseCodexRateLimits(
+			{ primary: null, secondary: null, credits: { has_credits: true, unlimited: false, balance: "42.5" } },
+			Date.now(),
+		)!;
+		mockedGet.mockResolvedValue({
+			generatedAt: Date.now(),
+			snapshots: [credits],
+			usageProviders: [{ id: "k1", label: "Kimi A", source: "kimi-code" }],
+		});
+		renderIndicator();
+		await act(async () => {});
+		expect(screen.getByRole("button", { name: "Agent rate limits: no recent data. Open agent usage and accounts" })).toBeTruthy();
 	});
 
 	it("shows the worst window percentage from the latest active account", async () => {
@@ -691,8 +765,8 @@ describe("RateLimitIndicator project scope", () => {
 		});
 		request.getProjectClaudeLogin = vi.fn().mockResolvedValue({ configDir: "/p/app/.claude", identity: null });
 		request.listPinnedClaudeLogins = vi.fn().mockResolvedValue([
-			{ configDir: "/p/app/.claude", identity: null, projectNames: ["app"] },
-			{ configDir: "/p/other/.claude", identity: null, projectNames: ["other"] },
+			{ configDir: "/p/app/.claude", identity: null, projectNames: ["app"], accountId: null },
+			{ configDir: "/p/other/.claude", identity: null, projectNames: ["other"], accountId: null },
 		]);
 	});
 

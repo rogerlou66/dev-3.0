@@ -12,8 +12,11 @@
 
 import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
+import electrobunConfig from "../electrobun.config";
 import { WORKER_ENTRIES } from "./build-cli";
-import { type QaScopeMode, qaScopeRoot, seedQaScope } from "./qa-scope";
+import { binaryCacheLayout, restoreElectrobunBinaries, storeElectrobunBinaries } from "./electrobun-binary-cache";
+import { type QaScopeMode, qaScopeResetHint, qaScopeRoot, seedQaScope, stopQaScopeTmux } from "./qa-scope";
+import { stripPowerShell7ModulePathsInPlace } from "./windows-powershell-env";
 
 /** Lazy: `import.meta.dir` is a Bun-runtime value, absent when tests import this. */
 function repoRoot(): string {
@@ -268,7 +271,20 @@ function main(): void {
 	const mode: DevMode = process.argv.includes("--start") ? "start" : "dev";
 	const { shell, reason } = devShell(process.argv, process.env, process.platform, linuxHasWebkit);
 	if (reason) console.log(`[dev] headless (${reason}): serving the UI through dev3 remote, not a desktop window`);
+	// Only the desktop shell runs electrobun; a fresh worktree has none of its binaries.
+	const binaryCache = shell === "desktop" ? binaryCacheLayout(repoRoot()) : null;
+	// Same environment scripts/electrobun.ts gives every other electrobun run.
+	if (shell === "desktop") stripPowerShell7ModulePathsInPlace("dev");
+	if (binaryCache) {
+		const restored = restoreElectrobunBinaries(binaryCache, electrobunConfig.build.bunVersion);
+		if (restored.length > 0) console.log(`[dev] electrobun binaries restored from ${binaryCache.cacheRoot}: ${restored.join(", ")}`);
+	}
 	for (const step of devPlan(mode, process.execPath, shell)) runOrExit(step);
+	if (binaryCache) {
+		// After the build on purpose: only binaries that just worked are worth keeping.
+		const stored = storeElectrobunBinaries(binaryCache);
+		if (stored.length > 0) console.log(`[dev] electrobun binaries saved to ${binaryCache.cacheRoot}: ${stored.join(", ")}`);
+	}
 
 	let qaScope: Record<string, string> | undefined;
 	// Headless defaults to a throwaway board: the real one usually belongs to an
@@ -278,7 +294,7 @@ function main(): void {
 		const root = qaScopeRoot(repoRoot(), scopeMode);
 		qaScope = seedQaScope(root, scopeMode);
 		console.log(`[dev] QA scope (${scopeMode}): DEV3_HOME=${qaScope.DEV3_HOME} — real ~/.dev3.0 untouched`);
-		console.log(`[dev] reset this scope with: rm -rf ${root}`);
+		console.log(`[dev] reset this scope with: ${qaScopeResetHint(root, qaScope)}`);
 	}
 
 	const env = devRunEnv(mode, {
@@ -297,6 +313,12 @@ function main(): void {
 		env: { ...process.env, ...env },
 	});
 
+	// The scoped tmux server outlives the app, and nothing else would ever stop it.
+	const exit = (code: number): never => {
+		if (qaScope) stopQaScopeTmux(qaScope);
+		process.exit(code);
+	};
+
 	let shuttingDown = false;
 	const shutDown = (signal: NodeJS.Signals): void => {
 		if (shuttingDown) return;
@@ -311,11 +333,11 @@ function main(): void {
 			// to type. The prompt comes back on a deadline no matter what.
 			const giveUp = setTimeout(() => {
 				console.error("[dev] the app did not exit after taskkill; leaving it to the OS");
-				process.exit(0);
+				exit(0);
 			}, FORCE_KILL_GRACE_MS);
 			child.exited.then(() => {
 				clearTimeout(giveUp);
-				process.exit(0);
+				exit(0);
 			});
 			return;
 		}
@@ -327,12 +349,12 @@ function main(): void {
 		// console another process is still writing to.
 		const forceKill = setTimeout(() => {
 			signalPids(pids, "SIGKILL");
-			process.exit(0);
+			exit(0);
 		}, FORCE_KILL_GRACE_MS);
 		child.exited.then(() => {
 			clearTimeout(forceKill);
 			signalPids(pids, "SIGKILL");
-			process.exit(0);
+			exit(0);
 		});
 	};
 
@@ -340,7 +362,7 @@ function main(): void {
 		process.on(signal, () => shutDown(signal));
 	}
 
-	child.exited.then((code) => process.exit(code ?? 0));
+	child.exited.then((code) => exit(code ?? 0));
 }
 
 if (import.meta.main) main();

@@ -3,6 +3,16 @@ import TaskGitActionsSheet from "../TaskGitActionsSheet";
 import type { TaskBranchStatusController } from "../useTaskBranchStatus";
 import { I18nProvider } from "../../../i18n";
 import type { Project, Task } from "../../../../shared/types";
+import { ACTIVE_STATUSES } from "../../../../shared/types";
+import { applyBuiltinPlugins, resetPluginsForTests } from "../../../plugins/runtime";
+import { BUILTIN_TASK_HEADER_PLUGIN } from "../../../task-header/builtins";
+import type { TaskSessionController } from "../../../task-header/useTaskSession";
+import { TaskHeaderProvider } from "../../../task-header/scope";
+
+beforeEach(() => {
+	resetPluginsForTests();
+	applyBuiltinPlugins([], [BUILTIN_TASK_HEADER_PLUGIN]);
+});
 
 const project: Project = {
 	id: "p1", name: "Test", path: "/tmp/test", setupScript: "", devScript: "", cleanupScript: "",
@@ -24,18 +34,43 @@ function reviewTask(overrides?: Partial<Task>): Task {
 const git = {
 	baseBranch: "main", branchStatus: null, compareRef: "", displayRef: "", mergeRoute: null,
 	handleCommit: vi.fn(), handleCreatePR: vi.fn(), handleMerge: vi.fn(), handleOpenPR: vi.fn(),
-	handlePush: vi.fn(), handleRebase: vi.fn(), handleRefreshStatus: vi.fn(),
+	handlePush: vi.fn(), handleRebase: vi.fn(), handleRefreshStatus: vi.fn(), refreshStatusQuietly: vi.fn(),
 	refreshingStatus: false, statusError: null, statusLoading: false,
 } as unknown as TaskBranchStatusController;
 
-function renderSheet(task: Task, onAction = vi.fn()) {
+function renderSheet(task: Task, onAction = vi.fn(), sheetProject: Project = project, onOpenInlineDiff?: () => void) {
 	render(
 		<I18nProvider>
-			<TaskGitActionsSheet task={task} project={project} isTaskActive git={git} rowClassName="row" onAction={onAction} />
+			<TaskHeaderProvider
+				value={{
+					scope: { task, project: sheetProject, dispatch: vi.fn(), navigate: vi.fn() },
+					layout: { compact: false, tight: false, collapsed: true, narrow: true },
+					isTaskActive: ACTIVE_STATUSES.includes(task.status), resolvedProject: project,
+					git,
+					session: {} as TaskSessionController,
+					onOpenInlineDiff,
+					closeSheet: vi.fn(),
+					variants: [],
+				}}
+			>
+				<TaskGitActionsSheet rowClassName="row" onAction={onAction} />
+			</TaskHeaderProvider>
 		</I18nProvider>,
 	);
 	return onAction;
 }
+
+describe("TaskGitActionsSheet refresh on open", () => {
+	it("refreshes git status quietly once per open, never through the toasting button path", () => {
+		vi.mocked(git.refreshStatusQuietly).mockClear();
+		vi.mocked(git.handleRefreshStatus).mockClear();
+
+		renderSheet(reviewTask());
+
+		expect(git.refreshStatusQuietly).toHaveBeenCalledTimes(1);
+		expect(git.handleRefreshStatus).not.toHaveBeenCalled();
+	});
+});
 
 describe("TaskGitActionsSheet reviewed PR row", () => {
 	it("opens the reviewed PR and dismisses the sheet", () => {
@@ -60,5 +95,22 @@ describe("TaskGitActionsSheet reviewed PR row", () => {
 		renderSheet(reviewTask({ reviewedPr: null }));
 
 		expect(screen.queryByRole("button", { name: /Open reviewed PR/ })).not.toBeInTheDocument();
+	});
+});
+
+describe("TaskGitActionsSheet on an Operations task", () => {
+	const ops: Project = { ...project, kind: "virtual" };
+
+	it("renders nothing without an attached repo", () => {
+		renderSheet(reviewTask(), vi.fn(), ops, vi.fn());
+
+		expect(screen.queryByRole("button")).not.toBeInTheDocument();
+	});
+
+	it("with an attached repo offers Show diff and no write action", () => {
+		renderSheet(reviewTask({ attachedRepo: "/Users/me/repo", reviewedPr: null }), vi.fn(), ops, vi.fn());
+
+		expect(screen.getByRole("button", { name: /Show Diff/ })).toBeInTheDocument();
+		expect(screen.getAllByRole("button")).toHaveLength(1);
 	});
 });

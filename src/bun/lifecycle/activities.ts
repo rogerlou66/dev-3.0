@@ -2,13 +2,13 @@ import { isDeepStrictEqual } from "node:util";
 import type {
 	PRCIStatus,
 	PRInfo,
-	PRMergeState,
 	Project,
 	RefreshTaskPrStatusResult,
+	PendingMergeOffer,
 	Task,
 	TaskPRStatusCache,
 } from "../../shared/types";
-import { resolveTaskCompareBaseBranch, taskCompletesManually } from "../../shared/types";
+import { buildTaskDialogSubject, getTaskTitle, resolveTaskCompareBaseBranch, taskSkipsMergeSuggestion, taskUsesWorktree } from "../../shared/types";
 import { savedPrMergedFromBranch } from "../../shared/task-pull-requests";
 import * as data from "../data";
 import * as git from "../git";
@@ -33,12 +33,9 @@ import {
 import { getMergeCompletionFingerprint } from "./merge-fingerprint";
 import {
 	computeSignalKey,
-	mapReviewDecision,
 	normalizeChecks,
-	parseAutoMergeEnabled,
-	parseReviewDecision,
+	prSummaryStatus,
 	reasonForSignal,
-	rollupCiStatus,
 } from "../rpc-handlers/pr-status";
 import {
 	dispatchLifecycleEvent,
@@ -96,7 +93,7 @@ export async function prepareMergeCompletionPrompt(params: { taskId: string; pro
 		suggestCompletion,
 		force: params.force === true,
 	});
-	const manualCompletion = taskCompletesManually(updated);
+	const manualCompletion = taskSkipsMergeSuggestion(updated);
 	const noticeOnly = manualCompletion || !suggestCompletion;
 	if (noticeOnly) {
 		const reservation = lifecycleActorRuntime(task.id).mergePromptReservation;
@@ -129,17 +126,66 @@ export async function dismissMergeCompletionPrompt(params: { taskId: string; pro
 	});
 }
 
+/**
+ * Merge offers still waiting for an answer, for a renderer that just connected.
+ * `branchMerged` is one-shot and the poller does not re-send an offer it already
+ * made, so a reload or an app restart would hide it. The persisted, undismissed
+ * prompt is the truth: the in-memory reservation dies with the app. An offer
+ * counts only while the branch head is still the one that merged.
+ */
+export async function listPendingMergeOffers(): Promise<PendingMergeOffer[]> {
+	const settings = await loadSettings();
+	if (settings.suggestCompletingTasksAfterMerge === false) return [];
+	const offers: PendingMergeOffer[] = [];
+	for (const project of await data.loadProjects()) {
+		let tasks: Task[];
+		try {
+			tasks = await data.loadTasks(project);
+		} catch {
+			continue;
+		}
+		for (const task of tasks) {
+			const prompt = task.mergeCompletionPrompt;
+			if (!prompt || prompt.dismissedAt != null || !task.branchName) continue;
+			if (taskSkipsMergeSuggestion(task) || mergeOfferHeld(task)) continue;
+			if (!activitiesFor(lifecycleStateFromTask(project, task)).includes("mergeWatch")) continue;
+			try {
+				const current = await getMergeCompletionFingerprint(task, task.branchName);
+				if (current.fingerprint !== prompt.fingerprint) continue;
+			} catch {
+				continue;
+			}
+			offers.push({
+				taskId: task.id,
+				projectId: project.id,
+				taskTitle: getTaskTitle(task),
+				branchName: task.branchName,
+				fingerprint: prompt.fingerprint,
+				subject: buildTaskDialogSubject(task, project),
+			});
+		}
+	}
+	return offers;
+}
+
 let mergePollerInterval: ReturnType<typeof setInterval> | null = null;
+let mergeTickRunning = false;
 
 export function startMergeDetectionPoller(): void {
 	stopMergeDetectionPoller();
 	const POLL_INTERVAL = MERGE_POLL_INTERVAL_MS;
 
 	mergePollerInterval = setInterval(async () => {
+		// A tick still waiting on git must not be joined by another: each one would
+		// re-run the same still-due tasks and fork their git again (#2153).
+		if (mergeTickRunning) return;
+		mergeTickRunning = true;
 		try {
 			await checkMergedBranches();
 		} catch (err) {
 			log.error("Merge detection poller error", { error: String(err) });
+		} finally {
+			mergeTickRunning = false;
 		}
 	}, POLL_INTERVAL);
 
@@ -242,7 +288,7 @@ async function checkMergedBranches(): Promise<void> {
 				// every 60s tick.
 				const fingerprint = await getMergeCompletionFingerprint(task, branchName);
 				const nowMs = Date.now();
-				const noticeOnly = taskCompletesManually(task) || !suggestCompletion;
+				const noticeOnly = taskSkipsMergeSuggestion(task) || !suggestCompletion;
 				if (isPromptReserved(task.id, fingerprint.fingerprint, nowMs)) continue;
 				if (!noticeOnly && shouldSuppressMergePrompt(task.mergeCompletionPrompt, fingerprint, nowMs)) continue;
 
@@ -315,6 +361,7 @@ export function _resetMergePollerState(): void {
 		delete runtime.mergeNextDue;
 	});
 	mergeLastTickAt = 0;
+	mergeTickRunning = false;
 	scheduleRandom = Math.random;
 }
 
@@ -596,19 +643,7 @@ export async function reportTaskPrStatus(
 	const prUrl = typeof pr.url === "string" ? pr.url : task.prUrl ?? null;
 	if (prNumber === null) throw new Error("PR status is missing its number");
 
-	const ciStatus = rollupCiStatus(pr.statusCheckRollup);
-	const reviewDecision = parseReviewDecision(pr.reviewDecision);
-	const reviewState = mapReviewDecision(pr.reviewDecision);
-	const checks = normalizeChecks(pr.statusCheckRollup);
-	const unresolvedCount = pr.unresolvedCount;
-	const mergeState: PRMergeState = {
-		mergeable: typeof pr.mergeable === "string" ? pr.mergeable.toUpperCase() : null,
-		status: typeof pr.mergeStateStatus === "string" ? pr.mergeStateStatus.toUpperCase() : null,
-		state: typeof pr.state === "string" ? pr.state.toUpperCase() : null,
-	};
-	const prTitle = typeof pr.title === "string" ? pr.title : null;
-	const isDraft = typeof pr.isDraft === "boolean" ? pr.isDraft : null;
-	const autoMergeEnabled = parseAutoMergeEnabled(pr.autoMergeRequest);
+	const { ciStatus, reviewDecision, reviewState, checks, unresolvedCount, mergeState, prTitle, isDraft, autoMergeEnabled, authorLogin, lastCommitAt } = prSummaryStatus(pr);
 
 	const freshStatus: FreshPRStatus = {
 		number: prNumber,
@@ -623,6 +658,8 @@ export async function reportTaskPrStatus(
 		prTitle,
 		isDraft,
 		headRefName: typeof pr.headRefName === "string" ? pr.headRefName : null,
+		authorLogin,
+		lastCommitAt,
 	};
 	if (skipUnchanged && task.prStatusCache) {
 		const { cachedAt: _, ...saved } = task.prStatusCache;
@@ -643,6 +680,8 @@ export async function reportTaskPrStatus(
 		checks,
 		prTitle,
 		isDraft,
+		authorLogin,
+		lastCommitAt,
 	};
 
 	// Raise the bell / native notification only on a *transition* to a new
@@ -825,7 +864,7 @@ export async function refreshTaskPrStatus(params: { taskId: string; projectId: s
 	if (!getPushMessage()) return { outcome: "skipped" };
 	const project = await data.getProject(params.projectId);
 	const task = await data.getTask(project, params.taskId);
-	if (project.kind === "virtual" || !task.worktreePath || TERMINAL_TASK_STATUSES.has(task.status)) return { outcome: "skipped" };
+	if (!taskUsesWorktree(project, task) || !task.worktreePath || TERMINAL_TASK_STATUSES.has(task.status)) return { outcome: "skipped" };
 	const settings = await loadSettings();
 	const suggestCompletion = settings.suggestCompletingTasksAfterMerge !== false;
 	const result = await pollTaskPrStatus(project, task, suggestCompletion, params.force !== false);

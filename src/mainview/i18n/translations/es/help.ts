@@ -71,7 +71,7 @@ const help = {
 		"Apunta dev-3.0 a un repositorio git de esta máquina: elige una carpeta que ya tengas, clona una URL o crea un repositorio vacío. Agregarlo no modifica nada dentro. Cada tarea del tablero resultante recibe su propia rama, carpeta y terminal. La opción Operations crea un tablero sin git, para trabajo que no es código.",
 	"help.dashboard.opsBoard.title": "El tablero Operations",
 	"help.dashboard.opsBoard.body":
-		"Un tablero para el trabajo que no trata de un repositorio: investigación, scripts de una sola vez, notas para un agente, cualquier cosa que de otro modo no sabrías dónde archivar. Sus tareas reciben una carpeta gestionada en lugar de un worktree de git, así que no hay rama, ni diff, ni pull request — todo lo demás, incluido el agente y la terminal, funciona igual que en un tablero git. Toda instalación empieza con este, y puedes añadir más.",
+		"Un tablero para el trabajo que no trata de un repositorio: investigación, scripts de una sola vez, notas para un agente, cualquier cosa que de otro modo no sabrías dónde archivar. Sus tareas reciben una carpeta gestionada en lugar de un worktree de git, así que por defecto no hay rama ni diff; elige un repositorio como carpeta de trabajo, o vincúlalo desde la barra Git, para ver su diff y revisarlo — todo lo demás, incluido el agente y la terminal, funciona igual que en un tablero git. Toda instalación empieza con este, y puedes añadir más.",
 	"help.dashboard.firstRun.title": "Cómo empezar",
 	"help.dashboard.firstRun.body":
 		"Se muestra hasta que agregas tu primer repositorio; después ocupa su lugar la tarjeta de estadísticas. El camino más corto: agrega un proyecto, abre su tablero, describe una tarea con palabras normales y pulsa Save & Start — eso lanza un agente de inmediato.",
@@ -86,6 +86,8 @@ const help = {
 	"help.inspector.sessionBar.title": "Sesión y agentes",
 	"help.inspector.sessionBar.body":
 		"Controla quién trabaja en la tarea: añade un segundo agente a la misma sesión, suelta un enjambre de cazadores de bugs, y divide, amplía o reorganiza los paneles de tmux.",
+	"help.task.completionStrip.title": "Lista para completar",
+	"help.task.completionStrip.body": "La rama se fusionó o el agente dice que el trabajo está hecho. Complétala cuando no quede nada; hasta entonces la franja espera aquí y no bloquea nada. El engranaje abre el ajuste que detiene las sugerencias tras una fusión.",
 	"help.inspector.gitBar.title": "Git y PR",
 	"help.inspector.gitBar.body":
 		"Todo lo relacionado con la rama: ver el diff, hacer rebase sobre la rama base, hacer push, abrir un pull request, fusionar. Las operaciones git corren en una terminal visible — siempre ves qué pasa.",
@@ -190,7 +192,7 @@ const help = {
 		"N variantes significa N agentes independientes resolviendo la misma tarea en paralelo, cada uno en su propio worktree y rama. Compara los resultados y quédate con el mejor — el resto se cancela.",
 	"help.modal.addProject.title": "Añadir un proyecto",
 	"help.modal.addProject.body":
-		"Apunta dev3 a un repo git local, clona uno remoto primero, o crea un tablero de Operaciones — un proyecto virtual cuyas tareas ejecutan agentes en carpetas gestionadas, sin git. Activa la configuración automática para guardar en .dev3/config.local.json los comandos de instalación y de desarrollo que encuentre dev3.",
+		"Apunta dev3 a un repo git local, clona uno remoto primero, o crea un tablero de Operaciones — un proyecto virtual cuyas tareas ejecutan agentes en carpetas gestionadas, sin git. Desactiva el flujo de git para añadir cualquier carpeta cuyas tareas se ejecuten directamente en ella. Activa la configuración automática para guardar en .dev3/config.local.json los comandos de instalación y de desarrollo que encuentre dev3.",
 	"help.modal.importConversations.title": "Importar conversaciones",
 	"help.modal.importConversations.body":
 		"Las conversaciones de Claude Code y Codex que se ejecutaron en la carpeta de este proyecto fuera de dev3 se convierten en tareas normales: un título, un resumen de la conversación como descripción y la etiqueta «imported». Claude titula sus propias conversaciones; una de Codex se titula con la primera petición. Lo reciente conserva un worktree; lo antiguo llega a Completado.",
@@ -203,9 +205,9 @@ const help = {
 	"help.modal.automation.title": "Automatización",
 	"help.modal.automation.body":
 		"Un horario que dispara un agente con una cadencia recurrente. Elige la cadencia, la zona horaria, el prompt y el agente — cada ejecución crea una tarea normal en el tablero.",
-	"help.modal.scheduleMessage.title": "Enviar más tarde",
+	"help.modal.scheduleMessage.title": "Mensaje al agente",
 	"help.modal.scheduleMessage.body":
-		"Pon en cola un prompt único para que llegue al agente vivo (o a un panel tmux elegido) más tarde — un empujón, un seguimiento o un recordatorio sin vigilar la sesión.",
+		"Escribe al agente vivo fuera de su terminal, así nada escrito en el panel puede enviarlo. El texto se guarda solo como borrador de la tarea; guárdalo como nota («Ahora no»), envíalo ahora, cuando el agente pare o más tarde (opcionalmente a un panel tmux elegido).",
 	"help.modal.bugHunters.title": "Cazadores de bugs",
 	"help.modal.bugHunters.body":
 		"Suelta un enjambre de agentes paralelos sobre el código de esta tarea, cada uno cazando bugs desde un ángulo distinto en su propio worktree. Elige cuántos y qué agente; los hallazgos vuelven para que los tries.",
@@ -213,7 +215,7 @@ const help = {
 	// ── Viewers & workspace ──
 	"help.viewer.images.title": "Imágenes compartidas",
 	"help.viewer.images.body":
-		"Capturas y renders que un agente compartió con `dev3 show-image`, las más nuevas primero. Recorre el historial, descarga una imagen (también con clic derecho), copia su ruta o revela el archivo original en disco. El vídeo y el audio compartidos con `dev3 show-media` se reproducen aquí mismo: reproducir, pausar, buscar y volumen están en el reproductor, y nada empieza por sí solo.",
+		"Capturas y renders que un agente compartió con `dev3 show-image`, las más nuevas primero. Recorre el historial, descarga una imagen (también con clic derecho), copia su ruta o revela el archivo original en disco. El vídeo y el audio compartidos con `dev3 show-media` se reproducen aquí mismo: nada empieza por sí solo. Un vídeo tiene su propia barra: paso por fotograma (, y .), velocidad de 0.25× a 2× (< y >) y Comentar (C), que fija una nota al momento en pausa; las marcas de la línea de tiempo vuelven a él, y Enviar entrega todas al agente con sus marcas de tiempo.",
 	"help.viewer.artifact.title": "Artefacto",
 	"help.viewer.artifact.body":
 		"Un informe HTML interactivo que un agente construyó con `dev3 show-artifact`, aislado y abierto como una ventana emergente sobre la tarea, igual que las imágenes. Ponlo a pantalla completa, recorre artefactos pasados o descárgalo como HTML (o un ZIP cuando incluye imágenes). Escape lo cierra.",
@@ -263,7 +265,7 @@ const help = {
 		"Tres iconos, tres tamaños de lista. La carpeta muestra solo las tareas de este proyecto. El anillo muestra todos los proyectos del mismo espacio, y aparece tachado cuando este proyecto no está en ninguno. El globo muestra todas las tareas de la máquina: así encuentras trabajo que dejaste en otro sitio.",
 	"help.sidebar.showHidden.title": "Tareas que ocultaste de esta lista",
 	"help.sidebar.showHidden.body":
-		"Ocultar una tarea saca todo su grupo de variantes de Tareas activas y nada más: sigue trabajando, sigue notificando y permanece en el tablero. Este ojo está junto al embudo de filtros, aparece solo cuando hay algo oculto y devuelve esas filas, atenuadas y marcadas, hasta que lo pulses otra vez. Un punto rojo indica que una de ellas te necesita. El token is:hidden del embudo hace lo mismo desde el filtro, para las tareas que ocultaste. Las tareas hibernadas y desconectadas también quedan fuera y vuelven con este ojo o con el token is:hibernated; al despertar o recuperar una, regresa sola a la lista.",
+		"Ocultar una tarea saca todo su grupo de variantes de Tareas activas y nada más: sigue trabajando, sigue notificando y permanece en el tablero. Este ojo está junto al embudo de filtros, aparece solo cuando hay algo oculto y devuelve esas filas, atenuadas y marcadas, hasta que lo pulses otra vez. Un punto rojo indica que una de ellas te necesita. El token is:hidden del embudo hace lo mismo desde el filtro, para las tareas que ocultaste. Las tareas hibernadas y las tareas sin agente también quedan fuera y vuelven con este ojo o con el token is:hibernated; al despertar o recuperar una, regresa sola a la lista.",
 	"help.tips.card.title": "¿Sabías que...?",
 	"help.tips.card.body":
 		"Una pista corta cada vez sobre algo que dev3 hace y que ningún botón en pantalla anuncia: un atajo, un arrastre, un comando de la CLI. Si la cierras no vuelve, y en Ajustes hay un interruptor para quitarlas todas.",

@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
+import { cliCommandSpecs } from "../../cli/help";
 
 const read = (relative: string) => readFileSync(fileURLToPath(new URL(relative, import.meta.url)), "utf8");
 const exists = (relative: string) => existsSync(fileURLToPath(new URL(relative, import.meta.url)));
@@ -27,7 +28,8 @@ describe("the app has no updater", () => {
 	});
 
 	it("never calls Electrobun's network updater", () => {
-		for (const path of ["../index.ts", "../headless-entry.ts", "../app-version.ts", "../electrobun-platform.ts"]) {
+		for (const path of ["../index.ts", "../headless-entry.ts", "../app-version.ts", "../electrobun-platform.ts", "../launch-location.ts"]) {
+			expect(read(path), path).not.toMatch(/from\s+["'][^"']*\/updater["']/);
 			expect(read(path), path).not.toMatch(/Updater\.(checkForUpdate|downloadUpdate|applyUpdate|updateInfo)\b/);
 		}
 	});
@@ -38,5 +40,6 @@ describe("the app has no updater", () => {
 
 	it("has no `dev3 update` command", () => {
 		expect(read("../../cli/main.ts")).not.toMatch(/command === "update"/);
+		expect(cliCommandSpecs().some((command) => command.name === "update")).toBe(false);
 	});
 });

@@ -9,9 +9,12 @@ import { UNSOLICITED_DIALOG_QUIET_MS, useDialogKeyboardGuard } from "../utils/di
 import { useFocusTrap } from "../utils/useFocusTrap";
 import { useReducedMotion } from "../utils/useReducedMotion";
 import AgentConfigPicker from "./AgentConfigPicker";
+import ResumeAccountPicker, { isClaudePane, savedResumeAccount } from "./ResumeAccountPicker";
 import AgentPickerSkeleton from "./AgentPickerSkeleton";
 import MemoryPressureBanner from "./MemoryPressureBanner";
 import TaskDialogSubjectCard from "./TaskDialogSubjectCard";
+import ApprovalReasonNote from "./ApprovalReasonNote";
+import OpenDependenciesNote from "./OpenDependenciesNote";
 
 const NOT_INSTALLED_ID = "agent-launch-not-installed";
 
@@ -178,6 +181,13 @@ function AgentLaunchRequestModal({ request, onRespond }: AgentLaunchRequestModal
 		api.request.updateAgentLaunchChoice({ requestId: request.requestId, launch: next }).catch(() => {});
 	}
 
+	// A resume offers one choice: the Claude account. undefined keeps each pane's saved one.
+	const [resumeAccount, setResumeAccount] = useState<string | null | undefined>(request.resume?.accountId);
+	function updateResumeAccount(accountId: string | null) {
+		setResumeAccount(accountId);
+		reportChoice({ variants: [], resumeAccountId: accountId });
+	}
+
 	function updateVariants(next: LaunchVariant[]) {
 		setVariants(next);
 		reportChoice({ variants: next, ...(request.spawn ? {} : { priority }) });
@@ -210,7 +220,8 @@ function AgentLaunchRequestModal({ request, onRespond }: AgentLaunchRequestModal
 	function handleLaunch() {
 		if (agentNotInstalled) return;
 		setLaunching(true);
-		onRespond(true, noAgentChoice ? undefined : { variants, ...(request.spawn ? {} : { priority }) });
+		const resumeChoice = request.resume && resumeAccount !== undefined ? { variants: [], resumeAccountId: resumeAccount } : undefined;
+		onRespond(true, noAgentChoice ? resumeChoice : { variants, ...(request.spawn ? {} : { priority }) });
 	}
 
 	// The backdrop deliberately does not dismiss: a CLI is blocked on this answer,
@@ -266,6 +277,9 @@ function AgentLaunchRequestModal({ request, onRespond }: AgentLaunchRequestModal
 							})}
 					</p>
 
+					{request.reason && <ApprovalReasonNote reason={request.reason} />}
+					{request.openDependencies && <OpenDependenciesNote seqs={request.openDependencies} />}
+
 					<TaskDialogSubjectCard
 						title={request.taskTitle}
 						body={request.scratch ? t("agentLaunch.scratchHasNoPrompt") : (request.subject.overview ?? undefined)}
@@ -306,7 +320,7 @@ function AgentLaunchRequestModal({ request, onRespond }: AgentLaunchRequestModal
 						</p>
 					) : request.resume ? (
 						<div className="space-y-2" data-testid="agent-launch-resume-panes">
-							<p className="text-fg-3 text-xs">{t("agentLaunch.resumeNote")}</p>
+							<p className="text-fg-3 text-xs">{t(request.resume.panes.some(isClaudePane) ? "agentLaunch.resumeNoteAccount" : "agentLaunch.resumeNote")}</p>
 							<ul className="space-y-1.5">
 								{request.resume.panes.map((pane, index) => {
 									const agent = agents.find((a) => a.id === pane.agentId);
@@ -318,12 +332,20 @@ function AgentLaunchRequestModal({ request, onRespond }: AgentLaunchRequestModal
 												{config ? <span className="text-fg-3 font-normal"> · {config.name}</span> : null}
 											</span>
 											<span className="text-fg-3 text-xs font-mono truncate">
-												{pane.sessionId ? t("agentLaunch.resumeConversation", { id: pane.sessionId.slice(0, 8) }) : t("agentLaunch.resumeLatest")}
+												{pane.neverStarted ? t("agentLaunch.resumeStartAgain") : pane.sessionId ? t("agentLaunch.resumeConversation", { id: pane.sessionId.slice(0, 8) }) : t("agentLaunch.resumeLatest")}
 											</span>
 										</li>
 									);
 								})}
 							</ul>
+							<ResumeAccountPicker
+								panes={request.resume.panes}
+								agents={agents}
+								value={resumeAccount !== undefined ? resumeAccount : savedResumeAccount(request.resume.panes, undefined)}
+								onChange={updateResumeAccount}
+								projectId={request.projectId}
+								taskId={request.taskId}
+							/>
 						</div>
 					) : globalSettings ? (
 						<div className="space-y-2">
@@ -351,6 +373,7 @@ function AgentLaunchRequestModal({ request, onRespond }: AgentLaunchRequestModal
 										agentId={variant.agentId}
 										configId={variant.configId}
 										agentAvailability={agentAvailability}
+										installedFirst
 										onChange={(next) => updateVariants(
 											variants.map((v, i) => (i === index ? { ...v, ...next } : v)),
 										)}
@@ -358,6 +381,10 @@ function AgentLaunchRequestModal({ request, onRespond }: AgentLaunchRequestModal
 										projectId={request.projectId}
 										onAccountChange={(accountId) => updateVariants(
 											variants.map((v, i) => (i === index ? { ...v, accountId } : v)),
+										)}
+										bedrockProfile={variant.bedrockProfile}
+										onBedrockProfileChange={(bedrockProfile) => updateVariants(
+											variants.map((v, i) => (i === index ? { ...v, bedrockProfile } : v)),
 										)}
 										// Labels once, above the first row only — repeating them per
 										// variant is the vertical bloat the Launch modal already rejected.

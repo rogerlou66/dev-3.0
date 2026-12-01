@@ -1,7 +1,8 @@
-import { presetForcesDark } from "../shared/appearance-preset";
 import { stopAgentMessageLogWatches } from "./agent-message-log-watch";
 import { startBoardCopy, stopBoardCopy } from "./board-copy";
+import { startAutoHibernate, stopAutoHibernate } from "./auto-hibernate";
 import { claudeSessionWatches } from "./claude-session-watch";
+import { codexTurnWatches } from "./codex-turn-watch";
 /**
  * Headless entry point for `dev3 remote`.
  *
@@ -25,14 +26,15 @@ import { claudeSessionWatches } from "./claude-session-watch";
 import { existsSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, resolve } from "node:path";
-import { handlers, setPushMessage, getPushMessage, handleBellAutoStatus, isTaskInProgress, startMergeDetectionPoller, startPRDetectionPoller, handlePaneExited, setFocusMode, pushTerminalBell } from "./rpc-handlers";
+import { handlers, setPushMessage, getPushMessage, setAppForeground, handleBellAutoStatus, startMergeDetectionPoller, startPRDetectionPoller, handlePaneExited, setFocusMode } from "./rpc-handlers";
 import { createLogger, getLogPath } from "./logger";
 import { DEV3_HOME } from "./paths";
-import { applySavedTmuxPanePreferences, writeTmuxConfigs } from "./tmux/config";
+import { applySavedTmuxPanePreferences, writeTmuxConfigs, tmuxThemeFor } from "./tmux/config";
 import { setCurrentUiTheme } from "./theme-state";
 import { ensureDev3CliSymlink } from "./cli-self-install";
 import { managedCliWriteAllowed } from "./managed-cli-guard";
 import { applyFullShellEnvToProcess, getUserShell, resolveShellEnv } from "./shell-env";
+import { resetEnvFromDev3Pane } from "./pane-launch-env";
 import { startSocketServer, stopSocketServer } from "./cli-socket-server";
 import { startRemoteAccessServer, pushToBrowserClients, getServerPort, getAccessUrl, getStaticCode } from "./remote-access-server";
 import { startTunnel, stopTunnel, isTunnelBinaryAvailable, getTunnelUrl, retryMainTunnel } from "./cloudflare-tunnel";
@@ -43,6 +45,7 @@ import { rehydrateTaskLifecycles } from "./lifecycle/rehydrate";
 import { configureHandoffWorker } from "./conversation-handoff-runner";
 import { configureClonefileWorker } from "./cow-clone";
 import { configureWorktreeCleanupWorker } from "./worktree-cleanup-scheduler";
+import { startBackgroundSchedulers, stopBackgroundSchedulers } from "./background-schedulers";
 
 const log = createLogger("headless");
 
@@ -69,6 +72,10 @@ process.on("unhandledRejection", (reason) => {
 log.info(`=== dev-3.0 headless starting [${BUILD_TIME}] v${BUILD_VERSION} ===`);
 log.info("All data at", { dir: DEV3_HOME });
 log.info("Log files", { dir: getLogPath() });
+{
+	const removed = resetEnvFromDev3Pane(process.env);
+	if (removed.length > 0) log.info("Started inside a dev3 pane: dropped its launch env", { removed });
+}
 
 // ── Options (from DEV3_REMOTE_* env, set by the `dev3 remote` CLI command) ──
 // Cloudflare tunnel is opt-out: start one unless DEV3_REMOTE_NO_TUNNEL=1
@@ -205,7 +212,7 @@ log.info("CLI socket server ready", { path: cliSocketPath });
 }
 
 // ── PTY / port scanner / resource monitor (dynamic import so PATH is patched first) ──
-const { setOnPtyDied, setOnBell, setOnIdle, setOnPaneExited, setOnOsc52Copy, getActiveSessionIds, getPtyPort } = await import("./pty-server");
+const { setOnPtyDied, setOnBell, setOnPaneExited, setOnOsc52Copy, getActiveSessionIds, getPtyPort, registerBackpressureProbe } = await import("./pty-server");
 const { setNativeDevServerProbe, setNativePaneRecordsReader, startPortScanPoller, stopPortScanPoller } = await import("./port-scanner");
 const { startResourceMonitor, stopResourceMonitor } = await import("./resource-monitor");
 const { startRateLimitMonitor, stopRateLimitMonitor } = await import("./rate-limit-monitor");
@@ -235,9 +242,9 @@ const startupSettings = await loadSettings();
 setFocusMode(startupSettings.focusMode === true);
 applySavedTmuxPanePreferences(startupSettings);
 writeTmuxConfigs();
-const initialUiTheme = presetForcesDark(startupSettings.appearancePreset) ? "dark" : startupSettings.resolvedTheme ?? "dark";
+const initialUiTheme = startupSettings.resolvedTheme ?? "dark";
 setCurrentUiTheme(initialUiTheme);
-await (await import("./pty-server")).applyTmuxTheme(initialUiTheme, { appearancePreset: startupSettings.appearancePreset });
+await (await import("./pty-server")).applyTmuxTheme(tmuxThemeFor(startupSettings.theme, initialUiTheme), { appearancePreset: startupSettings.appearancePreset });
 
 // Port-tunnels module needs the same broadcast hook for `exposedPortsChanged`
 // events so connected browsers see new public URLs appear in real time.
@@ -261,6 +268,8 @@ await startRemoteAccessServer({
 		return await handler(params);
 	},
 	getPtyPort,
+	registerBackpressureProbe,
+	onLastRpcClientGone: () => setAppForeground(false),
 	onQrTokenConsumed: () => {
 		getPushMessage()?.("qrTokenConsumed", {});
 	},
@@ -378,6 +387,7 @@ startQrAutoRefresh(() => getAccessUrl());
 
 // ── Background pollers ──
 await rehydrateTaskLifecycles();
+startAutoHibernate();
 
 startMergeDetectionPoller();
 startBoardCopy();
@@ -403,6 +413,11 @@ startRateLimitMonitor((name, payload) => {
 	pushToBrowserClients(name, payload);
 });
 
+// ── Background jobs (automations, "Start in", "Send later", keep-alive, cleanup, focus) ──
+// Same call as index.ts. The clock-driven ones step aside while a desktop app (or any
+// other dev3 process) shares this ~/.dev3.0, so nothing fires twice.
+startBackgroundSchedulers({ yieldToPeers: true });
+
 // ── PTY event wiring (no mainWindow.webview.rpc — just push to browser) ──
 setOnPtyDied((sessionKey) => {
 	try {
@@ -423,27 +438,12 @@ setOnBell((sessionKey) => {
 	try {
 		if (sessionKey.startsWith("project-")) return;
 		log.debug("Terminal bell", { taskId: sessionKey.slice(0, 8) });
-		pushTerminalBell(sessionKey);
 		handleBellAutoStatus(sessionKey).catch((err) => {
 			log.error("handleBellAutoStatus failed", { error: String(err) });
 		});
 	} catch (err) {
 		log.error("Failed to handle terminal bell", { taskId: sessionKey.slice(0, 8), error: String(err) });
 	}
-});
-
-setOnIdle((sessionKey) => {
-	if (sessionKey.startsWith("project-")) return;
-	isTaskInProgress(sessionKey).then((inProgress) => {
-		if (!inProgress) return;
-		try {
-			pushTerminalBell(sessionKey);
-		} catch (err) {
-			log.error("Failed to handle terminal idle", { taskId: sessionKey.slice(0, 8), error: String(err) });
-		}
-	}).catch((err) => {
-		log.error("isTaskInProgress failed in idle handler", { error: String(err) });
-	});
 });
 
 setOnOsc52Copy((payload) => {
@@ -464,21 +464,33 @@ setOnPaneExited((taskId, paneId) => {
 });
 
 // ── Graceful shutdown ──
+const SHUTDOWN_FLUSH_TIMEOUT_MS = 2_000;
+
+let shuttingDown = false;
+
 function shutdown(signal: string): void {
+	// A second Ctrl-C while the last write is pending means "now".
+	if (shuttingDown) process.exit(0);
+	shuttingDown = true;
 	log.info(`Received ${signal}, shutting down`);
 	stopAgentMessageLogWatches();
 	stopBoardCopy();
 	claudeSessionWatches.close();
+	codexTurnWatches.close();
 	stopQrAutoRefresh();
 	stopPortScanPoller();
+	stopAutoHibernate();
 	stopResourceMonitor();
 	stopRateLimitMonitor();
+	const focusFlushed = stopBackgroundSchedulers();
 	stopSocketServer();
 	clearRemoteStateIfOwnedBy(process.pid);
 	cleanupAllTunnels();
 	accountLogins.closeAll();
 	stopTunnel();
-	process.exit(0);
+	// Give the focus tracker's last write a moment; never let a stuck disk hold the exit.
+	void Promise.race([focusFlushed, new Promise((resolve) => setTimeout(resolve, SHUTDOWN_FLUSH_TIMEOUT_MS))])
+		.finally(() => process.exit(0));
 }
 
 process.on("SIGINT", () => shutdown("SIGINT"));

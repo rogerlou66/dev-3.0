@@ -66,9 +66,18 @@ export interface PaneSessionEntry {
 	agentId: string | null;
 	/** Agent config ID used at launch time. */
 	configId: string | null;
+	/** The task picked no agent, so `agentId`/`configId` name the global default that
+	 *  ran. A resume keeps them; Start Fresh resolves the default again. */
+	agentFromDefault?: boolean;
 	/** Managed agent account used at launch time — re-injected on resume so a
 	 *  recovered session keeps running under the same account (absent → default). */
 	accountId?: string | null;
+	/** AWS profile entry the pane launched with (null = none); resume re-injects it. */
+	bedrockProfile?: string | null;
+	/** The pane's picked Claude account is the project folder's own login, so it runs in that
+	 *  folder and records no `accountId`. A resume passes this back, so the project's backend
+	 *  env (a Bedrock switch) stays off the session the way it was at launch. */
+	projectLogin?: boolean;
 	/** The agent CLI this pane runs, snapshotted at launch. Resume paths hold only
 	 *  a pane, and `agentCmd` alone cannot identify a differently named binary —
 	 *  without this a wrapper resumed as an unknown CLI, i.e. as a fresh launch
@@ -81,10 +90,15 @@ export interface PaneSessionEntry {
 	 *  recovery must look there, not in the task's own worktree store. Absent on every
 	 *  pane whose session began where the task lives. */
 	sessionOriginCwd?: string | null;
-	/** Saved for a later resume while no live pane runs it — a task woken with a
-	 *  plain shell. The pane reconciler never adopts or drops a parked entry; a
-	 *  resume of this pane clears the flag. */
+	/** Saved for a later resume while no live pane runs it (a plain-shell wake, or the last
+	 *  agent's pane closed). The pane reconciler never adopts or drops a parked entry;
+	 *  a resume of this pane clears the flag. */
 	parked?: boolean;
+	/** A one-shot bug-hunter pane: never parked, dropped when its pane is gone. */
+	hunter?: boolean;
+	/** The task's own agent pane, written by its launch. Only this pane may restore the
+	 *  task-level agent after another pane exits; entries saved before it lack the flag. */
+	main?: boolean;
 }
 
 /** Captured session state for agent recovery after tmux death / app restart. */

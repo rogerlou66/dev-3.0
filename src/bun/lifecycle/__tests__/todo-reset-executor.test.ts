@@ -79,20 +79,24 @@ vi.mock("../../rpc-handlers/shared", () => ({
 	notifyWatchedTaskEvent: vi.fn(),
 	notifyWatchedTaskStatusChange: vi.fn(),
 	pushCliAttention: vi.fn(),
+	dropQueuedQuestionsAttention: vi.fn(),
 }));
 
 
 vi.mock("../../worktree-trust", () => ({ forgetWorktreeTrust: vi.fn(async () => undefined) }));
 vi.mock("../../board-operations/task-notes", () => ({ addNote: vi.fn(async () => undefined) }));
 vi.mock("../../board-operations/runtime", () => ({ boardPorts: { push: vi.fn(), clearMergeNotification: vi.fn(), syncTerminalTitle: vi.fn() } }));
-vi.mock("../../agent-requests", () => ({ voidAgentRequest: vi.fn(() => false) }));
+vi.mock("../../agent-requests", () => ({ voidAgentRequestsForTask: vi.fn() }));
 vi.mock("../../board-operations/types", () => ({ AGENT_ACTOR: { kind: "agent" } }));
+vi.mock("../../scheduled-message-scheduler", () => ({ fireArmedMessageDraft: vi.fn(async () => undefined) }));
 
 import * as data from "../../data";
 import * as git from "../../git";
-import { voidAgentRequest } from "../../agent-requests";
+import { voidAgentRequestsForTask } from "../../agent-requests";
 import { addNote } from "../../board-operations/task-notes";
+import { getPushMessage } from "../../rpc-handlers/shared";
 import { AGENT_ACTOR } from "../../board-operations/types";
+import { fireArmedMessageDraft } from "../../scheduled-message-scheduler";
 import { executeLifecycleEffect, type LifecycleExecutionContext } from "../executor";
 import type { LifecycleEffect } from "../effects";
 import type { Project, Task } from "../../../shared/types";
@@ -100,7 +104,7 @@ import type { Project, Task } from "../../../shared/types";
 const TASK_ID = "aabbccdd-1111-2222-3333-444444444444";
 const PATH = "/wt/aabbccdd/worktree";
 const STARTED = "2026-09-25T10:00:00.000Z";
-const CONSENT = { worktreePath: PATH, lifecycleStartedAt: STARTED };
+const CONSENT = { worktreePath: PATH, lifecycleStartedAt: STARTED, attachedRepo: null };
 
 function project(): Project {
 	return { id: "proj-1", name: "P", path: "/repo", setupScript: "", devScript: "", cleanupScript: "", defaultBaseBranch: "main", createdAt: "" };
@@ -155,7 +159,7 @@ describe("persistResetTask — the one compare-and-set write (S2, T11, T12)", ()
 		expect(after.lifecycleStartedAt).toBeUndefined();
 		expect(after.runtimeState?.runtime).toBe("idle");
 		// S7: no approval about the ended run may land on the fresh card.
-		expect(vi.mocked(voidAgentRequest).mock.calls.map(([kind]) => kind).sort()).toEqual(["cancel", "complete", "launch", "reset"]);
+		expect(voidAgentRequestsForTask).toHaveBeenCalledWith(TASK_ID);
 	});
 
 	it("S8: drops messages queued for the stopped agent, keeps the card's own deferred start", async () => {
@@ -179,11 +183,15 @@ describe("persistResetTask — the one compare-and-set write (S2, T11, T12)", ()
 		expect(takeResetBranchOutcome(TASK_ID)).toBeNull();
 	});
 
-	it("writes nothing when another writer moved the task to a new run under the lock", async () => {
+	it("writes nothing, not even the scan floor, when another writer moved the task to a new run, and never resurrects a completed one", async () => {
 		const store = storeWith(liveTask({ lifecycleStartedAt: "2026-09-25T12:00:00.000Z" }));
 		await expect(executeLifecycleEffect(persist(), ctx(liveTask()))).rejects.toThrow(/changed elsewhere.*nothing was written/);
 		expect(store.get().status).toBe("review-by-user");
 		expect(store.get().worktreePath).toBe(PATH);
+		expect(store.get().codexScanFloorAt).toBeUndefined();
+
+		storeWith(liveTask({ status: "completed" }));
+		await expect(executeLifecycleEffect(persist(), ctx(liveTask()))).rejects.toThrow(/changed elsewhere/);
 	});
 
 	it("says the worktree is already gone when the CAS misses after removal", async () => {
@@ -192,23 +200,12 @@ describe("persistResetTask — the one compare-and-set write (S2, T11, T12)", ()
 		await expect(executeLifecycleEffect(persist(), context)).rejects.toThrow(/already removed — reset it again/);
 	});
 
-	it("refuses to resurrect a task that was completed meanwhile", async () => {
-		storeWith(liveTask({ status: "completed" }));
-		await expect(executeLifecycleEffect(persist(), ctx(liveTask()))).rejects.toThrow(/changed elsewhere/);
-	});
-
 	it("writes the Codex scan floor in the same compare-and-set, raising an older one", async () => {
 		const store = storeWith(liveTask({ codexScanFloorAt: "2026-01-01T00:00:00.000Z" }));
 		const before = Date.now();
 		await executeLifecycleEffect(persist(), ctx(liveTask()));
 		expect(Date.parse(store.get().codexScanFloorAt!)).toBeGreaterThanOrEqual(before);
 		expect(vi.mocked(data.updateTaskWith)).toHaveBeenCalledTimes(1);
-	});
-
-	it("writes no floor when the compare-and-set misses", async () => {
-		const store = storeWith(liveTask({ lifecycleStartedAt: "2026-09-25T12:00:00.000Z" }));
-		await expect(executeLifecycleEffect(persist(), ctx(liveTask()))).rejects.toThrow(/changed elsewhere/);
-		expect(store.get().codexScanFloorAt).toBeUndefined();
 	});
 });
 
@@ -250,24 +247,34 @@ describe("resetWorktree — owned branches only, noted first (S1, S4, S7)", () =
 });
 
 describe("episode end voids pending approvals", () => {
-	it.each(["completed", "cancelled"] as const)("%s voids an extra-agent launch for the ended run", async (status) => {
-		vi.mocked(data.updateTask).mockResolvedValue(liveTask({ status }));
-		await executeLifecycleEffect({ type: "persistTerminalTask", status, onError: "abort" } as LifecycleEffect, ctx(liveTask()));
-		expect(voidAgentRequest).toHaveBeenCalledWith("launch", TASK_ID);
-	});
-	it("persistTerminalTask voids a reset request for that task", async () => {
-		vi.mocked(data.updateTask).mockResolvedValue(liveTask({ status: "cancelled" }));
-		await executeLifecycleEffect({ type: "persistTerminalTask", status: "cancelled", onError: "abort" } as LifecycleEffect, ctx(liveTask()));
-		expect(voidAgentRequest).toHaveBeenCalledWith("reset", TASK_ID);
+	// Every kind, completion and cancellation included: a completion dialog left
+	// open after the board or a merged PR completed the task asks a second time.
+	it("completion and cancellation cancel pending messages, void every pending approval and write the Codex scan floor", async () => {
+		for (const status of ["completed", "cancelled"] as const) {
+			vi.clearAllMocks();
+			const task = liveTask({ scheduledMessages: [{ id: "reminder" }] as never });
+			vi.mocked(data.updateTask).mockImplementation(async (_p, _id, updates) => ({ ...task, ...updates }));
+			const before = Date.now();
+			await executeLifecycleEffect({ type: "persistTerminalTask", status, onError: "abort" } as LifecycleEffect, ctx(task));
+			const updates = vi.mocked(data.updateTask).mock.calls[0]![2];
+			expect(updates, status).toMatchObject({ status, scheduledMessages: null });
+			expect(Date.parse(updates.codexScanFloorAt!), status).toBeGreaterThanOrEqual(before);
+			expect(voidAgentRequestsForTask, status).toHaveBeenCalledWith(TASK_ID);
+		}
 	});
 
-	it("persistTerminalTask writes the Codex scan floor with the terminal status", async () => {
-		vi.mocked(data.updateTask).mockResolvedValue(liveTask({ status: "completed" }));
-		const before = Date.now();
-		await executeLifecycleEffect({ type: "persistTerminalTask", status: "completed", onError: "abort" } as LifecycleEffect, ctx(liveTask()));
-		const updates = vi.mocked(data.updateTask).mock.calls[0]![2];
-		expect(updates).toMatchObject({ status: "completed" });
-		expect(Date.parse(updates.codexScanFloorAt!)).toBeGreaterThanOrEqual(before);
+	it("deleting the task record voids every pending approval for it", async () => {
+		await executeLifecycleEffect({ type: "deleteTaskRecord", onError: "abort" } as LifecycleEffect, ctx(liveTask()));
+		expect(voidAgentRequestsForTask).toHaveBeenCalledWith(TASK_ID);
+	});
+});
+
+describe("taskRemoved push", () => {
+	it("announces a deleted task as removed from its project", async () => {
+		const push = vi.fn();
+		vi.mocked(getPushMessage).mockReturnValue(push);
+		await executeLifecycleEffect({ type: "push", message: "taskRemoved", onError: "continue" } as LifecycleEffect, ctx(liveTask()));
+		expect(push).toHaveBeenCalledWith("taskRemoved", { projectId: "proj-1", taskId: TASK_ID });
 	});
 });
 
@@ -279,5 +286,24 @@ describe("judgeFailureWorkspace fails closed (S-F1a)", () => {
 		expect(context.failureWorkspaceKept).toContain("could not be checked (EIO: i/o error)");
 		await executeLifecycleEffect({ type: "removeWorktree", allowDerivedPath: true, failureCleanup: true, onError: "continue" } as LifecycleEffect, context);
 		expect(git.removeWorktree).not.toHaveBeenCalled();
+	});
+});
+
+describe("notifyStatusChange — armed message draft (#2281)", () => {
+	const armed = { text: "then rebase", sendOnStop: true, updatedAt: "t0" };
+	const change = (to: Task["status"]) => ({ type: "notifyStatusChange", from: "in-progress", to }) as LifecycleEffect;
+
+	it("sends the armed draft when the agent stops", async () => {
+		await executeLifecycleEffect(change("review-by-user"), ctx(liveTask({ messageDraft: armed })));
+		await vi.waitFor(() => expect(fireArmedMessageDraft).toHaveBeenCalledWith(expect.objectContaining({ id: "proj-1" }), TASK_ID));
+	});
+
+	it("leaves it for any other move, and leaves an unarmed draft alone", async () => {
+		await executeLifecycleEffect(change("review-by-ai"), ctx(liveTask({ messageDraft: armed })));
+		// Has Questions is where every harness's PermissionRequest lands: an approval prompt may be open.
+		await executeLifecycleEffect(change("user-questions"), ctx(liveTask({ messageDraft: armed })));
+		await executeLifecycleEffect(change("user-questions"), ctx(liveTask({ messageDraft: { text: "notes", updatedAt: "t0" } })));
+		await new Promise((r) => setTimeout(r, 10));
+		expect(fireArmedMessageDraft).not.toHaveBeenCalled();
 	});
 });

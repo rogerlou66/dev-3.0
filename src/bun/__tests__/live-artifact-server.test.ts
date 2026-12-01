@@ -62,13 +62,11 @@ describe("live server guards", () => {
 		expect((await get(`/${TOKEN}/`, { host: `evil.example:${PORT}` })).status).toBe(421);
 	});
 
-	it("answers the browser's own favicon request quietly", async () => {
-		expect((await get("/favicon.ico")).status).toBe(204);
-	});
-
-	it("does not tell a wrong token from a missing page", async () => {
+	it("does not tell a wrong token from a missing page, and answers the favicon request quietly", async () => {
 		expect((await get("/nope/")).status).toBe(404);
 		expect((await get("/bcdefghijklmnopqrstuvwxy/")).status).toBe(404);
+		// The browser's own favicon request is answered quietly.
+		expect((await get("/favicon.ico")).status).toBe(204);
 	});
 
 	it("refuses writes that are not JSON or come from another origin", async () => {
@@ -105,7 +103,7 @@ describe("live server operations", () => {
 	it("writes as the user and logs the event for the agent", async () => {
 		const response = await post(`/${TOKEN}/api/set`, { collection: "cards", id: "c1", data: { answer: "approve" } });
 		expect(response.status).toBe(200);
-		const state = await readLiveState(project.path, task.id);
+		const state = await readLiveState(project, task.id);
 		expect(state.collections.cards.c1.updatedBy).toBe("user");
 		expect(state.events).toHaveLength(1);
 	});
@@ -144,5 +142,16 @@ describe("tokens", () => {
 		expect(token).toMatch(/^[A-Za-z0-9_-]{24}$/);
 		expect(findTokenOnDisk(token, [project])).toEqual({ projectId: "p1", taskId: task.id });
 		expect(findTokenOnDisk("zzzzzzzzzzzzzzzzzzzzzzzz", [project])).toBeNull();
+	});
+
+	it("finds a token stored under the project's in-project root, and still the home one", () => {
+		const inProject = { id: "p2", path: `${TEST_HOME}/in-project-repo`, storageRoot: "project" } as Project;
+		const token = "inprojecttokenabcdefghij";
+		const dir = `${inProject.path}/.dev3/worktrees/live-artifacts/${task.id}`;
+		mkdirSync(dir, { recursive: true });
+		writeFileSync(`${dir}/token`, token);
+		expect(findTokenOnDisk(token, [project, inProject])).toEqual({ projectId: "p2", taskId: task.id });
+		const minted = liveTokenFor(inProject, task.id);
+		expect(minted).toBe(token);
 	});
 });

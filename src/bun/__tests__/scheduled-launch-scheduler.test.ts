@@ -17,6 +17,8 @@ vi.mock("../account-router", () => ({
 }));
 const pushMessage = vi.fn();
 vi.mock("../rpc-handlers/shared-pure", () => ({ getPushMessage: () => pushMessage }));
+const tickLaunchAfter = vi.hoisted(() => vi.fn(async (..._args: unknown[]) => undefined));
+vi.mock("../launch-after", () => ({ tickLaunchAfter }));
 vi.mock("../logger", () => ({
 	createLogger: () => ({ debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() }),
 }));
@@ -55,26 +57,30 @@ afterEach(() => {
 });
 
 describe("scheduled-launch scheduler", () => {
-	it("fires a due launch on the first (startup) tick — offline catch-up", async () => {
+	it("fires a due launch on the first (startup) tick — offline catch-up — handing the same task list to the start-after pass", async () => {
 		const task = makeTask();
-		vi.mocked(data.loadTasks).mockResolvedValue([task] as never);
+		const tasks = [task];
+		vi.mocked(data.loadTasks).mockResolvedValue(tasks as never);
 		startScheduledLaunchScheduler();
 		await flush();
 		expect(fireScheduledLaunch).toHaveBeenCalledTimes(1);
 		expect(fireScheduledLaunch).toHaveBeenCalledWith(project, task);
+		expect(tickLaunchAfter).toHaveBeenCalledWith(project, tasks, expect.any(Number));
+		expect(data.loadTasks).toHaveBeenCalledTimes(1);
 	});
 
-	it("does not fire launches scheduled in the future", async () => {
-		const task = makeTask({ scheduledLaunch: { at: new Date(Date.now() + 3_600_000).toISOString() } });
-		vi.mocked(data.loadTasks).mockResolvedValue([task] as never);
+	it("still fires a due \"Start in\" launch when the start-after pass throws", async () => {
+		tickLaunchAfter.mockRejectedValueOnce(new Error("boom"));
+		vi.mocked(data.loadTasks).mockResolvedValue([makeTask()] as never);
 		startScheduledLaunchScheduler();
 		await flush();
-		expect(fireScheduledLaunch).not.toHaveBeenCalled();
+		expect(fireScheduledLaunch).toHaveBeenCalledTimes(1);
 	});
 
-	it("ignores stale scheduledLaunch on non-todo tasks", async () => {
-		const task = makeTask({ status: "in-progress" });
-		vi.mocked(data.loadTasks).mockResolvedValue([task] as never);
+	it("neither fires nor touches a launch scheduled in the future or a stale one on a non-todo task", async () => {
+		const future = makeTask({ id: "future", scheduledLaunch: { at: new Date(Date.now() + 3_600_000).toISOString() } });
+		const stale = makeTask({ id: "stale", status: "in-progress" });
+		vi.mocked(data.loadTasks).mockResolvedValue([future, stale] as never);
 		startScheduledLaunchScheduler();
 		await flush();
 		expect(fireScheduledLaunch).not.toHaveBeenCalled();

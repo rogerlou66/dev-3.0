@@ -9,7 +9,7 @@ vi.mock("../confirmTaskCompletion", () => ({ confirmTaskCompletion: vi.fn().mock
 vi.mock("../confirmTaskReset", () => ({ confirmTaskReset: vi.fn() }));
 vi.mock("../../task-sounds", () => ({ playTaskCompletionSound: vi.fn(() => true) }));
 
-import { LAUNCH_REQUESTED_EVENT, moveTaskToStatus } from "../moveTaskToStatus";
+import { LAUNCH_REQUESTED_EVENT, moveTaskToStatus, requestTaskLaunch } from "../moveTaskToStatus";
 import { api } from "../../rpc";
 import { toast } from "../../toast";
 import { confirmTaskReset } from "../confirmTaskReset";
@@ -18,7 +18,7 @@ const STARTED = "2026-09-25T10:00:00.000Z";
 const running = { id: "t1", projectId: "p1", status: "review-by-user", worktreePath: "/wt", lifecycleStartedAt: STARTED } as Task;
 const project = { id: "p1", name: "P", path: "/p" } as Project;
 const t = ((key: string) => key) as never;
-const consent = { worktreePath: "/wt", lifecycleStartedAt: STARTED };
+const consent = { worktreePath: "/wt", lifecycleStartedAt: STARTED, attachedRepo: null, approvedAttachedRepo: null };
 
 describe("moveTaskToStatus → To Do on a task with a run (T16)", () => {
 	beforeEach(() => {
@@ -93,12 +93,19 @@ describe("moveTaskToStatus → an active column on a To Do card (R1)", () => {
 
 	it("a legacy card that owns a worktree is reset (with consent) before the dialog opens", async () => {
 		const listener = captureLaunch();
-		vi.mocked(confirmTaskReset).mockResolvedValue({ worktreePath: "/wt", lifecycleStartedAt: null });
+		vi.mocked(confirmTaskReset).mockResolvedValue({ worktreePath: "/wt", lifecycleStartedAt: null, attachedRepo: null, approvedAttachedRepo: null });
 		vi.mocked(api.request.resetTaskToTodo).mockResolvedValue({ task: { ...clean, id: "t3" }, keptBranches: [] });
 		const legacy = { ...clean, id: "t3", worktreePath: "/wt", branchName: "dev3/task-t3" } as Task;
 		await moveTaskToStatus({ task: legacy, project, newStatus: "in-progress", dispatch: vi.fn(), t });
 		expect(api.request.resetTaskToTodo).toHaveBeenCalledTimes(1);
 		expect((listener.mock.calls[0]![0] as CustomEvent).detail.task).toMatchObject({ id: "t3", worktreePath: null, branchName: null });
+	});
+
+	it("adding attempts to a running task opens the dialog in that mode, with no reset", async () => {
+		const listener = captureLaunch();
+		expect(await requestTaskLaunch({ task: running, project, targetStatus: running.status, dispatch: vi.fn(), t, mode: "addAttempts" })).toBe(true);
+		expect(confirmTaskReset).not.toHaveBeenCalled();
+		expect((listener.mock.calls[0]![0] as CustomEvent).detail).toEqual({ task: running, project, targetStatus: "review-by-user", mode: "addAttempts" });
 	});
 
 	it("declining that reset opens nothing", async () => {

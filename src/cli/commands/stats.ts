@@ -1,4 +1,5 @@
 import type { AgentUsageDay, AgentUsageReport, ProductivityStatEvent, ProductivityStats, SystemMemorySnapshot, TaskUsageReport } from "../../shared/types";
+import { formatTaskRef } from "../../shared/task-refs";
 import type { AgentRateLimitsReport } from "../../shared/rate-limits";
 import type { PendingApprovalSummary } from "../../shared/agent-approval";
 import type { ModelRate } from "../../shared/agent-pricing";
@@ -188,6 +189,11 @@ async function usage(args: ParsedArgs, socketPath: string, context: CliContext |
 	moreLine(shown.length, newestFirst.length);
 	const cost = days.reduce((sum, d) => sum + d.costUsd, 0);
 	process.stdout.write(`\nTotal API-equivalent cost: $${cost.toFixed(2)}${days.some((d) => !d.fullyPriced) ? " (lower bound: some models have no known price, marked +)" : ""}.\n`);
+	// An older app answers without the split; say nothing rather than print zeros.
+	if (days.every((d) => typeof d.apiCostUsd === "number")) {
+		const sum = (pick: (d: AgentUsageDay) => number) => days.reduce((total, d) => total + pick(d), 0).toFixed(2);
+		process.stdout.write(`  API key spend: $${sum((d) => d.apiCostUsd)} · covered by subscriptions: $${sum((d) => d.subscriptionCostUsd)} · unclassified: $${sum((d) => d.unclassifiedCostUsd)}.\n`);
+	}
 }
 
 /** Codex writes carry no TTL, so they count in the total and in neither split. */
@@ -210,7 +216,7 @@ async function taskUsage(args: ParsedArgs, socketPath: string, context: CliConte
 		return;
 	}
 	const { totals, coverage } = report;
-	process.stdout.write(`Task #${report.seq} ${truncate(report.title, 60)} (${report.status})\n`);
+	process.stdout.write(`Task ${formatTaskRef(report.seq)} ${truncate(report.title, 60)} (${report.status})\n`);
 	process.stdout.write(`Working dir: ${report.workingDir}${report.worktreeExists ? "" : " (removed)"}\n\n`);
 	if (report.models.length === 0) {
 		process.stdout.write(`No agent usage found in this task's Claude or Codex transcripts${report.coverage.uncoveredArchivedSessions ? ` (${report.coverage.uncoveredArchivedSessions} archived session(s) have no transcript left)` : ""}.\n`);
@@ -254,7 +260,12 @@ async function limits(args: ParsedArgs, socketPath: string): Promise<void> {
 		return;
 	}
 	const rows = report.snapshots.flatMap((s) => {
-		const account = s.accountId ?? "system";
+		const account =
+			s.source === "kimi" && s.providerId
+				? (report.usageProviders?.find((p) => p.id === s.providerId)?.label ?? s.providerId)
+				: s.source === "agy"
+				? (s.accountLabel ?? s.accountId ?? "unknown")
+				: (s.accountId ?? "system");
 		if (s.windows.length === 0) return [[s.source, account, "-", "no limits reported", "-", formatWhen(s.capturedAt)]];
 		return s.windows.map((w) => [
 			s.source, account, w.id, `${Math.round(w.usedPercent)}%`, formatWhen(w.resetsAt), formatWhen(s.capturedAt),
@@ -352,7 +363,7 @@ async function approvalsList(args: ParsedArgs, socketPath: string, context: CliC
 		return;
 	}
 	printTable(
-		["KIND", "SEQ", "PROJECT", "TASK", "ASKED BY", "SINCE", "AUTO-APPROVES"],
+		["KIND", "SEQ", "PROJECT", "TASK", "ASKED BY", "SINCE", "AUTO-APPROVES", "REASON"],
 		pending.map((r) => [
 			r.kind,
 			r.seqLabel ?? r.taskId.slice(0, 8),
@@ -361,6 +372,7 @@ async function approvalsList(args: ParsedArgs, socketPath: string, context: CliC
 			r.requesterSenderId ? `sender ${r.requesterSenderId}` : r.requesterSeq !== null ? `#${r.requesterSeq}` : "-",
 			formatWhen(r.createdAt),
 			r.heldByUser ? "held by user" : formatWhen(r.autoApproveAt),
+			r.reason ? truncate(r.reason.replace(/\s+/g, " "), 40) : "-",
 		]),
 	);
 }

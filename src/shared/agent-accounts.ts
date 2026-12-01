@@ -87,10 +87,6 @@ export type ClaudeSlotModels = Partial<Record<ClaudeModelSlot, ClaudeSlotModel>>
  *  launch is not enough, they must be explicitly removed. */
 export const ENV_UNSET = "\u0000dev3:unset\u0000";
 
-/** Internal marker carried into launched Claude sessions so local statusline
- * telemetry can attribute a snapshot to the managed account that produced it. */
-export const DEV3_AGENT_ACCOUNT_ID_ENV = "DEV3_AGENT_ACCOUNT_ID";
-
 /** Every fixed env var the Claude API-profile mechanism can set. When the
  *  active selection does not set one of these, it is actively unset so a value
  *  leaked from a previously active profile (or the ambient shell) cannot hijack
@@ -132,6 +128,9 @@ export interface AgentAccountIdentity {
 	accountId: string | null;
 	/** Codex only: the person's `chatgpt_user_id`, when the id_token carries it. */
 	userId?: string | null;
+	/** Claude only: `organizationUuid`. One person (`accountId`) can sign in to
+	 *  several orgs with one email, and org names are not unique. */
+	organizationId?: string | null;
 }
 
 export interface AgentAccount {
@@ -162,6 +161,8 @@ export interface AgentAccountsState {
 		systemIdentity: AgentAccountIdentity | null;
 		/** New launches left on the default go to Auto (the usage-balanced router). */
 		autoDefault?: boolean;
+		/** Exclusion keys of the logins Auto never picks in any project. */
+		autoExcluded?: string[];
 	};
 	codex: {
 		accounts: AgentAccount[];
@@ -171,6 +172,8 @@ export interface AgentAccountsState {
 		currentIdentity: AgentAccountIdentity | null;
 		/** New launches left on the default go to Auto (the usage-balanced router). */
 		autoDefault?: boolean;
+		/** Exclusion keys of the logins Auto never picks in any project. */
+		autoExcluded?: string[];
 	};
 	omp: {
 		accounts: AgentAccount[];
@@ -269,12 +272,32 @@ export function codexPlanLabel(plan: string | null): string | null {
 	return plan.split("_").map(titleCaseToken).join(" ");
 }
 
+/** What a project's own env changes about Claude that a named login drops: the backend,
+ *  credentials, a gateway URL alone, or only the model ids. */
+export type ProjectClaudeBackend = "bedrock" | "vertex" | "foundry" | "env-auth" | "gateway" | "model";
+
 /** The Claude login a project's sessions really use when its env pins
  *  `CLAUDE_CONFIG_DIR`: the account then comes from that directory, not
  *  `~/.claude`. `configDir` is null when the project does not pin one. */
 export interface ProjectClaudeLogin {
 	configDir: string | null;
 	identity: AgentAccountIdentity | null;
+}
+
+/** Where one launch-picker choice runs a Claude session, as the launcher resolves it. */
+export interface ClaudePickLaunch {
+	/** The session runs in the project's pinned Claude folder. */
+	projectFolder: boolean;
+	/** What the project env changes about Claude that reaches the session; null when it changes nothing or the pick drops it. */
+	backend: ProjectClaudeBackend | null;
+}
+
+/** Each launch-picker row's answer for one project, and for one task's saved conversation on a resume. */
+export interface ClaudePickLaunches {
+	/** No pick: the launch keeps the default. */
+	none: ClaudePickLaunch;
+	/** Each managed Claude account, by id. A resume leaves out an account it would refuse to switch to. */
+	accounts: Record<string, ClaudePickLaunch>;
 }
 
 /** One login pinned by at least one project's `CLAUDE_CONFIG_DIR`, with the
@@ -284,6 +307,8 @@ export interface PinnedClaudeLogin {
 	configDir: string;
 	identity: AgentAccountIdentity | null;
 	projectNames: string[];
+	/** The managed account this folder is signed in to: its readings are that account's. */
+	accountId: string | null;
 }
 
 /** `/home/me/x/.claude` -> `.../x/.claude`; short paths stay whole. */
@@ -304,7 +329,16 @@ export function parseClaudeIdentity(claudeJson: unknown): AgentAccountIdentity |
 		plan,
 		planLabel: claudePlanLabel(plan),
 		accountId: asString(oauth.accountUuid),
+		organizationId: asString(oauth.organizationUuid),
 	};
+}
+
+/** Whether two Claude identities are one login: the same person in the same org.
+ *  The org uuid decides when both carry it; the name is only a fallback. */
+export function sameClaudeLogin(a: AgentAccountIdentity | null | undefined, b: AgentAccountIdentity | null | undefined): boolean {
+	if (!a?.accountId || a.accountId !== b?.accountId) return false;
+	if (a.organizationId && b.organizationId) return a.organizationId === b.organizationId;
+	return (a.organization ?? null) === (b.organization ?? null);
 }
 
 /** Decode a JWT payload without verifying the signature (local trust, display only). */
@@ -419,6 +453,19 @@ export function providerLoginsIdentity(logins: ProviderLogin[]): AgentAccountIde
 /** Compact, display-safe prefix for a Codex ChatGPT workspace id. */
 export function shortCodexWorkspaceId(identity: AgentAccountIdentity | null): string | null {
 	return identity?.accountId?.slice(0, 8) ?? null;
+}
+
+/** Whether a Codex identity's unnamed workspace id must show: only when its email (case-insensitive)
+ *  appears with two or more different workspace ids among the managed logins and `~/.codex`.
+ *  The same email and id twice is one login (a managed account and its `~/.codex` twin). */
+export function codexWorkspaceIdNeeded(state: AgentAccountsState): (identity: AgentAccountIdentity | null) => boolean {
+	const ids = new Map<string, Set<string>>();
+	for (const identity of [state.codex.currentIdentity, ...state.codex.accounts.map((a) => a.identity)]) {
+		if (!identity?.email || !identity.accountId) continue;
+		const email = identity.email.toLowerCase();
+		ids.set(email, (ids.get(email) ?? new Set()).add(identity.accountId));
+	}
+	return (identity) => !!identity?.email && (ids.get(identity.email.toLowerCase())?.size ?? 0) > 1;
 }
 
 /** Default display label for a freshly added account. */

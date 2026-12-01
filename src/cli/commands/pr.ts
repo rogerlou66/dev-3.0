@@ -3,9 +3,10 @@ import type { ParsedArgs } from "../args";
 import { exitError, exitUsage } from "../output";
 import { readProjectDirect, readTaskDirect, type CliContext } from "../context";
 import { rejectUnknownFlags } from "../flag-validation";
+import { taskProtocolMode } from "../../shared/types";
 import { CLI_EXIT_CODE_GH_TLS_UNVERIFIED, CLI_EXIT_CODE_GH_UNAVAILABLE } from "../../shared/cli-exit-codes";
 
-const USAGE = `Usage: dev3 pr create --title "..." [--description "..."] [--base <branch>] [--draft] [--auto-merge[=squash|merge|rebase]]
+const USAGE = `Usage: dev3 pr create --title "..." [--description "..."] [--base <branch>] [--draft] [--assignee <login>] [--auto-merge[=squash|merge|rebase]]
        dev3 pr auto-merge [<number|url>] [--strategy squash|merge|rebase] [--off]
        dev3 pr watch [--until ci|merged] [--pr <N>] [--task <id>] [--project <id>] [--off|--list]`;
 
@@ -101,7 +102,7 @@ async function setAutoMerge(args: ParsedArgs, context: CliContext | null, deps: 
 async function createPr(args: ParsedArgs, context: CliContext | null, deps: PrDeps): Promise<void> {
 	// Deliberately no `--task`: the pull request is opened for the branch checked
 	// out HERE, so naming another task would push one branch and describe another.
-	rejectUnknownFlags(args, ["title", "description", "base", "draft", "auto-merge"]);
+	rejectUnknownFlags(args, ["title", "description", "base", "draft", "assignee", "auto-merge"]);
 
 	const title = (args.flags.title ?? "").trim();
 	if (!title) exitUsage(`--title is required.\n${USAGE}`);
@@ -112,6 +113,7 @@ async function createPr(args: ParsedArgs, context: CliContext | null, deps: PrDe
 	if (args.flags.description === "true") {
 		exitUsage('--description needs a value: --description "..." , --description @file, or drop the flag.');
 	}
+	const assignees = resolveAssignees(args);
 
 	const cwd = context?.worktreePath ?? deps.cwd;
 	deps = withProjectGitHubAccount(deps, context, cwd);
@@ -122,11 +124,16 @@ async function createPr(args: ParsedArgs, context: CliContext | null, deps: PrDe
 	if (base && base === branch) {
 		exitError(
 			`The current branch IS the base branch (${branch}) — there is nothing to open a pull request from.`,
-			"Create a branch, commit the work, and run this again.",
+			inSharedFolder(context)
+				? "This folder is shared with other tasks, so do not create or switch a branch here: open the PR from a worktree of this repository, or ask the user."
+				: "Create a branch, commit the work, and run this again.",
 		);
 	}
 
-	const push = deps.run("git", ["push", "--set-upstream", "origin", branch], cwd);
+	// An explicit `<branch>:refs/heads/<branch>` refspec: with a bare `<branch>` and
+	// `push.default=upstream`, git maps the push onto the inherited upstream — the
+	// base, for a task branch renamed with `git branch -m` (#2289).
+	const push = deps.run("git", ["push", "--set-upstream", "origin", `${branch}:refs/heads/${branch}`], cwd);
 	if (push.status !== 0) {
 		exitError(`git push failed for branch ${branch}`, push.stderr.trim() || push.stdout.trim());
 	}
@@ -134,6 +141,7 @@ async function createPr(args: ParsedArgs, context: CliContext | null, deps: PrDe
 	const ghArgs = ["pr", "create", "--title", title, "--body", args.flags.description?.trim() ?? ""];
 	if (base) ghArgs.push("--base", base);
 	if (draft) ghArgs.push("--draft");
+	for (const login of assignees) ghArgs.push("--assignee", login);
 
 	const created = deps.run("gh", ghArgs, cwd);
 	if (created.status !== 0) {
@@ -162,8 +170,29 @@ async function createPr(args: ParsedArgs, context: CliContext | null, deps: PrDe
 		process.stdout.write(`Auto-merge   enabled (${mergeMethod})\n`);
 	}
 	if (context?.taskId) {
-		process.stdout.write("Waiting on CI or merge? `dev3 pr watch [--until merged]` — dev3 messages you; do not poll gh.\n");
+		const virtual = readProjectDirect(context.projectId)?.kind === "virtual";
+		process.stdout.write(
+			virtual
+				? "PR watch is not available for Operations tasks yet — check the pull request with gh.\n"
+				: "Waiting on CI or merge? `dev3 pr watch [--until merged]` — dev3 messages you; do not poll gh.\n",
+		);
 	}
+}
+
+/**
+ * `--assignee` logins, repeatable or comma-separated like `gh pr create --assignee`.
+ * Only what was passed: nothing is ever assigned by default or inferred.
+ */
+function resolveAssignees(args: ParsedArgs): string[] {
+	const raw = args.repeated?.assignee ?? (args.flags.assignee !== undefined ? [args.flags.assignee] : []);
+	const logins = raw.flatMap((value) => {
+		if (value === "true") exitUsage("--assignee needs a login: --assignee <login>[,<login>...], or drop the flag.");
+		return value.split(",").map((login) => login.trim()).filter(Boolean);
+	});
+	if (raw.length > 0 && logins.length === 0) {
+		exitUsage("--assignee needs a login: --assignee <login>[,<login>...], or drop the flag.");
+	}
+	return logins;
 }
 
 /**
@@ -310,6 +339,14 @@ function currentBranch(cwd: string, deps: PrDeps): string {
 		exitError("HEAD is detached — check out a branch before opening a pull request");
 	}
 	return branch;
+}
+
+/** Whether this task runs in a project folder other tasks share, where moving HEAD moves it for all of them. */
+function inSharedFolder(context: CliContext | null): boolean {
+	if (!context?.taskId) return false;
+	const project = readProjectDirect(context.projectId);
+	const task = readTaskDirect(context.projectId, context.taskId);
+	return !!project && !!task && taskProtocolMode(project, task) === "shared-folder";
 }
 
 /**

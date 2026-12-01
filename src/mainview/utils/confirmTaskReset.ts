@@ -2,7 +2,7 @@ import { api } from "../rpc";
 import { confirm } from "../confirm";
 import { taskDialogInfo } from "./taskDialogInfo";
 import { unsavedWorkWarning } from "./confirmTaskCompletion";
-import { taskResetConsent, type Project, type Task, type TaskResetConsent } from "../../shared/types";
+import { isAttachedRepoInTaskFolder, isOpsWorktreeTask, taskResetConsent, taskUsesWorktree, type Project, type Task, type TaskResetConsent } from "../../shared/types";
 import type { TFunction } from "../i18n";
 
 /**
@@ -17,19 +17,27 @@ export async function confirmTaskReset(
 	t: TFunction,
 	onOpenTask?: () => void,
 ): Promise<TaskResetConsent | null> {
-	const consent = taskResetConsent(task);
-	const virtual = project.kind === "virtual";
+	const keepsFolder = !taskUsesWorktree(project, task);
 	const branch = task.branchName;
-	const unsaved = task.worktreePath && !virtual && !task.existingBranch
-		? api.request.getUnsavedWork({ taskId: task.id, projectId: project.id })
+	const opsWorktree = isOpsWorktreeTask(task);
+	const inOwnFolder = isAttachedRepoInTaskFolder(task);
+	// Only a repo whose unsaved-work check succeeded is approved for removal.
+	let checkedAttachedRepo: string | null = null;
+	const unsaved = task.worktreePath && ((!keepsFolder && !task.existingBranch) || opsWorktree || inOwnFolder)
+		? api.request.getUnsavedWork({ taskId: task.id, projectId: project.id, expectedAttachedRepo: task.attachedRepo ?? null }).then((status) => {
+			checkedAttachedRepo = task.attachedRepo ?? null;
+			return status;
+		})
 		: null;
 	const approved = await confirm({
 		title: t("task.confirmResetTitle"),
-		message: virtual
-			? t("task.confirmResetMessageVirtual")
-			: branch
-				? t("task.confirmResetMessage", { branch })
-				: t("task.confirmResetMessageNoBranch"),
+		message: opsWorktree
+			? t("task.confirmResetMessageOpsWorktree", { branch: branch ?? "" })
+			: keepsFolder
+				? t("task.confirmResetMessageVirtual") + (inOwnFolder ? `\n\n${t("task.attachedWorktreeNote")}` : "")
+				: branch
+					? t("task.confirmResetMessage", { branch })
+					: t("task.confirmResetMessageNoBranch"),
 		confirmLabel: t("task.confirmResetLabel"),
 		cancelLabel: t("task.confirmResetCancel"),
 		danger: true,
@@ -44,5 +52,5 @@ export async function confirmTaskReset(
 			}
 			: undefined,
 	});
-	return approved ? consent : null;
+	return approved ? taskResetConsent(task, inOwnFolder ? checkedAttachedRepo : null) : null;
 }

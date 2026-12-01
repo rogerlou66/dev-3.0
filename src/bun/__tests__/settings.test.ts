@@ -12,7 +12,7 @@ vi.mock("../paths", () => ({
 	DEV3_HOME: TEST_HOME,
 }));
 
-import { saveSettings, loadSettings, loadSettingsSync, type GlobalSettings } from "../settings";
+import { saveSettings, loadSettings, loadSettingsSync, LogRetentionChangedError, readLogRetentionForPrune, readSettingsFileStrict, type GlobalSettings } from "../settings";
 
 function makeSettings(overrides: Partial<GlobalSettings> = {}): GlobalSettings {
 	return {
@@ -36,7 +36,7 @@ describe("saveSettings", () => {
 		rmSync(TEST_HOME, { recursive: true, force: true });
 	});
 
-	it("round-trips the cmux preset without changing the saved theme preference", async () => {
+	it("normalizes the legacy cmux preset into the unified theme selection", async () => {
 		vi.spyOn(Bun, "write").mockImplementation(async (target, data) => {
 			writeFileSync(String(target), String(data), "utf-8");
 			return 0;
@@ -44,7 +44,7 @@ describe("saveSettings", () => {
 		await saveSettings(makeSettings({ appearancePreset: "cmux", theme: "light" }));
 		for (const settings of [await loadSettings(), loadSettingsSync()]) {
 			expect(settings.appearancePreset).toBe("cmux");
-			expect(settings.theme).toBe("light");
+			expect(settings.theme).toBe("cmux");
 		}
 	});
 
@@ -54,11 +54,80 @@ describe("saveSettings", () => {
 		expect(loadSettingsSync().appearancePreset).toBe("default");
 	});
 
+	it("keeps theme choices readable while alternating with an older preset-only build", async () => {
+		vi.spyOn(Bun, "write").mockImplementation(async (target, data) => {
+			writeFileSync(String(target), String(data), "utf-8");
+			return 0;
+		});
+		for (const theme of ["system", "dark", "light", "beige", "clarity", "cmux"] as const) {
+			const appearancePreset = theme === "cmux" || theme === "clarity" ? theme : "default";
+			await saveSettings(makeSettings({ theme, appearancePreset }));
+			const saved = JSON.parse(readFileSync(settingsPath, "utf-8"));
+			expect(saved).toMatchObject({ theme, appearancePreset });
+			expect(loadSettingsSync().theme).toBe(theme);
+			if (theme === "cmux" || theme === "clarity") {
+				delete saved.theme;
+				writeFileSync(settingsPath, JSON.stringify(saved));
+				expect((await loadSettings()).theme).toBe(theme);
+				saved.appearancePreset = "default";
+				saved.theme = "light";
+				writeFileSync(settingsPath, JSON.stringify(saved));
+				expect(loadSettingsSync()).toMatchObject({ theme: "light", appearancePreset: "default", resolvedTheme: "light" });
+			}
+		}
+	});
+
+	it("honors an older build clearing a preset even when the new theme key is stale", () => {
+		writeFileSync(settingsPath, JSON.stringify(makeSettings({ theme: "clarity", appearancePreset: "default", resolvedTheme: "dark" })));
+		expect(loadSettingsSync()).toMatchObject({ theme: "dark", appearancePreset: "default" });
+	});
+
+	it("reads legacy Antigravity selections through the upstream preset without rewriting settings", async () => {
+		const raw = JSON.stringify(makeSettings({ defaultAgentId: "builtin-antigravity", defaultConfigId: "antigravity-bypass" }));
+		writeFileSync(settingsPath, raw);
+		for (const settings of [await loadSettings(), loadSettingsSync()]) {
+			expect(settings).toMatchObject({ defaultAgentId: "builtin-agy", defaultConfigId: "agy-bypass-neon-high" });
+		}
+		expect(readFileSync(settingsPath, "utf-8")).toBe(raw);
+	});
+
+	it("normalizes automatic hibernation safely in both settings readers", async () => {
+		for (const value of [undefined, -1, 0, 0.5, "60", null, 43_201, 60]) {
+			writeFileSync(settingsPath, JSON.stringify(makeSettings({ autoHibernateMinutes: value as number })));
+			for (const loaded of [await loadSettings(), loadSettingsSync()]) {
+				expect(loaded.autoHibernateMinutes).toBe(value === 60 ? 60 : 0);
+				expect(loaded.autoHibernateConfirmMinutes).toBe(30);
+			}
+		}
+	});
+
+	it("keeps automatic hibernation and cleanup off for missing or corrupt settings", async () => {
+		for (const raw of [undefined, "{broken", "null", "[]"]) {
+			if (raw === undefined) rmSync(settingsPath, { force: true });
+			else writeFileSync(settingsPath, raw);
+			for (const loaded of [await loadSettings(), loadSettingsSync()]) {
+				expect(loaded.autoHibernateMinutes).toBe(0);
+				expect(loaded.autoCleanupTaskHistory).toBe(false);
+			}
+		}
+	});
+
+	it("persists the confirmation delay and normalizes malformed on-disk values", async () => {
+		for (const value of [undefined, -1, 0, 0.5, "15", null, 43_201, 15]) {
+			writeFileSync(settingsPath, JSON.stringify(makeSettings({ autoHibernateConfirmMinutes: value as number })));
+			for (const loaded of [await loadSettings(), loadSettingsSync()]) {
+				expect(loaded.autoHibernateConfirmMinutes).toBe(value === 15 ? 15 : 30);
+			}
+		}
+	});
+
 	it("starts only a fresh installation in Simplified Mode, in both loaders", async () => {
 		for (const settings of [await loadSettings(), loadSettingsSync()]) {
 			expect(settings.simplifiedMode).toBe(true);
 			expect(settings.simplifiedModeSource).toBe("fresh");
 			expect(settings.personalHiddenControls).toEqual([]);
+			expect(settings.hiddenControls).toContain("builtin:session.bug-hunters");
+			// The pre-registry name rides along for older installed versions.
 			expect(settings.hiddenControls).toContain("bug-hunters");
 		}
 	});
@@ -86,7 +155,7 @@ describe("saveSettings", () => {
 		}) as ReturnType<typeof Bun.file>);
 		const loaded = await loadSettings();
 		expect(loaded.simplifiedMode).toBe(false);
-		expect(loaded.personalHiddenControls).toEqual(["bug-hunters"]);
+		expect(loaded.personalHiddenControls).toEqual(["builtin:session.bug-hunters", "bug-hunters"]);
 		expect(JSON.parse(readFileSync(settingsPath, "utf-8"))).toEqual(winner);
 	});
 
@@ -102,8 +171,8 @@ describe("saveSettings", () => {
 		const settings = await loadSettings();
 		expect(settings.simplifiedMode).toBe(false);
 		expect(settings.simplifiedModeSource).toBe("existing");
-		expect(settings.personalHiddenControls).toEqual(["bug-hunters"]);
-		expect(settings.hiddenControls).toEqual(["bug-hunters"]);
+		expect(settings.personalHiddenControls).toEqual(["builtin:session.bug-hunters", "bug-hunters"]);
+		expect(settings.hiddenControls).toEqual(["builtin:session.bug-hunters", "bug-hunters"]);
 	});
 
 	it("preserves explicit disabled mode and personal hides through save and reload", async () => {
@@ -115,7 +184,15 @@ describe("saveSettings", () => {
 		const settings = await loadSettings();
 		expect(settings.simplifiedMode).toBe(false);
 		expect(settings.simplifiedModeSource).toBe("fresh");
-		expect(settings.personalHiddenControls).toEqual(["bug-hunters"]);
+		expect(settings.personalHiddenControls).toEqual(["builtin:session.bug-hunters", "bug-hunters"]);
+	});
+
+	it("keeps the task-header layout and drops a malformed one", async () => {
+		const layout = { order: { session: ["builtin:session.hibernate"] }, overflow: ["builtin:git.merge"] };
+		writeFileSync(settingsPath, JSON.stringify(makeSettings({ taskHeaderLayout: layout })));
+		expect((await loadSettings()).taskHeaderLayout).toEqual(layout);
+		writeFileSync(settingsPath, JSON.stringify({ ...makeSettings(), taskHeaderLayout: { order: "nope", overflow: [1, ""] } }));
+		expect((await loadSettings()).taskHeaderLayout).toBeUndefined();
 	});
 
 	it("does not enable Simplified Mode after a corrupt existing settings file", async () => {
@@ -141,113 +218,87 @@ describe("saveSettings", () => {
 		expect(JSON.parse(readFileSync(settingsPath, "utf-8"))).toEqual(previousSettings);
 	});
 
-	it("defaults importShellEnv to on (undefined) and only stores it when explicitly disabled", async () => {
-		// No file → default: undefined means "on" (consumers gate with `!== false`).
-		expect((await loadSettings()).importShellEnv).toBeUndefined();
-
-		// Explicit false is preserved so users can opt into an isolated environment.
-		writeFileSync(settingsPath, JSON.stringify(makeSettings({ importShellEnv: false }), null, 2), "utf-8");
-		expect((await loadSettings()).importShellEnv).toBe(false);
-
-		// Explicit true normalizes back to undefined (the default-on representation).
-		writeFileSync(settingsPath, JSON.stringify(makeSettings({ importShellEnv: true }), null, 2), "utf-8");
-		expect((await loadSettings()).importShellEnv).toBeUndefined();
+	it("stores each boolean flag per its default: absent stays absent, explicit choices per field", async () => {
+		// [field, loaded when absent, loaded from false, loaded from true]
+		const cases: Array<[keyof GlobalSettings, boolean | undefined, boolean | undefined, boolean | undefined]> = [
+			// Default-on: consumers gate with `!== false`; explicit true normalizes back to absent.
+			["importShellEnv", undefined, false, undefined],
+			["prOriginTaskLink", undefined, false, undefined],
+			// Legacy key of the removed low-battery feature: `true` is the proof startup needs
+			// to delete dev3's files, and the `false` it stores afterwards must survive.
+			["lowBatteryEnabled", undefined, false, true],
+			// Default-on, but both explicit choices survive (absent reads as "on").
+			["experimentalAgentTraffic", undefined, false, true],
+			["experimentalTerminalBidi", undefined, false, true],
+			// Default-off: only an explicit true is a stored opt-in.
+			["freezeDiagnosticsEnabled", undefined, undefined, true],
+			// Absent = the docked panel; an explicit false is a choice and must survive a restart.
+			["openArtifactsInPopup", undefined, false, true],
+		];
+		for (const [field, absent, fromFalse, fromTrue] of cases) {
+			rmSync(settingsPath, { force: true });
+			expect((await loadSettings())[field], `${field} absent`).toBe(absent);
+			writeFileSync(settingsPath, JSON.stringify(makeSettings({ [field]: false }), null, 2), "utf-8");
+			expect((await loadSettings())[field], `${field} false`).toBe(fromFalse);
+			writeFileSync(settingsPath, JSON.stringify(makeSettings({ [field]: true }), null, 2), "utf-8");
+			expect((await loadSettings())[field], `${field} true`).toBe(fromTrue);
+		}
 	});
 
-	it("preserves the retired PR backlink opt-out for older installed versions", async () => {
-		// The current app no longer consumes this preference.
-		expect((await loadSettings()).prOriginTaskLink).toBeUndefined();
-
-		writeFileSync(settingsPath, JSON.stringify(makeSettings({ prOriginTaskLink: false }), null, 2), "utf-8");
+	// Opt-in: an install that never chose must stay silent on every agent turn.
+	it("defaults both needs-you chimes to off and keeps an explicit choice", async () => {
 		const loaded = await loadSettings();
-		expect(loaded.prOriginTaskLink).toBe(false);
+		expect(loaded.playSoundOnTaskQuestions).toBeUndefined();
+		expect(loaded.playSoundOnTaskReview).toBeUndefined();
+
+		writeFileSync(settingsPath, JSON.stringify(makeSettings({ playSoundOnTaskQuestions: true, playSoundOnTaskReview: false }), null, 2), "utf-8");
+		const split = await loadSettings();
+		expect(split.playSoundOnTaskQuestions).toBe(true);
+		expect(split.playSoundOnTaskReview).toBe(false);
+	});
+
+	// An older co-installed build reads only the legacy key, and must never chime more than the split asks.
+	it("writes the legacy needs-you key as on only while both new toggles are on", async () => {
 		vi.spyOn(Bun, "write").mockImplementation(async (target, data) => {
 			writeFileSync(String(target), String(data), "utf-8");
 			return 0;
 		});
-		await saveSettings(loaded);
-		expect(JSON.parse(readFileSync(settingsPath, "utf-8")).prOriginTaskLink).toBe(false);
+		const legacyOnDisk = async (s: Partial<GlobalSettings>) => {
+			await saveSettings(makeSettings(s));
+			return JSON.parse(readFileSync(settingsPath, "utf-8")).playSoundOnTaskNeedsYou;
+		};
 
-		// Explicit true normalizes back to undefined — the default-on representation.
-		writeFileSync(settingsPath, JSON.stringify(makeSettings({ prOriginTaskLink: true }), null, 2), "utf-8");
-		expect((await loadSettings()).prOriginTaskLink).toBeUndefined();
+		expect(await legacyOnDisk({ playSoundOnTaskQuestions: true, playSoundOnTaskReview: true })).toBe(true);
+		expect(await legacyOnDisk({ playSoundOnTaskQuestions: true, playSoundOnTaskReview: false })).toBe(false);
+		expect(await legacyOnDisk({})).toBe(false);
+
+		// The written legacy value never overrides the toggles it was derived from.
+		await saveSettings(makeSettings({ playSoundOnTaskQuestions: true, playSoundOnTaskReview: false }));
+		const loaded = await loadSettings();
+		expect(loaded.playSoundOnTaskQuestions).toBe(true);
+		expect(loaded.playSoundOnTaskReview).toBe(false);
 	});
 
-	/**
-	 * Legacy key of the removed low-battery feature: `true` is the proof startup needs
-	 * to delete dev3's files, and the `false` it stores afterwards must survive.
-	 */
-	it("passes the legacy lowBatteryEnabled key through in both polarities", async () => {
-		expect((await loadSettings()).lowBatteryEnabled).toBeUndefined();
+	it("migrates the legacy needs-you toggle into both new toggles", async () => {
+		const write = (s: Record<string, unknown>) =>
+			writeFileSync(settingsPath, JSON.stringify(makeSettings(s as Partial<GlobalSettings>), null, 2), "utf-8");
 
-		writeFileSync(settingsPath, JSON.stringify(makeSettings({ lowBatteryEnabled: true }), null, 2), "utf-8");
-		expect((await loadSettings()).lowBatteryEnabled).toBe(true);
+		write({ playSoundOnTaskNeedsYou: true });
+		const on = await loadSettings();
+		expect(on.playSoundOnTaskQuestions).toBe(true);
+		expect(on.playSoundOnTaskReview).toBe(true);
+		expect(on).not.toHaveProperty("playSoundOnTaskNeedsYou");
 
-		writeFileSync(settingsPath, JSON.stringify(makeSettings({ lowBatteryEnabled: false }), null, 2), "utf-8");
-		expect((await loadSettings()).lowBatteryEnabled).toBe(false);
-	});
+		write({ playSoundOnTaskNeedsYou: false });
+		const off = await loadSettings();
+		expect(off.playSoundOnTaskQuestions).toBeUndefined();
+		expect(off.playSoundOnTaskReview).toBeUndefined();
 
-	/**
-	 * Agent traffic is default-on, so absent must stay absent (the renderer reads it
-	 * as "on") while an explicit false survives as the user's opt-out.
-	 */
-	it("keeps both explicit agent-traffic choices and stores no default", async () => {
-		expect((await loadSettings()).experimentalAgentTraffic).toBeUndefined();
-
-		writeFileSync(settingsPath, JSON.stringify(makeSettings({ experimentalAgentTraffic: false }), null, 2), "utf-8");
-		expect((await loadSettings()).experimentalAgentTraffic).toBe(false);
-
-		writeFileSync(settingsPath, JSON.stringify(makeSettings({ experimentalAgentTraffic: true }), null, 2), "utf-8");
-		expect((await loadSettings()).experimentalAgentTraffic).toBe(true);
-	});
-
-	/**
-	 * Freeze diagnostics is default-off: only an explicit true is a stored opt-in,
-	 * so a stray `false` never keeps the key alive on disk.
-	 */
-	it("stores only an explicit freeze-diagnostics opt-in", async () => {
-		expect((await loadSettings()).freezeDiagnosticsEnabled).toBeUndefined();
-
-		writeFileSync(settingsPath, JSON.stringify(makeSettings({ freezeDiagnosticsEnabled: false }), null, 2), "utf-8");
-		expect((await loadSettings()).freezeDiagnosticsEnabled).toBeUndefined();
-
-		writeFileSync(settingsPath, JSON.stringify(makeSettings({ freezeDiagnosticsEnabled: true }), null, 2), "utf-8");
-		expect((await loadSettings()).freezeDiagnosticsEnabled).toBe(true);
-	});
-
-	/** Terminal bidi is default-on too: an explicit false is the opt-out and must survive. */
-	it("keeps both explicit terminal-bidi choices and stores no default", async () => {
-		expect((await loadSettings()).experimentalTerminalBidi).toBeUndefined();
-
-		writeFileSync(settingsPath, JSON.stringify(makeSettings({ experimentalTerminalBidi: false }), null, 2), "utf-8");
-		expect((await loadSettings()).experimentalTerminalBidi).toBe(false);
-
-		writeFileSync(settingsPath, JSON.stringify(makeSettings({ experimentalTerminalBidi: true }), null, 2), "utf-8");
-		expect((await loadSettings()).experimentalTerminalBidi).toBe(true);
-	});
-
-	// Absent = the docked artifact panel, which is what every existing install gets
-	// without ever being asked. An explicit false is the user picking the panel and
-	// must survive a restart as a choice, not collapse back into "unset".
-	it("defaults openArtifactsInPopup to off and keeps both explicit choices", async () => {
-		expect((await loadSettings()).openArtifactsInPopup).toBeUndefined();
-
-		writeFileSync(settingsPath, JSON.stringify(makeSettings({ openArtifactsInPopup: true }), null, 2), "utf-8");
-		expect((await loadSettings()).openArtifactsInPopup).toBe(true);
-
-		writeFileSync(settingsPath, JSON.stringify(makeSettings({ openArtifactsInPopup: false }), null, 2), "utf-8");
-		expect((await loadSettings()).openArtifactsInPopup).toBe(false);
-	});
-
-	// Opt-in: an install that never chose must stay silent on every agent turn.
-	it("defaults the needs-you chime to off and stores only an explicit opt-in", async () => {
-		expect((await loadSettings()).playSoundOnTaskNeedsYou).toBeUndefined();
-
-		writeFileSync(settingsPath, JSON.stringify(makeSettings({ playSoundOnTaskNeedsYou: true }), null, 2), "utf-8");
-		expect((await loadSettings()).playSoundOnTaskNeedsYou).toBe(true);
-
-		writeFileSync(settingsPath, JSON.stringify(makeSettings({ playSoundOnTaskNeedsYou: false }), null, 2), "utf-8");
-		expect((await loadSettings()).playSoundOnTaskNeedsYou).toBeUndefined();
+		// A choice made on the new toggles wins over the legacy value.
+		write({ playSoundOnTaskNeedsYou: true, playSoundOnTaskReview: false });
+		const chosen = await loadSettings();
+		expect(chosen.playSoundOnTaskQuestions).toBe(true);
+		expect(chosen.playSoundOnTaskReview).toBe(false);
 	});
 
 	// The dev3 template is the default, so only the two other modes are stored.
@@ -279,6 +330,10 @@ describe("saveSettings", () => {
 		writeFileSync(settingsPath, JSON.stringify(makeSettings({ tipsDisabled: true }), null, 2), "utf-8");
 		expect((await loadSettings()).tipsDisabled).toBe(true);
 		expect(loadSettingsSync().tipsDisabled).toBe(true);
+
+		// Upgrade-safe: an older settings.json without tipsDisabled loads with the flag absent.
+		writeFileSync(settingsPath, JSON.stringify(makeSettings(), null, 2), "utf-8");
+		expect((await loadSettings()).tipsDisabled).toBeUndefined();
 	});
 
 	it("does not erase tipsDisabled on the next settings save", async () => {
@@ -297,31 +352,21 @@ describe("saveSettings", () => {
 		expect((await loadSettings()).tipsDisabled).toBe(true);
 	});
 
-	it("upgrade-safe: an older settings.json without tipsDisabled loads with the flag absent", async () => {
-		writeFileSync(settingsPath, JSON.stringify(makeSettings(), null, 2), "utf-8");
-		expect((await loadSettings()).tipsDisabled).toBeUndefined();
-	});
-
-	it("remaps a stored defaultConfigId that was removed in a preset cleanup", async () => {
-		writeFileSync(settingsPath, JSON.stringify(makeSettings({ defaultConfigId: "claude-bypass-opus48" }), null, 2), "utf-8");
-		expect((await loadSettings()).defaultConfigId).toBe("claude-bypass-opus48-xhigh");
-	});
-
-	it("lands the retired plain Auto/Bypass ids on the default Opus 5.5 Medium tier", async () => {
-		writeFileSync(settingsPath, JSON.stringify(makeSettings({ defaultConfigId: "claude-auto" }), null, 2), "utf-8");
-		expect((await loadSettings()).defaultConfigId).toBe("claude-auto-opus55-medium");
-		writeFileSync(settingsPath, JSON.stringify(makeSettings({ defaultConfigId: "claude-bypass" }), null, 2), "utf-8");
-		expect((await loadSettings()).defaultConfigId).toBe("claude-bypass-opus55-medium");
-	});
-
-	it("falls back to the current default for a dangling builtin-looking id with no remap entry", async () => {
-		writeFileSync(settingsPath, JSON.stringify(makeSettings({ defaultConfigId: "claude-some-preset-that-never-existed" }), null, 2), "utf-8");
-		expect((await loadSettings()).defaultConfigId).toBe("claude-auto-opus55-medium");
-	});
-
-	it("leaves a non-builtin (custom) defaultConfigId untouched", async () => {
-		writeFileSync(settingsPath, JSON.stringify(makeSettings({ defaultConfigId: "my-custom-config" }), null, 2), "utf-8");
-		expect((await loadSettings()).defaultConfigId).toBe("my-custom-config");
+	it("remaps retired builtin defaultConfigIds, falls back for dangling ones, and leaves custom ids alone", async () => {
+		const cases: Array<[string, string]> = [
+			// Removed in a preset cleanup.
+			["claude-bypass-opus48", "claude-bypass-opus48-xhigh"],
+			// Retired plain Auto/Bypass land on the default Opus 5.5 Medium tier.
+			["claude-auto", "claude-auto-opus55-medium"],
+			["claude-bypass", "claude-bypass-opus55-medium"],
+			// Dangling builtin-looking id with no remap entry → current default.
+			["claude-some-preset-that-never-existed", "claude-auto-opus55-medium"],
+			["my-custom-config", "my-custom-config"],
+		];
+		for (const [stored, expected] of cases) {
+			writeFileSync(settingsPath, JSON.stringify(makeSettings({ defaultConfigId: stored }), null, 2), "utf-8");
+			expect((await loadSettings()).defaultConfigId, stored).toBe(expected);
+		}
 	});
 
 	it("keeps only string-or-null shortcut slots and drops garbage from untrusted input", async () => {
@@ -346,9 +391,8 @@ describe("saveSettings", () => {
 			mixed: { alias: "Mod+KeyB" },
 		});
 		expect(loadSettingsSync().keyboardShortcuts).toEqual(loaded.keyboardShortcuts);
-	});
 
-	it("drops the whole keyboardShortcuts map when nothing in it is valid", async () => {
+		// The whole map is dropped when nothing in it is valid.
 		writeFileSync(settingsPath, JSON.stringify({
 			...makeSettings(),
 			keyboardShortcuts: { "go-to-project": { primary: 42 }, other: [] },
@@ -402,6 +446,8 @@ describe("saveSettings", () => {
 			remotePort: 41234,
 			agentLaunchAutoApproveMinutes: 2,
 			resourceLevels: { cpuBusyWarnPercent: 70, diskCriticalGb: 10 },
+			autoHibernateMinutes: 60,
+			autoHibernateConfirmMinutes: 45,
 			defaultAgentId: "builtin-codex",
 			defaultConfigId: "codex-default",
 			taskSortOrder: "newest-first",
@@ -415,45 +461,59 @@ describe("saveSettings", () => {
 			confirmClosePane: true,
 			shellPrompt: "minimal",
 			shellPromptCustom: "PROMPT='> '",
-			theme: "light",
+			theme: "cmux",
 			analyticsDistinctId: "11111111-2222-3333-4444-555555555555",
-			resolvedTheme: "light",
+			resolvedTheme: "dark",
+			beigeDepth: 0.6,
+			beigeWarmth: 0.8,
 			cloneBaseDirectory: "/tmp/clones",
 			autoConfigureNewProjects: true,
+			newProjectsStoreInProject: true,
 			customBinaryPaths: { git: "/usr/bin/git" },
 			agentBinaryPaths: { "builtin-codex": "/usr/bin/codex" },
 			agentCustomBinaryPaths: { "builtin-codex": "/opt/wrappers/codex-wrapper" },
+			strictAgentCustomBinaryPaths: { "builtin-codex": "/opt/wrappers/codex-wrapper" },
 			keyboardShortcuts: { "go-to-project": { primary: "Mod+KeyJ", alias: null } },
 			experimentalTerminalBidi: true,
-			hiddenControls: ["bug-hunters", "stats-nav"],
-			personalHiddenControls: ["bug-hunters", "stats-nav"],
+			hiddenControls: ["builtin:session.bug-hunters", "stats-nav", "bug-hunters"],
+			personalHiddenControls: ["builtin:session.bug-hunters", "stats-nav", "bug-hunters"],
 			simplifiedMode: false,
 			simplifiedModeSource: "existing",
+			taskHeaderLayout: { order: { git: ["builtin:git.push", "builtin:git.commit"] }, overflow: ["builtin:runtime.ports"], pinned: ["ext:item"] },
 			experimentalAgentTraffic: true,
 			freezeDiagnosticsEnabled: true,
 			autoCleanupTaskHistory: false,
+			logRetentionDays: 730,
+			leanAgentProtocol: true,
 			agentTrafficExperiment: "1",
 			lowBatteryEnabled: true,
 			lowBatteryDisabled: true,
 			lowBatteryAnnounced: true,
 			playSoundOnTaskComplete: false,
-			playSoundOnTaskNeedsYou: true,
+			playSoundOnTaskQuestions: true,
+			playSoundOnTaskReview: true,
 			externalApps: [{ id: "x", name: "X", macAppName: "X" }],
 			tipsDisabled: true,
 			helpModeDiscovered: true,
 			completedTours: ["first-task"],
 			reviewModePrompt: "Review the diff and report only blockers.",
 			taskOpenMode: "fullscreen",
+			digitsFollowSpaces: true,
 			defaultDiffViewMode: "unified",
+			remoteConfirmTabClose: false,
+			remoteAutoFullscreen: false,
 			preventSleepWhileRunning: true,
 			skipQuitDialog: true,
 			importShellEnv: false,
 			agentEnvDefaults: { CLAUDE_CONFIG_DIR: "{home}/.claude-projects/{projectName}" },
 			focusMode: true,
 			agentRateLimitTracking: false,
+			statusLineShowAccount: true,
 			autoAccountDefault: { claude: true },
+			autoAccountExclusions: ["system:claude"],
 			watchByDefault: true,
 			suggestCompletingTasksAfterMerge: false,
+			completionOfferStyle: "inline",
 			prOriginTaskLink: false,
 			agentsLayoutRevision: 1,
 			pxpipeProxyEnabled: true,
@@ -465,6 +525,8 @@ describe("saveSettings", () => {
 			},
 		};
 
+		// The retention is host-owned: an ordinary save keeps what the file holds.
+		writeFileSync(settingsPath, JSON.stringify({ logRetentionDays: 730 }));
 		await saveSettings(full);
 
 		// Downgrade safety: the file is a plain JSON superset of all pre-existing keys.
@@ -505,6 +567,106 @@ describe("saveSettings", () => {
 		expect((await loadSettings()).agentEnvDefaults).toBeUndefined();
 	});
 
+	it("reads the retention a prune may act on from the raw file, and refuses anything unclear", () => {
+		expect(readLogRetentionForPrune()).toEqual({ days: 30 }); // no file
+		const read = (contents: string) => {
+			writeFileSync(settingsPath, contents);
+			return readLogRetentionForPrune();
+		};
+		expect(read("{}")).toEqual({ days: 30 });
+		expect(read(JSON.stringify({ logRetentionDays: 730 }))).toEqual({ days: 730 });
+		expect(read(JSON.stringify({ logRetentionDays: "forever" }))).toEqual({ days: null });
+		for (const bad of ["{ not json", "null", "[]", JSON.stringify({ logRetentionDays: "90" }), JSON.stringify({ logRetentionDays: 0 }), JSON.stringify({ logRetentionDays: -5 }), JSON.stringify({ logRetentionDays: 1.5 }), JSON.stringify({ logRetentionDays: null })]) {
+			expect(read(bad), bad).toBeNull();
+		}
+	});
+
+	describe("host-owned logRetentionDays", () => {
+		const onDisk = () => JSON.parse(readFileSync(settingsPath, "utf-8"));
+
+		beforeEach(() => {
+			vi.spyOn(Bun, "write").mockImplementation(async (target, data) => {
+				writeFileSync(String(target), String(data), "utf-8");
+				return 0;
+			});
+		});
+
+		it("keeps an on-disk forever through an ordinary save whose snapshot is stale", async () => {
+			writeFileSync(settingsPath, JSON.stringify({ logRetentionDays: "forever" }));
+			await saveSettings(makeSettings());
+			expect(onDisk().logRetentionDays).toBe("forever");
+			await saveSettings(makeSettings({ logRetentionDays: 30 }));
+			expect(onDisk().logRetentionDays).toBe("forever");
+			expect(readLogRetentionForPrune()).toEqual({ days: null });
+		});
+
+		it("keeps an unknown on-disk value verbatim, so the prune still skips", async () => {
+			writeFileSync(settingsPath, JSON.stringify({ logRetentionDays: "90" }));
+			await saveSettings(makeSettings());
+			expect(onDisk().logRetentionDays).toBe("90");
+			expect(readLogRetentionForPrune()).toBeNull();
+		});
+
+		it("omits the field when the file has none or is unreadable", async () => {
+			await saveSettings(makeSettings({ logRetentionDays: 365 }));
+			expect("logRetentionDays" in onDisk()).toBe(false);
+			writeFileSync(settingsPath, "{ not json");
+			await saveSettings(makeSettings({ logRetentionDays: 365 }));
+			expect("logRetentionDays" in onDisk()).toBe(false);
+		});
+
+		it("does not let a delayed favorite save undo a retention change", async () => {
+			writeFileSync(settingsPath, JSON.stringify({}));
+			const snapshot = await loadSettings(); // the favorite toggle's load: retention absent
+			await saveSettings(makeSettings(), { value: "forever", expectedCurrent: 30 });
+			await saveSettings({ ...snapshot, favorites: [{ agentId: "a", configId: "c", uses: 1, lastUsedAt: 1 }] });
+			expect(onDisk().logRetentionDays).toBe("forever");
+			expect(onDisk().favorites).toHaveLength(1);
+			expect(readLogRetentionForPrune()).toEqual({ days: null });
+		});
+
+		it("writes the new retention when the stored one is what the caller saw, 30 as an absent key", async () => {
+			writeFileSync(settingsPath, JSON.stringify({ logRetentionDays: 365 }));
+			await saveSettings(makeSettings(), { value: 90, expectedCurrent: 365 });
+			expect(onDisk().logRetentionDays).toBe(90);
+			await saveSettings(makeSettings(), { value: 30, expectedCurrent: 90 });
+			expect("logRetentionDays" in onDisk()).toBe(false);
+			await saveSettings(makeSettings(), { value: "forever", expectedCurrent: 30 });
+			expect(onDisk().logRetentionDays).toBe("forever");
+		});
+
+		it("lets an explicit choice replace an unknown stored value", async () => {
+			writeFileSync(settingsPath, JSON.stringify({ logRetentionDays: "90" }));
+			await saveSettings(makeSettings(), { value: 90, expectedCurrent: 30 });
+			expect(onDisk().logRetentionDays).toBe(90);
+			expect(readLogRetentionForPrune()).toEqual({ days: 90 });
+		});
+
+		it.each([
+			["another value", JSON.stringify({ logRetentionDays: "forever" }), 30],
+			["an unreadable file", "{ not json", 30],
+		])("refuses and writes nothing when the file holds %s", async (_name, contents, expectedCurrent) => {
+			writeFileSync(settingsPath, contents);
+			await expect(saveSettings(makeSettings(), { value: 90, expectedCurrent })).rejects.toBeInstanceOf(LogRetentionChangedError);
+			expect(readFileSync(settingsPath, "utf-8")).toBe(contents);
+		});
+	});
+
+	it("keeps the beige theme through a load", () => {
+		writeFileSync(settingsPath, JSON.stringify({ theme: "beige" }));
+		expect(loadSettingsSync().theme).toBe("beige");
+	});
+
+	it("reads settings.json strictly: missing is empty, anything but a plain object is refused", () => {
+		expect(readSettingsFileStrict()).toEqual({});
+		writeFileSync(settingsPath, JSON.stringify({ theme: "dark" }));
+		expect(readSettingsFileStrict()).toEqual({ theme: "dark" });
+		for (const bad of ["{ not json", "null", "[]", "42"]) {
+			writeFileSync(settingsPath, bad);
+			expect(readSettingsFileStrict(), bad).toBeNull();
+		}
+	});
+
 	it("creates the settings directory before writing the file", async () => {
 		// Remove the directory so saveSettings must create it from scratch
 		rmSync(TEST_HOME, { recursive: true, force: true });
@@ -517,8 +679,59 @@ describe("saveSettings", () => {
 		await saveSettings(makeSettings({ defaultAgentId: "builtin-codex" }));
 
 		expect(existsSync(settingsPath)).toBe(true);
-		expect(JSON.parse(readFileSync(settingsPath, "utf-8"))).toEqual(
-			makeSettings({ defaultAgentId: "builtin-codex" }),
-		);
+		expect(JSON.parse(readFileSync(settingsPath, "utf-8"))).toEqual({
+			...makeSettings({ defaultAgentId: "builtin-codex" }),
+			appearancePreset: "default",
+			playSoundOnTaskNeedsYou: false,
+		});
+	});
+});
+
+describe("app-wide Auto exclusions survive an older build's save", () => {
+	const settingsPath = join(TEST_HOME, "settings.json");
+	const sidecarPath = join(TEST_HOME, "auto-account-exclusions.json");
+
+	beforeEach(() => {
+		rmSync(TEST_HOME, { recursive: true, force: true });
+		mkdirSync(TEST_HOME, { recursive: true });
+		vi.spyOn(Bun, "write").mockImplementation(async (target, data) => {
+			writeFileSync(String(target), String(data), "utf-8");
+			return 0;
+		});
+	});
+
+	afterEach(() => {
+		vi.restoreAllMocks();
+		rmSync(TEST_HOME, { recursive: true, force: true });
+	});
+
+	it("keeps them when an older build rewrites settings.json without the key", async () => {
+		await saveSettings(makeSettings({ autoAccountExclusions: ["system:claude", "cl-1"] }));
+		expect(JSON.parse(readFileSync(sidecarPath, "utf-8"))).toEqual({ version: 1, keys: ["system:claude", "cl-1"] });
+		// What an older build's whitelist loader writes back on startup.
+		const onDisk = JSON.parse(readFileSync(settingsPath, "utf-8"));
+		delete onDisk.autoAccountExclusions;
+		writeFileSync(settingsPath, JSON.stringify(onDisk));
+		expect((await loadSettings()).autoAccountExclusions).toEqual(["system:claude", "cl-1"]);
+		expect(loadSettingsSync().autoAccountExclusions).toEqual(["system:claude", "cl-1"]);
+	});
+
+	it("a cleared list stays cleared even while settings.json still carries a stale copy", async () => {
+		await saveSettings(makeSettings({ autoAccountExclusions: ["cl-1"] }));
+		await saveSettings(makeSettings({ autoAccountExclusions: undefined }));
+		writeFileSync(settingsPath, JSON.stringify({ ...JSON.parse(readFileSync(settingsPath, "utf-8")), autoAccountExclusions: ["cl-1"] }));
+		expect((await loadSettings()).autoAccountExclusions).toBeUndefined();
+	});
+
+	it("reads the settings.json copy when there is no sidecar yet, or one of an unknown version", async () => {
+		writeFileSync(settingsPath, JSON.stringify(makeSettings({ autoAccountExclusions: ["system:codex"] })));
+		expect((await loadSettings()).autoAccountExclusions).toEqual(["system:codex"]);
+		writeFileSync(sidecarPath, JSON.stringify({ version: 2, keys: [] }));
+		expect((await loadSettings()).autoAccountExclusions).toEqual(["system:codex"]);
+	});
+
+	it("keeps the settings.json copy for builds that read it but predate the sidecar", async () => {
+		await saveSettings(makeSettings({ autoAccountExclusions: ["cl-1"] }));
+		expect(JSON.parse(readFileSync(settingsPath, "utf-8")).autoAccountExclusions).toEqual(["cl-1"]);
 	});
 });

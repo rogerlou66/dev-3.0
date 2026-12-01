@@ -13,6 +13,7 @@ import type {
 	TaskPRCommentsPayload,
 } from "../../shared/types";
 import { isExecutableConfigPath } from "../../shared/executable-config-files";
+import { heldBehindPrompt } from "../../shared/agent-prompt-delivery";
 import { api } from "../rpc";
 import { confirm } from "../confirm";
 import { toast } from "../toast";
@@ -2618,11 +2619,13 @@ function TaskDiffViewer({ task, project, request, onBack, navigationGuardRef }: 
 		setSendingCommentIds((current) => ({ ...current, [commentId]: true }));
 		api.request.sendAgentMessageNow({ taskId: task.id, projectId: project.id, text: buildInlineReviewXml([entry]) })
 			.then((result) => {
+				if (heldBehindPrompt(result)) return;
 				requireDeliveredAgentMessage(result);
 				// Marked, never deleted: a resolved RPC proves the keys were handed
 				// over, not that the agent ingested them, so the text must survive.
 				review.markSent([commentId]);
-				toast.success(result?.spilledPath
+				// Held behind the agent's open prompt: the host's toast says so instead.
+				if (!heldBehindPrompt(result)) toast.success(result?.spilledPath
 					? t("infoPanel.diffReviewSendCommentSuccessFile", { path: result.spilledPath })
 					: t("infoPanel.diffReviewSendCommentSuccess"), { taskId: task.id });
 			})
@@ -2647,9 +2650,14 @@ function TaskDiffViewer({ task, project, request, onBack, navigationGuardRef }: 
 		setThreadSendStates((current) => ({ ...current, [thread.id]: "sending" }));
 		api.request.sendAgentMessageNow({ taskId: task.id, projectId: project.id, text: prompt })
 			.then((result) => {
+				if (heldBehindPrompt(result)) {
+					setThreadSendStates((current) => ({ ...current, [thread.id]: undefined }));
+					return;
+				}
 				requireDeliveredAgentMessage(result);
 				setThreadSendStates((current) => ({ ...current, [thread.id]: "sent" }));
-				toast.success(result?.spilledPath
+				// Held behind the agent's open prompt: the host's toast says so instead.
+				if (!heldBehindPrompt(result)) toast.success(result?.spilledPath
 					? t("infoPanel.prSendToAgentSuccessFile", { path: result.spilledPath })
 					: t("infoPanel.prSendToAgentSuccess"), { taskId: task.id });
 			})
@@ -2673,9 +2681,11 @@ function TaskDiffViewer({ task, project, request, onBack, navigationGuardRef }: 
 		setSendingCommentIds((current) => ({ ...current, [commentId]: true }));
 		api.request.sendAgentMessageNow({ taskId: task.id, projectId: project.id, text: prompt })
 			.then((result) => {
+				if (heldBehindPrompt(result)) return;
 				requireDeliveredAgentMessage(result);
 				review.markSent([commentId]);
-				toast.success(result?.spilledPath
+				// Held behind the agent's open prompt: the host's toast says so instead.
+				if (!heldBehindPrompt(result)) toast.success(result?.spilledPath
 					? t("infoPanel.diffReviewSendCommentSuccessFile", { path: result.spilledPath })
 					: t("infoPanel.diffReviewSendCommentSuccess"), { taskId: task.id });
 			})
@@ -2708,6 +2718,10 @@ function TaskDiffViewer({ task, project, request, onBack, navigationGuardRef }: 
 		setReviewSendState("sending");
 		api.request.sendAgentMessageNow({ taskId: task.id, projectId: project.id, text: snapshot })
 			.then((result) => {
+				if (heldBehindPrompt(result)) {
+					setReviewSendState(undefined);
+					return;
+				}
 				requireDeliveredAgentMessage(result);
 				setReviewSendState("sent");
 				// Sent comments are marked, never destroyed. A resolved RPC only means
@@ -2715,7 +2729,8 @@ function TaskDiffViewer({ task, project, request, onBack, navigationGuardRef }: 
 				// so wiping here silently ate reviews that never arrived.
 				review.markSent(sentIds);
 				setEditingCommentId(null);
-				toast.success(result?.spilledPath
+				// Held behind the agent's open prompt: the host's toast says so instead.
+				if (!heldBehindPrompt(result)) toast.success(result?.spilledPath
 					? t("infoPanel.diffReviewExportSendSuccessFile", { path: result.spilledPath })
 					: t("infoPanel.diffReviewExportSendSuccess"), { taskId: task.id });
 			})
@@ -4340,7 +4355,7 @@ function TaskDiffViewer({ task, project, request, onBack, navigationGuardRef }: 
 							<TaskDiffFileSection
 								key={file.id}
 								file={file}
-								worktreePath={task.worktreePath}
+								worktreePath={task.opsWorktree ? task.worktreePath : task.attachedRepo ?? task.worktreePath}
 								diffLib={diffLib}
 								resolvedTheme={resolvedTheme}
 								viewMode={viewMode}

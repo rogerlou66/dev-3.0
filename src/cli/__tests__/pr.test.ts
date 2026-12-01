@@ -1,6 +1,10 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { handlePr, type PrCommandResult, type PrDeps } from "../commands/pr";
-import type { ParsedArgs } from "../args";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { handlePr, realPrDeps, type PrCommandResult, type PrDeps } from "../commands/pr";
+import { parseArgs, type ParsedArgs } from "../args";
 import type { CliContext } from "../context";
 
 vi.mock("../context", () => ({
@@ -111,7 +115,7 @@ describe("dev3 pr create — happy path", () => {
 
 		await handlePr("create", args({ title: "Add a thing", description: "Why it exists" }), null, d);
 
-		expect(ran(calls, "git", ["push", "--set-upstream", "origin", "feat/thing"])).toBeDefined();
+		expect(ran(calls, "git", ["push", "--set-upstream", "origin", "feat/thing:refs/heads/feat/thing"])).toBeDefined();
 		const create = ran(calls, "gh", ["pr", "create"])!;
 		expect(create.args).toContain("Add a thing");
 		expect(create.args).toContain("Why it exists");
@@ -128,6 +132,28 @@ describe("dev3 pr create — happy path", () => {
 		stdoutOutput = "";
 		await handlePr("create", args({ title: "T" }), null, deps().deps);
 		expect(stdoutOutput).not.toContain("dev3 pr watch");
+	});
+
+	it("keeps a successful task PR watch opt-in and leaves its body unchanged", async () => {
+		const { deps: d, calls } = deps();
+		const watchUntilMerged = vi.fn(async () => true);
+		Object.assign(d, { watchUntilMerged });
+		await handlePr("create", args({ title: "T", description: "Only my text" }), ctx(), d);
+		expect(watchUntilMerged).not.toHaveBeenCalled();
+		expect(ran(calls, "gh", ["pr", "create"])?.args).toEqual(["pr", "create", "--title", "T", "--body", "Only my text"]);
+		expect(stdoutOutput).toContain("dev3 pr watch");
+	});
+
+	it("on an Operations task succeeds and prints a short info line instead of the watch hint", async () => {
+		mockReadProject.mockReturnValue({ id: "proj-1", name: "Operations", path: "", kind: "virtual" } as never);
+		const { deps: d } = deps();
+
+		await handlePr("create", args({ title: "T" }), ctx(), d);
+
+		expect(stdoutOutput).toContain(PR_URL);
+		expect(stdoutOutput).toContain("PR watch is not available for Operations tasks");
+		expect(stdoutOutput).not.toContain("dev3 pr watch");
+		expect(exitSpy).not.toHaveBeenCalled();
 	});
 
 	it("finds the URL even when gh prints chatter around it", async () => {
@@ -154,6 +180,54 @@ describe("dev3 pr create — happy path", () => {
 		await handlePr("create", args({ title: "T", draft: "true" }), null, d);
 
 		expect(ran(calls, "gh", ["pr", "create"])!.args).toContain("--draft");
+	});
+});
+
+describe("dev3 pr create — --assignee", () => {
+	function assigneeArgs(call: Call | undefined): string[] {
+		const out: string[] = [];
+		call!.args.forEach((a, i) => {
+			if (a === "--assignee") out.push(call!.args[i + 1]);
+		});
+		return out;
+	}
+
+	it("adds no --assignee to gh when the flag is absent", async () => {
+		const { deps: d, calls } = deps();
+
+		await handlePr("create", args({ title: "T", description: "B", base: "main", draft: "true" }), ctx(), d);
+
+		expect(ran(calls, "gh", ["pr", "create"])!.args).not.toContain("--assignee");
+	});
+
+	it("passes one login through to gh", async () => {
+		const { deps: d, calls } = deps();
+
+		await handlePr("create", parseArgs(["--title", "T", "--assignee", "octocat"]), null, d);
+
+		expect(assigneeArgs(ran(calls, "gh", ["pr", "create"]))).toEqual(["octocat"]);
+	});
+
+	it("accepts it repeated and comma-separated, like gh", async () => {
+		const { deps: d, calls } = deps();
+
+		await handlePr(
+			"create",
+			parseArgs(["--title", "T", "--assignee", "alice, bob", "--assignee", "@me"]),
+			null,
+			d,
+		);
+
+		expect(assigneeArgs(ran(calls, "gh", ["pr", "create"]))).toEqual(["alice", "bob", "@me"]);
+	});
+
+	it.each([[["--assignee"]], [["--assignee", ","]]])("refuses %j with no login before pushing", async (flag) => {
+		const { deps: d, calls } = deps();
+
+		await expect(handlePr("create", parseArgs(["--title", "T", ...flag]), null, d)).rejects.toThrow("EXIT_3");
+
+		expect(ran(calls, "git", ["push"])).toBeUndefined();
+		expect(ran(calls, "gh", ["pr", "create"])).toBeUndefined();
 	});
 });
 
@@ -315,6 +389,19 @@ describe("dev3 pr create — the base branch", () => {
 
 		expect(ran(calls, "git", ["push"])).toBeUndefined();
 		expect(stderrOutput).toContain("base branch");
+		expect(stderrOutput).toContain("Create a branch");
+	});
+
+	it("in a shared folder, does not tell the agent to create a branch there", async () => {
+		mockReadTask.mockReturnValue({ baseBranch: "main" });
+		mockReadProject.mockReturnValue({ id: "p", name: "P", path: "/p", gitWorkflow: false });
+		const { deps: d, calls } = deps({ "git rev-parse": ok("main\n") });
+
+		await expect(handlePr("create", args({ title: "T" }), ctx(), d)).rejects.toThrow("EXIT_1");
+
+		expect(ran(calls, "git", ["push"])).toBeUndefined();
+		expect(stderrOutput).toContain("do not create or switch a branch here");
+		expect(stderrOutput).not.toContain("Create a branch");
 	});
 });
 
@@ -525,6 +612,7 @@ describe("dev3 pr create — refusals", () => {
 
 		expect(ran(calls, "gh", ["pr", "create"])).toBeUndefined();
 		expect(stderrOutput).toContain("non-fast-forward");
+		expect(calls.filter((call) => call.command === "git" && call.args[0] === "push").map((call) => call.args[2])).toEqual(["origin"]);
 	});
 
 	it("surfaces what gh said when creation fails", async () => {
@@ -613,5 +701,48 @@ describe("dev3 pr — the project's GitHub account", () => {
 
 		expect(ran(calls, "git", ["push"])).toBeUndefined();
 		expect(stderrOutput).toContain("ghost@github.com");
+	});
+});
+
+describe("dev3 pr create — real git push destination (#2289)", () => {
+	let root: string;
+	const git = (cwd: string, ...gitArgs: string[]) =>
+		execFileSync("git", gitArgs, { cwd, encoding: "utf8", env: { ...process.env, GIT_CONFIG_NOSYSTEM: "1" } }).trim();
+
+	beforeEach(() => {
+		root = mkdtempSync(join(tmpdir(), "dev3-pr-push-"));
+		git(root, "init", "-q", "--bare", "-b", "main", "remote.git");
+		git(root, "clone", "-q", "remote.git", "wt");
+		const wt = join(root, "wt");
+		git(wt, "config", "user.email", "t@example.com");
+		git(wt, "config", "user.name", "T");
+		git(wt, "commit", "-q", "--allow-empty", "-m", "init");
+		git(wt, "push", "-q", "origin", "main");
+		// A task branch that still tracks the base after a `git branch -m` rename.
+		git(wt, "checkout", "-q", "-b", "dev3/task-x", "--track", "origin/main");
+		git(wt, "branch", "-m", "dev3/task-x", "fix/example");
+		git(wt, "commit", "-q", "--allow-empty", "-m", "work");
+		git(wt, "config", "push.default", "upstream");
+	});
+
+	afterEach(() => rmSync(root, { recursive: true, force: true }));
+
+	it("pushes to a same-named remote branch and leaves the base untouched", async () => {
+		const wt = join(root, "wt");
+		const remote = join(root, "remote.git");
+		const baseBefore = git(remote, "rev-parse", "refs/heads/main");
+		const { deps: fake } = deps();
+		const d: PrDeps = {
+			...fake,
+			cwd: wt,
+			run: (command, runArgs, cwd, env) =>
+				command === "git" ? realPrDeps.run(command, runArgs, cwd, env) : fake.run(command, runArgs, cwd, env),
+		};
+
+		await handlePr("create", args({ title: "T", base: "main" }), null, d);
+
+		expect(git(remote, "rev-parse", "refs/heads/main")).toBe(baseBefore);
+		expect(git(remote, "rev-parse", "refs/heads/fix/example")).toBe(git(wt, "rev-parse", "HEAD"));
+		expect(git(wt, "config", "--get", "branch.fix/example.merge")).toBe("refs/heads/fix/example");
 	});
 });

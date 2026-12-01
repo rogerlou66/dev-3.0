@@ -1,12 +1,15 @@
 import { Fragment, useState, useEffect, useRef, useCallback, useSyncExternalStore } from "react";
 import type { CodingAgent, Project, Space, Task } from "../../shared/types";
-import { getTaskTitle, taskSeqLabel, ACTIVE_STATUSES, isBuiltinOpsProject, isSpaceSensitive, orderSpaces, spacesOfProject, orderProjectsForDisplay, projectDisplayName } from "../../shared/types";
+import { getTaskTitle, taskSeqLabel, ACTIVE_STATUSES, hasGitWorkflow, isBuiltinOpsProject, isSpaceSensitive, orderSpaces, spacesOfProject, orderProjectsForDisplay, projectDisplayName } from "../../shared/types";
 import { routeSpaceId, type Route } from "../state";
 import { useT } from "../i18n";
 import { HELP_ATTRACTOR_DISMISS_EVENT } from "../help";
 import { MASK_CLASS, useProjectPrivacy } from "../sensitive-projects";
 import { useSpaces } from "../useSpaces";
-import { groupProjectsForSwitcher } from "../utils/spaceGroups";
+import { groupProjectsForSwitcher, HOME_GROUP_ID } from "../utils/spaceGroups";
+import { readSwitcherCollapsed, writeSwitcherCollapsed } from "../utils/switcherCollapse";
+import { digitBadgeById, digitTargets } from "../utils/digitOrder";
+import { useDigitSpacesFile } from "../mixed-order-store";
 import { projectLastActivityMs } from "../utils/projectActivity";
 import { fuzzyScore } from "../utils/fuzzyMatch";
 import { projectSearchHaystack } from "../utils/projectSearchHaystack";
@@ -15,7 +18,7 @@ import { lastProjectForSpace } from "../utils/spaceBoardMemory";
 import { useCompact } from "../utils/useCompact";
 import { useEscapeKey } from "../hooks/useEscapeKey";
 import { api, isElectrobun } from "../rpc";
-import { isMac, isRemote } from "../utils/platform";
+import { digitKeyLabel, isMac, isRemote } from "../utils/platform";
 import { subscribeFullscreen, isFullscreenActive, isFullscreenSupported, toggleFullscreen } from "../fullscreen";
 import { toast } from "../toast";
 import TmuxSessionManager from "./TmuxSessionManager";
@@ -35,6 +38,7 @@ import ConnectionQualityIndicator from "./ConnectionQualityIndicator";
 import BottomSheet from "./BottomSheet";
 import Tooltip from "./Tooltip";
 import { useNarrowViewport } from "../hooks/useNarrowViewport";
+import { useMobileBrowser } from "../hooks/useMobileBrowser";
 import { useIsControlHidden, useHiddenControls } from "../hooks/useIsControlHidden";
 import { restoreControl } from "../hidden-controls";
 import HideableControl from "./HideableControl";
@@ -51,6 +55,7 @@ import {
 	AgentTrafficIcon,
 	StatsIcon,
 	SessionsIcon,
+	LibraryIcon,
 	GitHubIcon,
 	ReportBugIcon,
 	ChangelogIcon,
@@ -91,6 +96,8 @@ interface GlobalHeaderProps {
 	 */
 	tourRunning?: boolean;
 	dashboardSlotRef?: (node: HTMLDivElement | null) => void;
+	/** "Number keys follow spaces" is on: ⌘1–⌘9 badges sit on spaces and standalone projects. */
+	digitsFollowSpaces?: boolean;
 }
 
 /**
@@ -127,16 +134,18 @@ interface BreadcrumbSegment {
 /** Cache TTL for project task counts (30 seconds) */
 const COUNTS_CACHE_TTL = 30_000;
 
-function GlobalHeader({ route, projects, tasks, agents, navigate, goBack, goForward, canGoBack, canGoForward, remoteAccessAvailable = false, remoteAccessActive, helpDiscovered = false, tourRunning = false, dashboardSlotRef, suppressHelpCallout }: GlobalHeaderProps) {
+function GlobalHeader({ route, projects, tasks, agents, navigate, goBack, goForward, canGoBack, canGoForward, remoteAccessAvailable = false, remoteAccessActive, helpDiscovered = false, tourRunning = false, dashboardSlotRef, suppressHelpCallout, digitsFollowSpaces = false }: GlobalHeaderProps) {
 	const t = useT();
 	useKeymapVersion();
 	const highlightHelp = !helpDiscovered && !tourRunning && !suppressHelpCallout && HELP_ATTRACTOR_SCREENS.has(route.screen);
 	const privacy = useProjectPrivacy();
 	const { file: spacesFile } = useSpaces();
+	const digitSpacesFile = useDigitSpacesFile(spacesFile);
 	const compact = useCompact();
 	const isNarrow = useNarrowViewport(CAROUSEL_MAX_WIDTH);
 	const hasDashboardControls = route.screen === "dashboard" && projects.length > 0 && !!dashboardSlotRef;
 	const androidShell = isAndroidAppShell();
+	const mobileBrowser = useMobileBrowser();
 	// Header hideability is capped at exactly three ids (§5.10 §2.4): agent
 	// traffic, project terminal, remote-access QR. The ambient readouts and
 	// tmux session manager are not hideable from here. Stats nav (a
@@ -164,6 +173,7 @@ function GlobalHeader({ route, projects, tasks, agents, navigate, goBack, goForw
 	// The highlight only appears once the keyboard is driving — an unprompted
 	// marker on row 0 competes with the accent row that says "you are here".
 	const [switcherKeyNav, setSwitcherKeyNav] = useState(false);
+	const [switcherCollapsed, setSwitcherCollapsed] = useState<Set<string>>(readSwitcherCollapsed);
 	const projectDropdownRef = useRef<HTMLDivElement>(null);
 	const activeSwitcherRowRef = useRef<HTMLButtonElement>(null);
 	const countsCacheTimeRef = useRef<number>(0);
@@ -308,6 +318,7 @@ function GlobalHeader({ route, projects, tasks, agents, navigate, goBack, goForw
 
 	const currentProjectId = "projectId" in route ? route.projectId : null;
 	const openSessions = () => navigate(currentProjectId ? { screen: "sessions", scopeProjectId: currentProjectId } : { screen: "sessions" });
+	const openLibrary = () => navigate(currentProjectId ? { screen: "library", scopeProjectId: currentProjectId } : { screen: "library" });
 	const sensitiveProjectIds = new Set(projects.filter((p) => p.sensitive).map((p) => p.id));
 	// ---- The space level of the trail, and the way up to it ----
 	// The space the user came THROUGH rides on the route (board and task routes
@@ -426,6 +437,8 @@ function GlobalHeader({ route, projects, tasks, agents, navigate, goBack, goForw
 	} else if (route.screen === "sessions") {
 		// Same as traffic: the scope project is a filter on the screen, not a location.
 		segments.push({ label: t("sessions.title") });
+	} else if (route.screen === "library") {
+		segments.push({ label: t("library.title") });
 	} else if (route.screen === "gauge-demo") {
 		segments.push({ label: t("gaugeDemo.title") });
 	} else if (route.screen === "native-pane-layout-lab") {
@@ -434,9 +447,10 @@ function GlobalHeader({ route, projects, tasks, agents, navigate, goBack, goForw
 
 	// Virtual ("Operations") boards have no git repo — the project-level git
 	// affordances (Pull) are meaningless and must be hidden.
-	const isVirtualProject = currentProjectId
-		? projects.find((p) => p.id === currentProjectId)?.kind === "virtual"
-		: false;
+	const currentProject = currentProjectId ? projects.find((p) => p.id === currentProjectId) : undefined;
+	const isVirtualProject = currentProject?.kind === "virtual";
+	// Pull belongs to the git workflow, which a project can also switch off.
+	const showGitPull = !!currentProject && hasGitWorkflow(currentProject);
 	// Built-in Operations board pinned first; ⌘0 jumps to it, ⌘1-9 to the rest.
 	const availableProjects = orderProjectsForDisplay(projects.filter((p) => !p.deleted));
 
@@ -450,18 +464,10 @@ function GlobalHeader({ route, projects, tasks, agents, navigate, goBack, goForw
 		setShowProjectDropdown(false);
 		navigate({ screen: "project", projectId: remembered && members.includes(remembered) ? remembered : members[0], spaceId: space.id });
 	}, [availableProjects, navigate]);
-	const switcherHasPinnedBuiltin = availableProjects.length > 0 && isBuiltinOpsProject(availableProjects[0]);
-	// ⌘N stays keyed to BOARD order, so the badge keeps matching the shortcut once
-	// spaces regroup the rows (same split as the ⇧⌘K palette's shortcutIndexById).
-	const switcherShortcutById: Record<string, string> = {};
-	availableProjects.forEach((p, idx) => {
-		if (isBuiltinOpsProject(p)) {
-			switcherShortcutById[p.id] = "0";
-			return;
-		}
-		const nonBuiltinIdx = switcherHasPinnedBuiltin ? idx - 1 : idx;
-		if (nonBuiltinIdx < 9) switcherShortcutById[p.id] = String(nonBuiltinIdx + 1);
-	});
+	// ⌘N badges come from the shared digit list, so they keep matching the shortcut
+	// once spaces regroup the rows (same source as the ⇧⌘K palette's badges).
+	const switcherShortcutById: Record<string, string> = digitBadgeById(digitTargets(projects, digitSpacesFile, digitsFollowSpaces));
+	for (const p of availableProjects) if (isBuiltinOpsProject(p)) switcherShortcutById[p.id] = "0";
 	// Spaces group the switcher exactly as they group the dashboard, except the
 	// current project's own space is hoisted first. null = no space holds a
 	// visible project, and the flat list below stays byte-identical to today's.
@@ -488,14 +494,31 @@ function GlobalHeader({ route, projects, tasks, agents, navigate, goBack, goForw
 			.map((group) => ({ ...group, projects: group.projects.filter((p) => switcherMatch(p).matched) }))
 			// A group survives an empty result only when nothing is being searched:
 			// an untouched menu keeps its shape, a filtered one shows only hits.
-			.filter((group) => !switcherSearching || group.projects.length > 0);
+			.filter((group) => !switcherSearching || group.projects.length > 0)
+			.map((group) => {
+				const id = group.space?.id ?? HOME_GROUP_ID;
+				// The group holding the current project never folds: "you are here"
+				// must stay on screen. A search shows every hit, folded or not.
+				const pinnedOpen = !!currentProjectId && group.projects.some((p) => p.id === currentProjectId);
+				const foldable = !switcherSearching && !pinnedOpen;
+				return { ...group, id, pinnedOpen, foldable, collapsed: foldable && switcherCollapsed.has(id) };
+			});
+	function toggleSwitcherGroup(id: string) {
+		setSwitcherCollapsed((prev) => {
+			const next = new Set(prev);
+			if (next.has(id)) next.delete(id);
+			else next.add(id);
+			writeSwitcherCollapsed(next);
+			return next;
+		});
+	}
 	/** Visible rows in render order — what ↑/↓ walks and ⏎ commits. */
 	const switcherRows: { project: Project; keyPrefix: string }[] = switcherFilteredGroups === null
 		? availableProjects.filter((p) => switcherMatch(p).matched).map((project) => ({ project, keyPrefix: "flat" }))
 		: [
 				...switcherBuiltins.map((project) => ({ project, keyPrefix: "builtin" })),
 				...switcherFilteredGroups.flatMap((group) =>
-					group.projects.map((project) => ({ project, keyPrefix: group.space?.id ?? "home" })),
+					group.collapsed ? [] : group.projects.map((project) => ({ project, keyPrefix: group.id })),
 				),
 			];
 	const switcherActive = switcherRows.length === 0 ? -1 : Math.min(switcherIndex, switcherRows.length - 1);
@@ -581,9 +604,43 @@ function GlobalHeader({ route, projects, tasks, agents, navigate, goBack, goForw
 				</span>
 				{shortcutLabel && (
 					<kbd className="flex-shrink-0 inline-flex items-center gap-0.5 text-dense text-fg-muted/60 font-mono">
-						<span className="text-micro">{"⌘"}</span>{shortcutLabel}
+						{digitKeyLabel(shortcutLabel)}
 					</kbd>
 				)}
+			</button>
+		);
+	}
+
+	// The fold control left of a group heading. A group that cannot fold right now
+	// (it holds the current project, or a search is showing every hit) keeps the
+	// chevron in place, inert, so the headings stay aligned and the reason is a hover away.
+	function renderSwitcherGroupChevron(group: { id: string; collapsed: boolean; foldable: boolean; pinnedOpen: boolean }) {
+		const label = group.collapsed ? t("header.switcherExpandGroup") : t("header.switcherCollapseGroup");
+		const reason = group.foldable ? label : group.pinnedOpen ? t("header.switcherGroupPinnedOpen") : t("header.switcherGroupSearchOpen");
+		return (
+			<button
+				type="button"
+				aria-expanded={!group.collapsed}
+				aria-controls={group.collapsed ? undefined : `switcher-group-${group.id}`}
+				aria-disabled={!group.foldable || undefined}
+				aria-label={label}
+				title={reason}
+				onClick={() => { if (group.foldable) toggleSwitcherGroup(group.id); }}
+				className={`ml-1 mb-1 w-5 h-5 flex-shrink-0 inline-flex items-center justify-center rounded text-fg-muted transition-colors ${
+					group.foldable ? "hover:bg-overlay-hover hover:text-fg-3" : "opacity-40 cursor-default"
+				}`}
+				data-testid={`switcher-group-toggle-${group.id}`}
+			>
+				<svg
+					aria-hidden="true"
+					focusable="false"
+					className={`w-3 h-3 transition-transform ${group.collapsed ? "-rotate-90" : ""}`}
+					fill="none"
+					stroke="currentColor"
+					viewBox="0 0 24 24"
+				>
+					<path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 9l-7 7-7-7" />
+				</svg>
 			</button>
 		);
 	}
@@ -630,6 +687,7 @@ function GlobalHeader({ route, projects, tasks, agents, navigate, goBack, goForw
 				// The strip inside the usage sheet links here too, but only once sessions exist;
 				// the screen is a destination, so the sheet carries a row for it like Changelog.
 				...(route.screen !== "sessions" ? [{ key: "sessions", label: t("sessions.title"), run: openSessions }] : []),
+				...(route.screen !== "library" ? [{ key: "library", label: t("library.title"), run: openLibrary }] : []),
 				...(route.screen !== "changelog" ? [{ key: "changelog", label: t("header.changelogLabel"), run: () => navigate({ screen: "changelog" }) }] : []),
 				{ key: "website", label: t("header.githubLabel"), run: () => window.open("https://h0x91b.github.io/dev-3.0/", "_blank") },
 				{ key: "report", label: t("header.reportLabel"), run: () => window.open("https://github.com/h0x91b/dev-3.0/issues", "_blank") },
@@ -665,7 +723,7 @@ function GlobalHeader({ route, projects, tasks, agents, navigate, goBack, goForw
 
 	return (
 		<>
-		<div className="relative z-30 flex items-center justify-between px-2.5 py-2.5 border-b border-edge flex-shrink-0 glass-header" data-collapse-on-compose>
+		<div className={`relative z-30 flex items-center justify-between px-2.5 py-2.5 border-b border-edge flex-shrink-0 ${mobileBrowser ? "bg-base" : "glass-header"}`} data-collapse-on-compose>
 			{/* Breadcrumbs */}
 			<nav className="flex items-center gap-2 text-sm min-w-0" aria-label={t("nav.appHeader")}>
 				{/* Back / forward navigation — segmented history control (Safari toolbar style).
@@ -899,19 +957,22 @@ function GlobalHeader({ route, projects, tasks, agents, navigate, goBack, goForw
 												{switcherFilteredGroups.map((group) => {
 													const masked = group.space ? isSpaceSensitive(group.space, sensitiveProjectIds) : false;
 													return (
-														<div key={group.space?.id ?? "home"} className="pt-2 first:pt-0">
+														<div key={group.id} className="pt-2 first:pt-0">
 															{/* Label, then a hairline running to the edge — the same
 															    grammar the Keyboard settings use for their sections. A
 															    space heading is a menu item of its own: it names a board,
 															    so clicking it opens that board. Home names no space and
-															    stays an inert label. */}
+															    stays an inert label. The fold is a separate chevron, so
+															    the heading keeps its one job. */}
+															<div className="flex items-center">
+															{renderSwitcherGroupChevron(group)}
 															{group.space ? (
 																<button
 																	type="button"
 																	role="menuitem"
 																	onClick={() => openSpaceBoardFromSwitcher(group.space as Space)}
 																	title={t("spaces.openBoard")}
-																	className="group/space w-full px-3 pb-1 pt-0.5 flex items-center gap-2 text-left rounded-md hover:bg-overlay-hover"
+																	className="group/space flex-1 min-w-0 pl-1 pr-3 pb-1 pt-0.5 flex items-center gap-2 text-left rounded-md hover:bg-overlay-hover"
 																	data-testid={`switcher-space-${group.space.id}`}
 																>
 																	<SpaceIcon className="w-3.5 h-3.5 flex-shrink-0 text-accent/90" />
@@ -923,9 +984,14 @@ function GlobalHeader({ route, projects, tasks, agents, navigate, goBack, goForw
 																	<span className="text-nano text-fg-muted opacity-0 transition-opacity group-hover/space:opacity-100 flex-shrink-0">
 																		{t("spaces.openBoard")}
 																	</span>
+																	{switcherShortcutById[group.space.id] && (
+																		<kbd className="flex-shrink-0 inline-flex items-center gap-0.5 text-dense text-fg-muted/60 font-mono">
+																			{digitKeyLabel(switcherShortcutById[group.space.id])}
+																		</kbd>
+																	)}
 																</button>
 															) : (
-																<div className="px-3 pb-1 flex items-center gap-2">
+																<div className="flex-1 min-w-0 pl-1 pr-3 pb-1 flex items-center gap-2">
 																	<span className="text-nano font-semibold uppercase tracking-wider truncate text-fg-3">
 																		{t("spaces.homeGroup")}
 																	</span>
@@ -933,14 +999,14 @@ function GlobalHeader({ route, projects, tasks, agents, navigate, goBack, goForw
 																	<span aria-hidden="true" className="h-px flex-1 bg-edge/60" />
 																</div>
 															)}
+															</div>
 															{/* The trunk: rows sit indented off a vertical rule, so a
 															    project reads as filed under its space. */}
-															<div className={`ml-3 border-l ${group.space ? "border-accent/30" : "border-edge/60"}`}>
-																{group.projects.map((p) => {
-																const prefix = group.space?.id ?? "home";
-																return renderSwitcherRow(p, prefix, switcherRowIndex.get(`${prefix}:${p.id}`) ?? -1);
-															})}
-															</div>
+															{!group.collapsed && (
+																<div id={`switcher-group-${group.id}`} className={`ml-3 border-l ${group.space ? "border-accent/30" : "border-edge/60"}`}>
+																	{group.projects.map((p) => renderSwitcherRow(p, group.id, switcherRowIndex.get(`${group.id}:${p.id}`) ?? -1))}
+																</div>
+															)}
 														</div>
 													);
 												})}
@@ -1097,6 +1163,19 @@ function GlobalHeader({ route, projects, tasks, agents, navigate, goBack, goForw
 										<span className="text-sm">{t("sessions.title")}</span>
 									</button>
 								)}
+								{route.screen !== "library" && (
+									<button
+										role="menuitem"
+										onClick={() => {
+											setShowOverflowMenu(false);
+											openLibrary();
+										}}
+										className="header-anim w-full text-left px-3 py-2 flex items-center gap-2.5 text-fg-2 hover:bg-overlay-hover hover:text-fg transition-colors"
+									>
+										<LibraryIcon className="w-[1.125rem] h-[1.125rem] flex-shrink-0" />
+										<span className="text-sm">{t("library.title")}</span>
+									</button>
+								)}
 								<button
 									role="menuitem"
 									onClick={() => {
@@ -1230,7 +1309,7 @@ function GlobalHeader({ route, projects, tasks, agents, navigate, goBack, goForw
 				{/* Git Pull — quick pull of origin/{main|master} into project main worktree.
 				    Hidden for virtual ("Operations") boards, which have no git repo.
 				    Folded into the kebab bottom sheet on narrow. */}
-				{"projectId" in route && !isVirtualProject && !isNarrow && (
+				{"projectId" in route && showGitPull && !isNarrow && (
 					<GitPullButton projectId={route.projectId} compact={compact} />
 				)}
 
@@ -1377,7 +1456,7 @@ function GlobalHeader({ route, projects, tasks, agents, navigate, goBack, goForw
 								openSessions();
 							}}
 						/>
-						{currentProjectId && !isVirtualProject && (
+						{currentProjectId && showGitPull && (
 							<GitPullButton projectId={currentProjectId} compact={false} />
 						)}
 						<TmuxSessionManager navigate={navigate} />

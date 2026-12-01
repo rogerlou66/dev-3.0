@@ -6,10 +6,13 @@ import type {
 	AgentAccountKind,
 	AgentAccountsState,
 	AgentApiProfileInfo,
+	ClaudePickLaunch,
+	ClaudePickLaunches,
 	PinnedClaudeLogin,
 	ProjectClaudeLogin,
 } from "../../shared/agent-accounts";
-import { AUTO_ACCOUNT_ID, isAgentDirAccountKind, isAutoAccountId, isRoutableAccountKind, shortClaudeConfigDir, shortCodexWorkspaceId } from "../../shared/agent-accounts";
+import { AUTO_ACCOUNT_ID, type ProjectClaudeBackend, codexWorkspaceIdNeeded, isAgentDirAccountKind, isAutoAccountId, isRoutableAccountKind, shortClaudeConfigDir, shortCodexWorkspaceId } from "../../shared/agent-accounts";
+import { exclusionKey } from "../../shared/account-routing";
 import { autoCandidateTotal, autoReasonText, useAutoAccountPreview } from "./auto-account-ui";
 import type { CodingAgent } from "../../shared/types";
 import type {
@@ -28,7 +31,7 @@ import {
 } from "../../shared/rate-limits";
 import { api } from "../rpc";
 import { toast } from "../toast";
-import { useT } from "../i18n";
+import { useT, type TranslationKey } from "../i18n";
 import { OPEN_SETTINGS_SECTION_EVENT } from "../state";
 import { useOverlayLayer } from "../utils/useOverlayLayer";
 import { CapturedAgeSuffix, LimitsNotReported, UsageBar, severityText, useSpendLimitDetail, useWindowLabel } from "./rate-limit-ui";
@@ -110,6 +113,45 @@ function useProjectClaudeLogin(projectId: string | undefined, enabled: boolean):
 		};
 	}, [projectId, enabled]);
 	return login;
+}
+
+/** The resume a picker chooses an account for. The server heals the task's saved conversation the way the resume will. */
+export interface PickerResume {
+	taskId: string | undefined;
+}
+
+/** Where each picker row runs a Claude session, asked of the launcher's resolver. Null until it
+ *  answers, and again when the accounts change, so no row folds or claims a folder on a guess. */
+function useClaudePickLaunches(
+	projectId: string | undefined,
+	resume: PickerResume | undefined,
+	enabled: boolean,
+	accountsKey: string,
+): ClaudePickLaunches | null {
+	const [launches, setLaunches] = useState<ClaudePickLaunches | null>(null);
+	const taskId = resume?.taskId;
+	useEffect(() => {
+		setLaunches(null);
+		// A resume of an unknown task would be answered as a fresh launch.
+		if (!enabled || !projectId || (resume && !taskId)) return;
+		let cancelled = false;
+		// Promise.resolve absorbs a missing RPC method in plain-object api mocks.
+		Promise.resolve()
+			.then(() => api.request.getClaudePickLaunches(taskId ? { projectId, taskId, resume: true } : { projectId }))
+			.then((res) => {
+				if (!cancelled && res) setLaunches(res);
+			})
+			.catch(() => {});
+		return () => {
+			cancelled = true;
+		};
+	}, [projectId, !!resume, taskId, enabled, accountsKey]);
+	return launches;
+}
+
+/** Same folder, same project backend: the two picks launch the same session. */
+function sameClaudeLaunch(a: ClaudePickLaunch | undefined, b: ClaudePickLaunch): boolean {
+	return !!a && a.projectFolder === b.projectFolder && a.backend === b.backend;
 }
 
 /**
@@ -277,6 +319,15 @@ function RowQuota({ usage, now }: { usage: RowUsage; now: number }) {
 		</span>
 	);
 }
+
+const PROJECT_BACKEND_NOTE = {
+	bedrock: "launch.projectBackendBedrock",
+	vertex: "launch.projectBackendVertex",
+	foundry: "launch.projectBackendFoundry",
+	"env-auth": "launch.projectBackendEnvAuth",
+	gateway: "launch.projectBackendGateway",
+	model: "launch.projectBackendModel",
+} as const satisfies Record<ProjectClaudeBackend, TranslationKey>;
 
 function identityBadge(identity: AgentAccountIdentity | null): string | null {
 	return identity?.planLabel ?? null;
@@ -551,6 +602,9 @@ export default function AgentAccountIndicator({
 	onSelect,
 	onAddAccount,
 	projectId,
+	allowAuto = true,
+	subtitle,
+	resume,
 }: {
 	agent: CodingAgent | undefined | null;
 	/** Per-launch selection: `undefined` → the registry default (the preselect);
@@ -558,7 +612,7 @@ export default function AgentAccountIndicator({
 	value?: string | null;
 	/** When provided the pill is a LOCAL per-launch selector (no global mutation,
 	 *  no confirm). When omitted it stays the global default switcher. */
-	onSelect?: (accountId: string | null) => void;
+	onSelect?: (accountId: string | null | undefined) => void;
 	/** Renders the "add another account" link in the popover footer. A launch
 	 *  surface passes what it must do first (close itself); omit it where leaving
 	 *  is wrong — the blocked-CLI approval dialog. */
@@ -567,23 +621,36 @@ export default function AgentAccountIndicator({
 	 *  system-login row names that directory and shows its account instead of
 	 *  `~/.claude`'s, because that is the login the session will really use. */
 	projectId?: string;
+	/** False drops the Auto row: a resume reopens an existing conversation, and Auto only routes new ones. */
+	allowAuto?: boolean;
+	/** Replaces the per-launch popover subtitle, for a surface whose pick outlives one launch. */
+	subtitle?: string;
+	/** Set on a resume: the task and its conversation decide where each pick runs. The account the
+	 *  project folder is signed in to keeps its own row, because the project row keeps the saved account. */
+	resume?: PickerResume;
 }) {
 	const t = useT();
 	const kind = agent ? agentAccountKindForCommand(agent.baseCommand) : null;
 	const state = useAgentAccountsState(kind !== null);
 	const projectLogin = useProjectClaudeLogin(projectId, kind === "claude");
+	const isLocal = !!onSelect;
+	// Ask again when an account or a login changes: either moves where a pick runs. Not before both
+	// have arrived, or the key changes under the first answer and the question runs twice.
+	const claudeAccountsKey = [projectLogin?.identity?.accountId, ...(state?.claude.accounts.map((a) => `${a.id}:${a.identity?.accountId ?? ""}`) ?? [])].join(",");
+	const launches = useClaudePickLaunches(projectId, resume, isLocal && kind === "claude" && !!state && !!projectLogin?.configDir, claudeAccountsKey);
 	const [anchor, setAnchor] = useState<DOMRect | null>(null);
 	const [busy, setBusy] = useState(false);
 	// Usage rings only matter while the popover is open — fetch lazily then.
 	const report = useAgentRateLimits(anchor !== null);
 	const buttonRef = useRef<HTMLButtonElement>(null);
-	const isLocal = !!onSelect;
-	const routable = isRoutableAccountKind(kind);
+	const routable = allowAuto && isRoutableAccountKind(kind);
 	const autoDefault = routable && !!state && state[kind].autoDefault === true;
-	const autoSelected = routable && (isLocal ? isAutoAccountId(value) || (value === undefined && autoDefault) : autoDefault);
+	// A per-launch choice that is no explicit pick (none or Auto) keeps the project's own folder.
+	const keepsProjectLogin = isLocal && kind === "claude" && !!state && !!projectLogin?.configDir && (value === undefined || isAutoAccountId(value));
+	const autoSelected = routable && !keepsProjectLogin && (isLocal ? isAutoAccountId(value) || (value === undefined && autoDefault) : autoDefault);
 	// Fetched while the popover is open (to decide whether Auto is worth a row)
 	// and whenever Auto is the choice (the pill names the account it would use).
-	const preview = useAutoAccountPreview(kind, projectId, anchor !== null || autoSelected);
+	const preview = useAutoAccountPreview(kind, projectId, routable && (anchor !== null || autoSelected));
 
 	// Closing the popover hands focus back to the pill that opened it — the panel
 	// unmounts, and without this a keyboard user lands on <body>, outside the
@@ -594,7 +661,7 @@ export default function AgentAccountIndicator({
 	}, []);
 
 	const handleSelectLocal = useCallback(
-		(accountId: string | null) => {
+		(accountId: string | null | undefined) => {
 			closePopover();
 			onSelect?.(accountId);
 		},
@@ -629,14 +696,28 @@ export default function AgentAccountIndicator({
 	// picking) falls back to this kind's default — never shows as "nothing selected".
 	const carriedOver = isLocal && typeof value === "string" && !isAutoAccountId(value) && !kindState.accounts.some((a) => a.id === value);
 	const effectiveSelectedId = isLocal && value !== undefined && !carriedOver && !isAutoAccountId(value) ? value : kindState.activeId;
-	const isRowActive = (id: string | null) => !autoSelected && id === effectiveSelectedId;
+	const isRowActive = (id: string | null) => !autoSelected && !keepsProjectLogin && id === effectiveSelectedId;
+	// The preview merges the app-wide list into the project's, so tell the two apart here.
+	const globallyExcluded = (id: string | null) =>
+		isRoutableAccountKind(kind) && state[kind].autoExcluded?.includes(exclusionKey(kind, id)) === true;
 	const excludedNote = (id: string | null) =>
-		preview?.assessed.some((a) => a.id === id && a.status === "excluded") ? t("launch.accountExcludedHere") : null;
+		!preview?.assessed.some((a) => a.id === id && a.status === "excluded")
+			? null
+			: t(globallyExcluded(id) ? "launch.accountExcludedEverywhere" : "launch.accountExcludedHere");
 
-	const selectedAccount: AgentAccount | null = kindState.accounts.find((a) => a.id === effectiveSelectedId) ?? null;
-	// Any managed Claude account makes every launch set (or unset) CLAUDE_CONFIG_DIR
-	// itself, which overrides the project's pin - so the pin only holds without one.
-	const pinnedDir = state.claude.accounts.length === 0 ? (projectLogin?.configDir ?? null) : null;
+	const selectedAccount: AgentAccount | null = keepsProjectLogin
+		? null
+		: (kindState.accounts.find((a) => a.id === effectiveSelectedId) ?? null);
+	// With managed accounts, the project's pin gets its own row and the system row is ~/.claude:
+	// picking the system login explicitly overrides the pin.
+	const projectPinDir = kind === "claude" ? (projectLogin?.configDir ?? null) : null;
+	const pinnedDir = state.claude.accounts.length === 0 ? projectPinDir : null;
+	const projectPinLabel = projectPinDir ? t("settings.accountsProjectLogin", { dir: shortClaudeConfigDir(projectPinDir) }) : null;
+	// An account pick the launcher runs exactly like "no pick" (same folder, same project env) folds into
+	// the project row. A project env the pick drops (Bedrock, an API key, a model) keeps both rows.
+	const projectBackend = projectPinDir ? (launches?.none.backend ?? null) : null;
+	const pickLaunch = (account: AgentAccount) => (isLocal && projectPinDir ? launches?.accounts[account.id] : undefined);
+	const projectAccount = resume || !launches ? null : (state.claude.accounts.find((a) => sameClaudeLaunch(pickLaunch(a), launches.none)) ?? null);
 	const fallbackIdentity =
 		kind === "claude"
 			? (pinnedDir ? (projectLogin?.identity ?? null) : state.claude.systemIdentity)
@@ -652,7 +733,9 @@ export default function AgentAccountIndicator({
 				: kind === "pi"
 					? t("settings.accountsPiDefaultLogin")
 					: t("settings.accountsUnmanaged");
-	const accountLabel = selectedAccount ? selectedAccount.label : (fallbackIdentity?.email ?? fallbackLabel);
+	const accountLabel = keepsProjectLogin
+		? (projectLogin?.identity?.email ?? projectPinLabel ?? fallbackLabel)
+		: selectedAccount ? selectedAccount.label : (fallbackIdentity?.email ?? fallbackLabel);
 	const activeLabel = !autoSelected
 		? accountLabel
 		: !preview
@@ -663,9 +746,10 @@ export default function AgentAccountIndicator({
 	// Only the picked account's name is private; "Auto ·" stays readable in streamer mode.
 	const autoPillParts =
 		autoSelected && preview?.picked ? (t("launch.accountAutoPill", { label: "\u0000" }).split("\u0000") as [string, string?]) : null;
+	const workspaceIdNeeded = codexWorkspaceIdNeeded(state);
 	const workspaceLabel = (identity: AgentAccountIdentity | null): string | null => {
 		if (kind !== "codex") return null;
-		const workspace = identity?.organization ?? shortCodexWorkspaceId(identity);
+		const workspace = identity?.organization ?? (workspaceIdNeeded(identity) ? shortCodexWorkspaceId(identity) : null);
 		return workspace ? t("settings.accountsWorkspace", { id: workspace }) : null;
 	};
 
@@ -683,7 +767,9 @@ export default function AgentAccountIndicator({
 	const rows: PopoverRow[] = [];
 	// Auto earns its row once there are two logins to balance — or while it is the
 	// choice, so a selected state never vanishes from the list.
-	if (routable && (autoSelected || autoCandidateTotal(preview) >= 2)) {
+	// Auto never overrides a project's own folder, so a pinned launch has nothing to route.
+	const projectPinHolds = isLocal && kind === "claude" && !!state && !!projectLogin?.configDir && state.claude.accounts.length > 0;
+	if (routable && !projectPinHolds && (autoSelected || autoCandidateTotal(preview) >= 2)) {
 		rows.push({
 			key: "auto",
 			label: t("launch.accountAuto"),
@@ -699,6 +785,22 @@ export default function AgentAccountIndicator({
 			onSelect: isLocal
 				? () => handleSelectLocal(AUTO_ACCOUNT_ID)
 				: () => handleSelectGlobal(kind, AUTO_ACCOUNT_ID),
+		});
+	}
+	if (isLocal && projectPinDir && state.claude.accounts.length > 0) {
+		const accountUsage = projectAccount ? usageFor(projectAccount.id) : null;
+		const projectUsage = accountUsage && accountUsage.state !== "none" ? accountUsage : usageFor(null, false, projectPinDir);
+		rows.push({
+			key: "project",
+			label: projectPinLabel ?? "",
+			sub: projectLogin?.identity?.email ?? null,
+			planLabel: identityBadge(projectLogin?.identity ?? null),
+			workspaceLabel: null,
+			isApi: false,
+			isActive: keepsProjectLogin || (!!projectAccount && isRowActive(projectAccount.id)),
+			usage: projectUsage,
+			note: projectBackend ? t(PROJECT_BACKEND_NOTE[projectBackend]) : null,
+			onSelect: () => handleSelectLocal(undefined),
 		});
 	}
 	// System-login row: selectable for BOTH kinds in local mode (codex now has a
@@ -735,7 +837,14 @@ export default function AgentAccountIndicator({
 			onSelect: null,
 		});
 	}
+	// In a project with its own Claude folder, say where each account's session will run.
+	const folderNote = (account: AgentAccount): string | null => {
+		const launch = pickLaunch(account);
+		if (!launch) return null;
+		return launch.projectFolder ? t("launch.accountRunsInProjectFolder") : t("launch.accountRunsInOwnFolder");
+	};
 	for (const account of kindState.accounts) {
+		if (account.id === projectAccount?.id) continue;
 		rows.push({
 			key: account.id,
 			label: account.label,
@@ -745,7 +854,7 @@ export default function AgentAccountIndicator({
 			isApi: account.auth === "api",
 			isActive: isRowActive(account.id),
 			usage: usageFor(account.id, account.auth === "api"),
-			note: excludedNote(account.id),
+			note: [folderNote(account), excludedNote(account.id)].filter(Boolean).join(" · ") || null,
 			onSelect: isLocal
 				? () => handleSelectLocal(account.id)
 				: () => handleSelectGlobal(kind, account.id),
@@ -800,7 +909,7 @@ export default function AgentAccountIndicator({
 					busy={busy}
 					hint={isLocal ? t("launch.accountForLaunchHint") : t("settings.accountsNewSessionsHint")}
 					title={isLocal ? t("launch.accountForLaunchTitle") : t("launch.accountActiveTitle")}
-					subtitle={isLocal ? t("launch.accountForLaunchSubtitle") : t("launch.accountGlobalSubtitle")}
+					subtitle={subtitle ?? (isLocal ? t("launch.accountForLaunchSubtitle") : t("launch.accountGlobalSubtitle"))}
 					// In the settings surfaces (global mode) the link costs nothing — the
 					// user is already in Settings, so it just scrolls them to Accounts.
 					onAddAccount={onAddAccount ?? (isLocal ? null : openAgentAccountSettings)}

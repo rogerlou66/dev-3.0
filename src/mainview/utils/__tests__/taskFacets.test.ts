@@ -88,6 +88,12 @@ describe("taskQueryContext", () => {
 		expect(c.prNumber).toBe(123);
 	});
 
+	it("reports the agent the main pane runs when the task picked none", () => {
+		const pane = { agentCmd: "codex", sessionId: null, agentId: "builtin-codex", configId: "x1", agentFromDefault: true };
+		const c = taskQueryContext(makeTask({ agentId: null, configId: null, worktreePath: "/wt", sessionState: { panes: [pane] } }), resolver);
+		expect(c.agentName).toBe("Codex");
+	});
+
 	it("reports a null agent name when unassigned", () => {
 		const c = taskQueryContext(makeTask({ agentId: null }), resolver);
 		expect(c.agentName).toBeNull();
@@ -165,7 +171,7 @@ describe("buildFilterGroups", () => {
 		};
 	}
 
-	it("leads with PRIORITY, lists only present values, hides empty groups, sorts labels/agents", () => {
+	it("leads with PRIORITY, lists present values, hides empty groups, sorts labels/agents", () => {
 		const tasks = [
 			makeTask({ id: "working", status: "in-progress", priority: "P0", agentId: "builtin-codex", configId: "x1" }),
 			makeTask({ id: "parked", status: "review-by-user", customColumnId: "col", agentId: "builtin-claude", configId: "c1" }),
@@ -177,9 +183,8 @@ describe("buildFilterGroups", () => {
 
 		// PRIORITY: only present levels (P0 explicit, P2 default), candidate order.
 		expect(byId.priority.map((o) => o.value)).toEqual(["P0", "P2"]);
-		// STATUS: only present canonical values, in candidate order. The parked
-		// task reports "On Hold" (its column) as canonical, NOT "review-by-user".
-		expect(byId.status.map((o) => o.value)).toEqual(["in-progress", "On Hold"]);
+		// STATUS: every candidate, in candidate order, present or not.
+		expect(byId.status.map((o) => o.value)).toEqual(["in-progress", "review-by-user", "On Hold"]);
 		// LABELS + AGENTS sorted alphabetically.
 		expect(byId.labels.map((o) => o.label)).toEqual(["Bug", "Feature"]);
 		expect(byId.agents.map((o) => o.label)).toEqual(["Claude", "Codex"]);
@@ -191,7 +196,7 @@ describe("buildFilterGroups", () => {
 		const tasks = [makeTask({ id: "working", status: "in-progress" })];
 		const groups = buildFilterGroups(tasks, resolverFor(), candidates);
 		expect(groups.find((g) => g.id === "flags")).toBeUndefined();
-		expect(groups.find((g) => g.id === "status")?.options.map((o) => o.value)).toEqual(["in-progress"]);
+		expect(groups.find((g) => g.id === "status")?.options.map((o) => o.value)).toEqual(["in-progress", "review-by-user", "On Hold"]);
 	});
 
 	it("offers is:hibernated only while a hibernated task is in the pool", () => {
@@ -201,6 +206,8 @@ describe("buildFilterGroups", () => {
 		expect(flagsOf([makeTask({ id: "sleep", status: "in-progress", hibernated: true })])).toEqual(["is:hibernated"]);
 		const dead = makeTask({ id: "dead", status: "in-progress", worktreePath: "/tmp/wt", runtimeState: { runtime: "idle", updatedAt: 0 } });
 		expect(flagsOf([dead])).toEqual(["is:hibernated"]);
+		const exited = makeTask({ id: "exited", status: "in-progress", worktreePath: "/tmp/wt", agentExitedAt: "2026-11-13T10:00:00.000Z" });
+		expect(flagsOf([exited])).toEqual(["is:hibernated"]);
 		expect(taskQueryContext(dead, resolverFor()).isHibernated).toBe(true);
 	});
 
@@ -240,8 +247,9 @@ describe("buildFilterGroups", () => {
 		expect(matchesTaskQuery(coord, "type:standard", taskQueryContext(coord, resolverFor()))).toBe(false);
 	});
 
-	it("returns no groups for an empty task list", () => {
-		expect(buildFilterGroups([], resolverFor(), candidates)).toEqual([]);
+	it("returns only the STATUS group for an empty task list", () => {
+		// A status filter set on an empty board must still be editable.
+		expect(buildFilterGroups([], resolverFor(), candidates).map((g) => g.id)).toEqual(["status"]);
 	});
 });
 

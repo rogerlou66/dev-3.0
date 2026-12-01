@@ -1,7 +1,8 @@
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useMemo } from "react";
 import type { Dispatch } from "react";
 import type { HarnessReadinessReport, Project, Space, Task, TaskStatus } from "../../shared/types";
-import { compareTaskSortRank, getTaskTitle, isBuiltinOpsProject, isCoordinatorTask, isTaskDisconnected, orderProjectsForDisplay, projectDisplayName } from "../../shared/types";
+import { isSpaceSensitive } from "../../shared/types";
+import { compareTaskSortRank, getTaskTitle, isBuiltinOpsProject, isCoordinatorTask, isTaskAgentless, isTaskDisconnected, orderProjectsForDisplay, projectDisplayName } from "../../shared/types";
 import type { AppAction, Route } from "../state";
 import { api } from "../rpc";
 import { deleteSpaceWithConfirm, moveSpace, renameSpace, toggleSpaceSensitive } from "../utils/spaceActions";
@@ -11,17 +12,25 @@ import { toast } from "../toast";
 import { MASK_CLASS, useProjectPrivacy } from "../sensitive-projects";
 import { useSpaces } from "../useSpaces";
 import { filterDashboardGroups, groupProjectsForDashboard } from "../utils/spaceGroups";
+import { ProjectFoldersRows, ProjectFoldersToggle } from "./DashboardProjectFolders";
 import ProjectSpaceChips from "./ProjectSpaceChips";
 import SpacePicker from "./SpacePicker";
 import { useProjectSpaceMembership } from "../useProjectSpaceMembership";
 import { lastProjectForSpace } from "../utils/spaceBoardMemory";
-import SpaceGroupedProjects, { type RowReorderCtx } from "./SpaceGroupedProjects";
+import SpaceGroupedProjects, { DigitHint, MIXED_SCOPE_KEY, type RowReorderCtx } from "./SpaceGroupedProjects";
+import { DIGIT_KEY_GROUP, DigitKeyControl, DigitKeysContext, type DigitKeys } from "./DigitKeyControl";
+import { digitPinPool, digitTargets, mixedEntryId, movedIds, pinnedSlots, resolveDigitPins, resolveMixedOrder, steppedIds } from "../utils/digitOrder";
+import { commitDigitSlots, commitMixedOrder, useDigitSpacesFile, useMixedPending, withPendingMixedOrder } from "../mixed-order-store";
+import { digitKeyLabel, isRemote } from "../utils/platform";
 import { getStatusLabel } from "../utils/statusLabel";
 import { useReorderDrag, type ReorderScope } from "../hooks/useReorderDrag";
 import { statusKey } from "../i18n/status";
 import { useStatusColors } from "../hooks/useStatusColors";
 import { moveTaskToStatus } from "../utils/moveTaskToStatus";
 import ProjectActionButtons from "./ProjectActionButtons";
+import { runMenuItem, type MenuRow } from "../plugins/menu-rows";
+import { resolveProjectActions, type ProjectActionItem, type ProjectActionRows, type ProjectActionScope } from "../project-actions/registry";
+import { useProjectActionEntries } from "../project-actions/useProjectActions";
 import BottomSheet from "./BottomSheet";
 import HelpSpot from "./HelpSpot";
 import PriorityBadge from "./PriorityBadge";
@@ -52,7 +61,13 @@ interface ActivityOverviewProps {
 	/** Present only while the rail is off screen: the filter's stand-in control,
 	 *  showing what is currently filtered and opening the picker sheet. */
 	spaceFilter?: { label: string; masked?: boolean; onOpen: () => void };
+	/** "Number keys follow spaces": one top-level list of spaces and standalone projects, draggable. */
+	digitsFollowSpaces?: boolean;
 }
+
+const NO_PROJECT_ACTIONS: ProjectActionRows = { actions: [], foreign: [], danger: [] };
+/** Extension actions a project's sheet shows before Remove; the rest are cut (docs/extensions-platform.md). */
+const SHEET_EXTENSION_ACTION_LIMIT = 5;
 
 /** Statuses worth their own row — they're waiting on a human (questions, your
  * review, or an open PR review). Tasks parked in a custom column always get a
@@ -125,7 +140,7 @@ function ActionSheetButton({
 	);
 }
 
-function ActivityOverview({ projects, dispatch, navigate, bellCounts, onRemoveProject, onOpenAddProject, onReorderProjects, selectedSpaceId = null, onNewSpace, onEditSpaceProjects, spaceFilter }: ActivityOverviewProps) {
+function ActivityOverview({ projects, dispatch, navigate, bellCounts, onRemoveProject, onOpenAddProject, onReorderProjects, selectedSpaceId = null, onNewSpace, onEditSpaceProjects, spaceFilter, digitsFollowSpaces = false }: ActivityOverviewProps) {
 	const t = useT();
 	const statusColors = useStatusColors();
 	const narrow = useNarrowViewport(CAROUSEL_MAX_WIDTH);
@@ -140,6 +155,13 @@ function ActivityOverview({ projects, dispatch, navigate, bellCounts, onRemovePr
 	// touch, so per-project actions + reorder collapse into a single kebab that
 	// opens this action sheet (the project whose id is set here).
 	const [actionSheetProjectId, setActionSheetProjectId] = useState<string | null>(null);
+	// One subscription per dashboard: every row's cluster and the sheet draw from these entries.
+	const projectActionEntries = useProjectActionEntries(true);
+	// The space whose block the sheet's row sat in, if any: its Move up / down steps there.
+	const [actionSheetSpaceId, setActionSheetSpaceId] = useState<string | null>(null);
+	// The order the sheet just sent for a space, while that request is out: taps
+	// step from it, and Move is off until the host answers.
+	const [sheetSpaceWrite, setSheetSpaceWrite] = useState<{ spaceId: string; ids: string[] } | null>(null);
 	// Narrow viewport: per-project task lists are capped to NARROW_ROW_CAP rows;
 	// these are the projects the user has explicitly expanded past the cap.
 	const [expandedProjects, setExpandedProjects] = useState<Set<string>>(new Set());
@@ -153,6 +175,41 @@ function ActivityOverview({ projects, dispatch, navigate, bellCounts, onRemovePr
 	// The row whose Spaces… picker is open, with the button it is anchored to.
 	const [spacesPicker, setSpacesPicker] = useState<{ projectId: string; anchor: HTMLElement } | null>(null);
 	const membership = useProjectSpaceMembership(spacesFile);
+	const mixedPending = useMixedPending();
+	const mixedEntries = useMemo(
+		() => (digitsFollowSpaces ? resolveMixedOrder(projects, withPendingMixedOrder(spacesFile, mixedPending)) : []),
+		[digitsFollowSpaces, projects, spacesFile, mixedPending],
+	);
+	const sensitiveProjectIds = useMemo(() => new Set(projects.filter((p) => p.sensitive).map((p) => p.id)), [projects]);
+	// What ⌘1–9 open (pins over the default order). Every row and space header
+	// shows its key as a chip that opens the keypad to change it.
+	const digitFile = useDigitSpacesFile(spacesFile);
+	const digitKeys = useMemo<DigitKeys>(() => {
+		const pins = resolveDigitPins(projects, digitFile);
+		// Written from the pins that resolve, so an id that no longer does is dropped, not carried forward.
+		const live = pins.map((pin) => (pin ? mixedEntryId(pin) : null));
+		return {
+			targets: digitTargets(projects, digitFile, digitsFollowSpaces),
+			pins,
+			anyStored: (digitFile.digitSlots ?? []).some((id) => id !== null),
+			pinnable: new Set(digitPinPool(projects, digitFile).map(mixedEntryId)),
+			isMasked: (entry) => privacy.streamerMode && (entry.kind === "space" ? isSpaceSensitive(entry.space, sensitiveProjectIds) : privacy.isLocked(entry.project)),
+			onPin: (index, id) => commitDigitSlots(pinnedSlots(live, index, id)),
+			onUnpinAll: () => commitDigitSlots([]),
+		};
+	}, [projects, digitFile, digitsFollowSpaces, privacy, sensitiveProjectIds]);
+
+	const mixedOrder = {
+		entries: mixedEntries,
+		reorder: (sourceId: string, targetId: string, side: "before" | "after") => {
+			const next = movedIds(mixedEntries.map(mixedEntryId), sourceId, targetId, side);
+			if (next) commitMixedOrder(next);
+		},
+		step: (id: string, delta: -1 | 1) => {
+			const next = steppedIds(mixedEntries.map(mixedEntryId), id, delta);
+			if (next) commitMixedOrder(next);
+		},
+	};
 
 	const openSpacesPicker = useCallback((project: Project, anchor: HTMLElement) => {
 		setSpacesPicker({ projectId: project.id, anchor });
@@ -362,7 +419,13 @@ function ActivityOverview({ projects, dispatch, navigate, bellCounts, onRemovePr
 		query: projectQuery,
 		spaces: spacesFile.spaces,
 	});
-	const sensitiveProjectIds = new Set(projects.filter((p) => p.sensitive).map((p) => p.id));
+	// Search and the rail filter show a subset, so there is no whole list to drag in.
+	const mixedActive = digitsFollowSpaces && selectedSpaceId === null && projectQuery.trim() === "";
+	// ⌘0 is Operations whenever the setting is on, search and filter included.
+	const opsDigitHint = digitsFollowSpaces && !isRemote();
+	// With the setting on, the flat project order is not what ⌘1–9 follow, so the
+	// rows outside the mixed list and outside a space block offer no reorder.
+	const flatReorderOff = digitsFollowSpaces && !mixedActive;
 	const hasPinnedBuiltin = visibleProjects.length > 0 && isBuiltinOpsProject(visibleProjects[0]);
 	const totalActive = Array.from(tasksByProject.values()).reduce((sum, tasks) => sum + tasks.length, 0);
 
@@ -373,9 +436,55 @@ function ActivityOverview({ projects, dispatch, navigate, bellCounts, onRemovePr
 		: null;
 	const sheetIndex = sheetProject ? visibleProjects.findIndex((p) => p.id === sheetProject.id) : -1;
 	const sheetIsVirtual = sheetProject?.kind === "virtual";
-	const sheetIsBuiltin = sheetProject ? isBuiltinOpsProject(sheetProject) : false;
-	const sheetCannotMoveUp = sheetIndex <= 0 || (hasPinnedBuiltin && sheetIndex === 1) || !!sheetIsVirtual;
-	const sheetCannotMoveDown = sheetIndex === visibleProjects.length - 1 || !!sheetIsVirtual;
+	// A standalone project in the mixed list steps within that list, not the flat project order.
+	const sheetMixedIndex = mixedActive && sheetProject
+		? mixedOrder.entries.findIndex((e) => e.kind === "project" && e.project.id === sheetProject.id)
+		: -1;
+	const sheetInMixed = sheetMixedIndex !== -1;
+	// A project inside a space block steps within that block (setting on). Not under
+	// search: a hidden neighbour would swap off screen.
+	const sheetSpaceMembers = digitsFollowSpaces && actionSheetSpaceId && sheetProject && projectQuery.trim() === ""
+		? sheetSpaceWrite?.spaceId === actionSheetSpaceId
+			? sheetSpaceWrite.ids
+			: allSpaceGroups?.find((g) => g.space?.id === actionSheetSpaceId)?.projects.map((p) => p.id) ?? []
+		: [];
+	const sheetSpaceIndex = sheetProject ? sheetSpaceMembers.indexOf(sheetProject.id) : -1;
+	const sheetInSpace = sheetSpaceIndex !== -1;
+	const sheetCannotMoveUp = sheetInSpace
+		? sheetSpaceIndex === 0
+		: sheetInMixed
+			? sheetMixedIndex === 0
+			: sheetIndex <= 0 || (hasPinnedBuiltin && sheetIndex === 1) || !!sheetIsVirtual;
+	const sheetCannotMoveDown = sheetInSpace
+		? sheetSpaceIndex === sheetSpaceMembers.length - 1
+		: sheetInMixed
+			? sheetMixedIndex === mixedOrder.entries.length - 1
+			: sheetIndex === visibleProjects.length - 1 || !!sheetIsVirtual;
+	const sheetOffersReorder = !!onReorderProjects && (sheetInSpace || sheetInMixed || !digitsFollowSpaces);
+	// The sheet's actions come from the projectActions slot; reorder stays the dashboard's own list mechanics.
+	const sheetScope: ProjectActionScope | null = sheetProject && {
+		project: sheetProject,
+		placement: "sheet",
+		t,
+		navigate,
+		removeProject: onRemoveProject ? () => onRemoveProject(sheetProject.id) : undefined,
+		anchor: null,
+	};
+	const sheetRows = sheetScope ? resolveProjectActions(projectActionEntries, sheetScope) : NO_PROJECT_ACTIONS;
+	function sheetButton(row: MenuRow<ProjectActionItem>, danger = false) {
+		return (
+			<ActionSheetButton
+				key={row.key}
+				glyph={row.item.glyph}
+				label={row.label}
+				danger={danger}
+				onClick={() => {
+					closeActionSheet();
+					if (sheetScope) runMenuItem("projectActions", row.item.id, row.item.run, sheetScope);
+				}}
+			/>
+		);
+	}
 
 	function moveProject(sourceProjectId: string, targetProjectId: string, side: DropSide): string[] {
 		const ids = visibleProjects.map((project) => project.id);
@@ -386,6 +495,27 @@ function ActivityOverview({ projects, dispatch, navigate, bellCounts, onRemovePr
 		if (targetIndex === -1) return visibleProjects.map((project) => project.id);
 		ids.splice(side === "after" ? targetIndex + 1 : targetIndex, 0, sourceProjectId);
 		return ids;
+	}
+
+	function closeActionSheet() {
+		setActionSheetProjectId(null);
+		setActionSheetSpaceId(null);
+	}
+
+	/** The action sheet's Move up / down: within its space block, within the mixed list, or in the flat order. */
+	function stepSheetProject(projectId: string, step: -1 | 1) {
+		if (sheetInSpace && actionSheetSpaceId) {
+			const ids = steppedIds(sheetSpaceMembers, projectId, step);
+			if (!ids || sheetSpaceWrite) return;
+			const spaceId = actionSheetSpaceId;
+			setSheetSpaceWrite({ spaceId, ids });
+			api.request.reorderSpaceProjects({ spaceId, projectIds: ids })
+				.catch((err) => {
+					toast.error(t("spaces.failedUpdate", { error: String(err) }));
+				})
+				.finally(() => setSheetSpaceWrite(null));
+		} else if (sheetInMixed) mixedOrder.step(projectId, step);
+		else moveProjectByStep(projectId, step);
 	}
 
 	function reorderProject(sourceProjectId: string, targetProjectId: string, side: DropSide) {
@@ -426,7 +556,8 @@ function ActivityOverview({ projects, dispatch, navigate, bellCounts, onRemovePr
 		// reorderProjects only persists git project order; dragging a virtual
 		// board would silently snap back after the API call. The project right
 		// below the pinned builtin also cannot move above the pin.
-		const cannotReorder = project.kind === "virtual";
+		// The mixed list is its own order, so a virtual board can move in it.
+		const cannotReorder = (project.kind === "virtual" && reorder?.scope.key !== MIXED_SCOPE_KEY) || (!reorder && flatReorderOff);
 		// Grouped rows reorder within their space (RowReorderCtx); flat rows keep
 		// the global projects.json order machinery below.
 		const dragEnabled = reorder ? reorder.dragEnabled : !!onReorderProjects && !cannotReorder;
@@ -497,7 +628,7 @@ function ActivityOverview({ projects, dispatch, navigate, bellCounts, onRemovePr
 				data-reorder-placeholder={isDragged || undefined}
 			>
 				{/* Project header */}
-				<div data-project-row-header className={`group flex items-center gap-2 px-3 md:px-5 ${compact ? "py-1.5" : hasActiveTasks ? "py-3" : "py-2.5"} hover:bg-raised-hover transition-colors`}>
+				<div data-project-row-header className={`group ${DIGIT_KEY_GROUP} flex items-center gap-2 px-3 md:px-5 ${compact ? "py-1.5" : hasActiveTasks ? "py-3" : "py-2.5"} hover:bg-raised-hover transition-colors`}>
 					{/* Reorder cluster — desktop only. On touch, drag and the
 					    step buttons are unusable; reorder lives in the action sheet. */}
 					{/* A grouped row alone in its space has nothing to reorder. */}
@@ -610,8 +741,11 @@ function ActivityOverview({ projects, dispatch, navigate, bellCounts, onRemovePr
 										{isBuiltinOps ? t("ops.badgeSystem") : t("ops.badge")}
 									</span>
 								)}
-								{isBuiltinOps && !compact && (
-									<span className="hidden md:inline-flex text-fg-3 text-nano font-mono border border-edge rounded px-1 py-0.5 leading-none flex-shrink-0">⌘0</span>
+								{isBuiltinOps && !compact && opsDigitHint && (
+									<span className="hidden md:inline-flex"><DigitHint digit="0" /></span>
+								)}
+								{isBuiltinOps && !compact && !opsDigitHint && (
+									<span className="hidden md:inline-flex text-fg-3 text-nano font-mono border border-edge rounded px-1 py-0.5 leading-none flex-shrink-0">{digitKeyLabel(0)}</span>
 								)}
 							</div>
 							{/* Subtitle (path / virtual hint) is dead weight on a phone —
@@ -623,10 +757,13 @@ function ActivityOverview({ projects, dispatch, navigate, bellCounts, onRemovePr
 							)}
 						</div>
 					</button>
+					{!compact && !isBuiltinOps && <DigitKeyControl id={project.id} name={project.name} masked={locked} />}
+					{!compact && <ProjectFoldersToggle project={project} />}
 					{/* Desktop: resting-visible inline icon cluster, hover-emphasised. */}
 					<div className={compact ? "hidden" : "hidden md:flex"}>
 						<ProjectActionButtons
 							project={project}
+							entries={projectActionEntries}
 							navigate={navigate}
 							onRemove={onRemoveProject}
 							onOpenSpaces={allSpaceGroups !== null ? openSpacesPicker : undefined}
@@ -652,6 +789,7 @@ function ActivityOverview({ projects, dispatch, navigate, bellCounts, onRemovePr
 							onClick={(event) => {
 								event.stopPropagation();
 								setActionSheetProjectId(project.id);
+								setActionSheetSpaceId(groupSpaceId ?? null);
 							}}
 							className="flex h-11 w-11 items-center justify-center rounded-lg text-fg-3 hover:text-fg hover:bg-elevated transition-colors flex-shrink-0"
 							title={t("activity.projectActions")}
@@ -663,6 +801,7 @@ function ActivityOverview({ projects, dispatch, navigate, bellCounts, onRemovePr
 					)}
 				</div>
 
+				{!compact && <ProjectFoldersRows project={project} navigate={navigate} />}
 				{hasActiveTasks && !compact && (
 					<div className="border-t border-edge">
 						<DashboardCoordinatorRows
@@ -695,7 +834,7 @@ function ActivityOverview({ projects, dispatch, navigate, bellCounts, onRemovePr
 							return (
 							<div
 								key={task.id}
-								className={`group/row relative flex items-stretch hover:bg-raised-hover transition-colors border-b border-edge last:border-b-0 ${task.hibernated || isTaskDisconnected(task) ? "grayscale" : ""}`}
+								className={`group/row relative flex items-stretch hover:bg-raised-hover transition-colors border-b border-edge last:border-b-0 ${task.hibernated || isTaskAgentless(task) ? "grayscale" : ""}`}
 							>
 							<button
 								data-hint-id={`task:${task.id}`}
@@ -730,13 +869,13 @@ function ActivityOverview({ projects, dispatch, navigate, bellCounts, onRemovePr
 												{t("task.hibernatedBadge")}
 											</span>
 										)}
-										{isTaskDisconnected(task) && (
+										{isTaskAgentless(task) && (
 											<span
-												data-testid="activity-disconnected-badge"
-												title={t("task.disconnectedHint")}
+												data-testid="activity-no-agent-badge"
+												title={isTaskDisconnected(task) ? t("task.disconnectedHint") : t("task.agentExitedHint")}
 												className="inline-flex flex-shrink-0 items-center rounded border border-dashed border-edge-active px-1 py-px text-nano font-semibold uppercase tracking-[0.06em] text-fg-3"
 											>
-												{t("task.disconnectedBadge")}
+												{t("task.noAgentBadge")}
 											</span>
 										)}
 										{bellCounts.has(task.id) && (
@@ -864,6 +1003,7 @@ function ActivityOverview({ projects, dispatch, navigate, bellCounts, onRemovePr
 	}
 
 	return (
+		<DigitKeysContext.Provider value={digitKeys}>
 		<div className="h-full overflow-y-auto p-3 md:p-7">
 			<div className="max-w-5xl mx-auto space-y-4">
 				{noRepositoryYet ? (
@@ -1009,13 +1149,13 @@ function ActivityOverview({ projects, dispatch, navigate, bellCounts, onRemovePr
 					</div>
 				</div>
 				)}
-				{spaceGroups === null ? (
+				{spaceGroups === null && !mixedActive ? (
 					visibleProjects.map((project, index) => renderProjectRow(project, index))
 				) : (
 					<>
 						{visibleProjects.filter(isBuiltinOpsProject).map((p) => renderProjectRow(p, 0))}
 						<SpaceGroupedProjects
-							groups={spaceGroups}
+							groups={spaceGroups ?? []}
 							sensitiveProjectIds={sensitiveProjectIds}
 							needsYouCountOf={(projectId) =>
 								(tasksByProject.get(projectId) ?? []).filter((task) => !isTaskBlocked(task) && NEEDS_ME_STATUSES.includes(task.status)).length
@@ -1027,10 +1167,18 @@ function ActivityOverview({ projects, dispatch, navigate, bellCounts, onRemovePr
 							onOpenSpaceBoard={openSpaceBoard}
 							onRenameSpace={(space, name) => void renameSpace(space, name, t)}
 							onDeleteSpace={(space) => void deleteSpaceWithConfirm(space, t)}
-							onMoveSpace={(space, delta) => void moveSpace(space, delta, spaces, t)}
+							// The rail order is not what the mixed list shows, so the grouped
+							// fallback under search / filter must not reorder it either.
+							onMoveSpace={digitsFollowSpaces ? undefined : (space, delta) => void moveSpace(space, delta, spaces, t)}
 							onToggleSensitive={(space, next) => void toggleSpaceSensitive(space, next, t)}
 							spaceOrder={spaces.map((s) => s.id)}
 							selectedSpaceId={selectedSpaceId}
+							mixed={mixedActive ? {
+								entries: mixedOrder.entries,
+								onReorder: mixedOrder.reorder,
+								onStep: mixedOrder.step,
+								drag: reorderDrag,
+							} : undefined}
 							renderProject={(p, ctx, spaceId) => renderProjectRow(p, visibleProjects.findIndex((v) => v.id === p.id), ctx, spaceId)}
 							renderBottomBlockProject={(p, block) => renderProjectRow(p, visibleProjects.findIndex((v) => v.id === p.id), undefined, undefined, flatScope(block.map((b) => b.id), "no-space"))}
 						/>
@@ -1052,80 +1200,37 @@ function ActivityOverview({ projects, dispatch, navigate, bellCounts, onRemovePr
 				{narrow && sheetProject && (
 					<BottomSheet
 						open={!!sheetProject}
-						onClose={() => setActionSheetProjectId(null)}
+						onClose={closeActionSheet}
 						title={projectDisplayName(sheetProject, t("ops.boardName"))}
 						ariaLabel={t("activity.projectActions")}
 						testId="activity-project-action-sheet"
 					>
 						<div className="flex flex-col">
-							<ActionSheetButton
-								glyph={""}
-								label={t("activity.openBoard")}
-								onClick={() => {
-									setActionSheetProjectId(null);
-									openProject(sheetProject.id);
-								}}
-							/>
-							<ActionSheetButton
-								glyph={"\u{F0493}"}
-								label={t("header.projectSettings")}
-								onClick={() => {
-									setActionSheetProjectId(null);
-									navigate({ screen: "project-settings", projectId: sheetProject.id });
-								}}
-							/>
-							{!sheetIsVirtual && (
-								<ActionSheetButton
-									glyph={"\u{F115}"}
-									label={t("dashboard.openInFinder")}
-									onClick={() => {
-										setActionSheetProjectId(null);
-										api.request.openFolder({ path: sheetProject.path }).catch(() => {});
-									}}
-								/>
-							)}
-							{!sheetIsVirtual && (
-								<ActionSheetButton
-									glyph={"\u{F489}"}
-									label={t("activity.openTerminal")}
-									onClick={() => {
-										setActionSheetProjectId(null);
-										navigate({ screen: "project-terminal", projectId: sheetProject.id });
-									}}
-								/>
-							)}
-							{onReorderProjects && (
+							{sheetRows.actions.map((row) => sheetButton(row))}
+							{sheetOffersReorder && (
 								<>
 									<ActionSheetButton
 										glyph={"\u{F062}"}
 										label={t("dashboard.moveProjectUp")}
-										disabled={sheetCannotMoveUp}
-										onClick={() => moveProjectByStep(sheetProject.id, -1)}
+										disabled={sheetCannotMoveUp || (sheetInSpace && sheetSpaceWrite !== null)}
+										onClick={() => stepSheetProject(sheetProject.id, -1)}
 									/>
 									<ActionSheetButton
 										glyph={"\u{F063}"}
 										label={t("dashboard.moveProjectDown")}
-										disabled={sheetCannotMoveDown}
-										onClick={() => moveProjectByStep(sheetProject.id, 1)}
+										disabled={sheetCannotMoveDown || (sheetInSpace && sheetSpaceWrite !== null)}
+										onClick={() => stepSheetProject(sheetProject.id, 1)}
 									/>
 								</>
 							)}
-							{onRemoveProject && !sheetIsBuiltin && (
-								<ActionSheetButton
-									glyph={"\u{F0A79}"}
-									label={t("dashboard.remove")}
-									danger
-									onClick={() => {
-										setActionSheetProjectId(null);
-										void onRemoveProject(sheetProject.id);
-									}}
-								/>
-							)}
+							{sheetRows.foreign.slice(0, SHEET_EXTENSION_ACTION_LIMIT).map((row) => sheetButton(row))}
+							{sheetRows.danger.map((row) => sheetButton(row, true))}
 						</div>
 					</BottomSheet>
 				)}
 			</div>
 		</div>
+		</DigitKeysContext.Provider>
 	);
 }
 

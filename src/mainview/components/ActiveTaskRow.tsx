@@ -1,25 +1,29 @@
-import { useState, type Dispatch } from "react";
+import { memo, useMemo, useState, type Dispatch } from "react";
+import { COORDINATOR_TITLE, TaskRoleChip } from "./TaskRoleBand";
+import { TaskRefText } from "./TaskRefText";
 import type { CodingAgent, Label, PortInfo, Project, Task, TaskPRBadgeInfo, TaskPriority, TaskStatus } from "../../shared/types";
-import { getAllowedTransitions, getTaskTitle, isCoordinatorTask, isTaskDisconnected } from "../../shared/types";
+import { getAllowedTransitions, getTaskTitle, isCoordinatorTask, isTaskAgentless, isTaskDisconnected } from "../../shared/types";
 import { earlierPullRequests } from "../../shared/task-pull-requests";
 import { api } from "../rpc";
 import { toast } from "../toast";
-import { useT, useLocale } from "../i18n";
+import { useT } from "../i18n";
 import { useStatusMenu } from "../hooks/useStatusMenu";
 import { useContextMenu } from "../hooks/useContextMenu";
 import { useNarrowViewport } from "../hooks/useNarrowViewport";
 import { moveTaskToStatus } from "../utils/moveTaskToStatus";
 import { reviewedPrLink } from "../utils/taskPrBadge";
 import { useReducedMotion } from "../utils/useReducedMotion";
-import { ageParts, compactAge, type AgeUnit } from "../utils/statusAge";
 import type { AppAction, Route } from "../state";
 import AgentLauncherBadge from "./AgentLauncherBadge";
 import LabelChip from "./LabelChip";
-import NativeBackendMark, { isNativeBackendTask } from "./NativeBackendMark";
+import { TaskMarkerItems, useTaskMarkerEntries } from "../task-markers/TaskMarkers";
+import { labelTaskMarkers, placeTaskMarkers } from "../task-markers/registry";
 import PipelineDropdown from "./PipelineDropdown";
 import PortBadgeList from "./PortBadgeList";
 import PriorityBadge from "./PriorityBadge";
+import CompletionOfferMark from "./CompletionOfferMark";
 import StatusMenuPortal from "./StatusMenuPortal";
+import { LiveTaskAgeStamps } from "./TaskAgeStamps";
 import TaskCardRail from "./TaskCardRail";
 import TaskBlockAction from "./TaskBlockAction";
 import { isTaskBlocked } from "../../shared/task-blocking";
@@ -32,15 +36,8 @@ import { EyeIcon } from "./TaskIcons";
 import VariantDots from "./VariantDots";
 import { CAROUSEL_MAX_WIDTH } from "./MobileBoardCarousel";
 
-/** Maps the single most-significant age unit to its verbose i18n key. */
-const AGE_UNIT_KEY: Record<AgeUnit, string> = {
-	s: "activity.secondsAgo",
-	m: "activity.minutesAgo",
-	h: "activity.hoursAgo",
-	d: "activity.daysAgo",
-	M: "activity.monthsAgo",
-	y: "activity.yearsAgo",
-};
+/** The sidebar counts seconds; the stamps subscribe themselves, so a tick never re-renders the row. */
+const SIDEBAR_AGE_TICK_MS = 1000;
 
 interface ActiveTaskRowProps {
 	task: Task;
@@ -51,8 +48,10 @@ interface ActiveTaskRowProps {
 	agent?: CodingAgent | null;
 	agents: CodingAgent[];
 	configLabel?: string;
-	assignedLabels: Label[];
-	groupMembers: Task[];
+	/** Labels the task's ids resolve against: its own project's, else the sidebar's. */
+	labelsPool: Label[];
+	/** The task's variant group; omitted for a task that has none. */
+	groupMembers?: Task[];
 	projectBadgeName?: string;
 	ports?: PortInfo[];
 	/** The task's pull request, when anything has ever seen one. */
@@ -60,17 +59,17 @@ interface ActiveTaskRowProps {
 	statusColors: Record<TaskStatus, string>;
 	/** Custom-column colour when parked in one, else the built-in status hue. */
 	color: string;
-	/** Shared clock tick so every row's age badge updates on the same frame. */
-	now: number;
 	dispatch: Dispatch<AppAction>;
 	navigate: (route: Route) => void;
-	onOpen: () => void;
-	onSetPriority: (priority: TaskPriority) => void;
-	onSetHidden: () => Promise<void>;
+	// Handlers take the task so the sidebar can pass one stable function to every
+	// row; a per-row closure would defeat the memo.
+	onOpen: (task: Task) => void;
+	onSetPriority: (task: Task, priority: TaskPriority) => void;
+	onSetHidden: (task: Task) => Promise<void>;
 	/** True when hiding this row will drop it out of the list, so it earns the
 	 *  exit animation. False in reveal mode, where it only dims in place. */
 	animateOut: boolean;
-	onMouseEnter: (e: React.MouseEvent<HTMLDivElement>) => void;
+	onMouseEnter: (taskId: string, anchor: HTMLElement, target: EventTarget | null) => void;
 	onMouseLeave: () => void;
 	/** Closes the hover terminal preview before navigating away. */
 	closePreview: () => void;
@@ -82,7 +81,7 @@ interface ActiveTaskRowProps {
  * title → signals → a muted identity line: the agent config is the least
  * discriminating thing on the row and no longer opens it.
  */
-export default function ActiveTaskRow({
+function ActiveTaskRow({
 	task,
 	taskProject,
 	isActive,
@@ -90,14 +89,13 @@ export default function ActiveTaskRow({
 	agent,
 	agents,
 	configLabel,
-	assignedLabels,
-	groupMembers,
+	labelsPool,
+	groupMembers: groupMembersProp,
 	projectBadgeName,
 	ports,
 	prInfo,
 	statusColors,
 	color,
-	now,
 	dispatch,
 	navigate,
 	onOpen,
@@ -109,8 +107,8 @@ export default function ActiveTaskRow({
 	closePreview,
 }: ActiveTaskRowProps) {
 	const t = useT();
+	const markers = labelTaskMarkers(placeTaskMarkers(useTaskMarkerEntries(), { task, surface: "sidebar" }), t, { task, surface: "sidebar" });
 	const reviewedPr = reviewedPrLink(task, prInfo);
-	const [locale] = useLocale();
 	const narrow = useNarrowViewport(CAROUSEL_MAX_WIDTH);
 	const statusMenu = useStatusMenu(narrow);
 	const contextMenu = useContextMenu(task.shuttingDown);
@@ -120,21 +118,28 @@ export default function ActiveTaskRow({
 	const [hiding, setHiding] = useState(false);
 	const reducedMotion = useReducedMotion();
 
+	const groupMembers = useMemo(() => groupMembersProp ?? [task], [groupMembersProp, task]);
+	const assignedLabels = useMemo(
+		() => (task.labelIds ?? []).flatMap((id) => labelsPool.find((label) => label.id === id) ?? []),
+		[task.labelIds, labelsPool],
+	);
+	const openTask = () => onOpen(task);
+
 	const displayTitle = getTaskTitle(task);
 	const agentSummary = [agent?.name, configLabel].filter(Boolean).join(" · ");
 	const busy = task.shuttingDown || task.preparing || moving;
 	const disabled = busy || task.hibernated;
-	// Session gone with the app; the row still opens (that is where recovery is
-	// offered), it just stops counting as one of the sessions running right now.
-	const disconnected = isTaskDisconnected(task);
+	// No agent (terminal gone, or only a shell left); the row still opens and the task can be
+	// restarted from there, it just stops counting as one of the sessions running right now.
+	const agentless = isTaskAgentless(task);
 	const activeCol = task.customColumnId
 		? (taskProject.customColumns ?? []).find((c) => c.id === task.customColumnId)
 		: null;
 	// Busy statuses keep the flowing highlight the thin rail used to carry — the
 	// ring reports the stage, not that an agent is moving right now.
-	const isBusy = !isTaskBlocked(task) && (task.status === "in-progress" || task.status === "review-by-ai") && !disconnected;
+	const isBusy = !isTaskBlocked(task) && (task.status === "in-progress" || task.status === "review-by-ai") && !agentless;
 
-	async function handleMove(newStatus: TaskStatus, opts?: { alwaysConfirm?: boolean }) {
+	async function handleMove(newStatus: TaskStatus, opts?: { alwaysConfirm?: boolean; anchor?: HTMLElement }) {
 		statusMenu.setOpen(false);
 		await moveTaskToStatus({
 			task,
@@ -142,8 +147,9 @@ export default function ActiveTaskRow({
 			newStatus,
 			dispatch,
 			t,
-			onOpenTask: onOpen,
+			onOpenTask: openTask,
 			alwaysConfirm: opts?.alwaysConfirm,
+			anchor: opts?.anchor,
 			onMovingChange: setMoving,
 		});
 	}
@@ -171,7 +177,7 @@ export default function ActiveTaskRow({
 		e.stopPropagation();
 		setCompleting(true);
 		try {
-			await handleMove("completed", { alwaysConfirm: true });
+			await handleMove("completed", { alwaysConfirm: true, anchor: e.currentTarget as HTMLElement });
 		} finally {
 			setCompleting(false);
 		}
@@ -181,7 +187,7 @@ export default function ActiveTaskRow({
 		e.stopPropagation();
 		setCancelling(true);
 		try {
-			await handleMove("cancelled", { alwaysConfirm: true });
+			await handleMove("cancelled", { alwaysConfirm: true, anchor: e.currentTarget as HTMLElement });
 		} finally {
 			setCancelling(false);
 		}
@@ -195,13 +201,11 @@ export default function ActiveTaskRow({
 				setHiding(true);
 				await new Promise((resolve) => setTimeout(resolve, 200));
 			}
-			await onSetHidden();
+			await onSetHidden(task);
 		} finally {
 			setHiding(false);
 		}
 	}
-
-	const agePart = ageParts(task.movedAt, now);
 
 	return (
 		<div
@@ -209,17 +213,17 @@ export default function ActiveTaskRow({
 			role="button"
 			tabIndex={task.shuttingDown ? -1 : 0}
 			aria-disabled={task.shuttingDown || undefined}
-			// The row's explicit name overrides its descendants, so the native
-			// marker only reaches assistive tech from here.
+			// The row's explicit name overrides its descendants, so the role and
+			// the markers only reach assistive tech from here.
 			aria-label={
-				[displayTitle, isNativeBackendTask(task) && t("task.nativeBackendMark"), task.hidden && t("task.hiddenFromSidebar")]
+				[displayTitle, isCoordinatorTask(task) && t("task.coordinatorBadge"), ...markers.map((marker) => marker.label), task.hidden && t("task.hiddenFromSidebar")]
 					.filter(Boolean)
 					.join(" — ")
 			}
-			onClick={() => {
-				// A long press opened the menu; the click that follows it is not a tap.
-				if (contextMenu.swallowClick()) return;
-				onOpen();
+			onClick={(e) => {
+				// A long press or a macOS Ctrl+click opened the menu; the click that follows it is not a tap.
+				if (contextMenu.swallowClick(e)) return;
+				openTask();
 			}}
 			{...contextMenu.handlers}
 			onContextMenu={(e) => {
@@ -238,17 +242,17 @@ export default function ActiveTaskRow({
 				}
 				if (e.key === "Enter" || e.key === " ") {
 					e.preventDefault();
-					onOpen();
+					openTask();
 				}
 			}}
 			onMouseEnter={(e) => {
-				if (!task.shuttingDown) onMouseEnter(e);
+				if (!task.shuttingDown) onMouseEnter(task.id, e.currentTarget, e.target);
 			}}
 			onMouseLeave={onMouseLeave}
 			className={`group relative flex w-full items-stretch text-left transition-[color,background-color,opacity,transform] duration-200 ease-[cubic-bezier(0.2,0,0,1)] motion-reduce:transition-none cursor-pointer focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-accent/60 ${
 				task.shuttingDown
 					? "grayscale opacity-40 pointer-events-none"
-					: task.hibernated || disconnected
+					: task.hibernated || agentless
 						? "grayscale opacity-60 hover:bg-elevated-hover"
 						: isActive
 							? "bg-accent/20 ring-1 ring-inset ring-accent/50"
@@ -296,7 +300,8 @@ export default function ActiveTaskRow({
 			{task.shuttingDown && <TaskShutdownOverlay />}
 
 			<div className="min-w-0 flex-1 px-2.5 py-2">
-				<Tooltip content={task.hidden ? t("task.showInSidebar") : t("task.hideFromSidebar")}>
+				{/* A coordinator row carries no hide toggle (#2214). */}
+				{!isCoordinatorTask(task) && <Tooltip content={task.hidden ? t("task.showInSidebar") : t("task.hideFromSidebar")}>
 					<button
 						type="button"
 						onClick={handleSetHidden}
@@ -311,7 +316,7 @@ export default function ActiveTaskRow({
 					>
 						<EyeIcon off={!task.hidden} className="h-3.5 w-3.5" />
 					</button>
-				</Tooltip>
+				</Tooltip>}
 				{/* Project badge (global/attention scope only) */}
 				{projectBadgeName && (
 					<Tooltip content={projectBadgeName}>
@@ -332,7 +337,10 @@ export default function ActiveTaskRow({
 				)}
 
 				{/* CONTENT — the row's only visual focus. */}
-				<div className={`pr-6 text-xs leading-snug break-words ${isActive ? "text-fg font-medium" : "text-fg-2"}`}>
+				<div
+					data-testid={`sidebar-task-title-${task.id}`}
+					className={`text-xs leading-snug break-words ${isCoordinatorTask(task) ? `${COORDINATOR_TITLE} font-bold` : `pr-6 ${isActive ? "text-fg font-medium" : "text-fg-2"}`}`}
+				>
 					{displayTitle}
 				</div>
 
@@ -348,15 +356,16 @@ export default function ActiveTaskRow({
 							className="mt-1.5 pt-1.5 border-t border-accent/20 text-xs leading-relaxed text-fg-2 whitespace-pre-wrap break-words"
 							data-testid={`active-task-overview-${task.id}`}
 						>
-							{effective}
+							<TaskRefText text={effective} contextProjectId={task.projectId} taskId={task.id} />
 						</div>
 					);
 				})()}
 
 				{/* SIGNALS — read-only facts, plus the priority picker. */}
 				<div className="mt-1.5 flex items-center gap-1 min-w-0 flex-wrap">
-					<PriorityBadge priority={task.priority} onChange={onSetPriority} />
+					<PriorityBadge priority={task.priority} onChange={(priority) => onSetPriority(task, priority)} />
 					<div className="text-nano text-fg-3 font-mono shrink-0">#{task.seq}</div>
+					<CompletionOfferMark task={task} testId={`sidebar-completion-offer-${task.id}`} />
 					{task.hidden && (
 						<Tooltip content={t("task.hiddenFromSidebar")}>
 							<span className="inline-flex text-fg-muted" data-testid={`sidebar-task-hidden-badge-${task.id}`}>
@@ -398,17 +407,9 @@ export default function ActiveTaskRow({
 				<div className="mt-1 flex items-center gap-1.5 min-w-0">
 				<Tooltip content={agentSummary} disabled={!agentSummary}>
 					<div className="flex min-w-0 flex-1 items-center gap-1.5" data-testid={`sidebar-identity-${task.id}`}>
-						<NativeBackendMark task={task} className="w-3 h-3" testId={`sidebar-native-backend-${task.id}`} />
+						<TaskMarkerItems entries={markers.map((marker) => marker.entry)} task={task} surface="sidebar" />
+						{isCoordinatorTask(task) && <TaskRoleChip role="coordinator" testId="sidebar-coordinator-badge" />}
 						{agent && <AgentLauncherBadge agent={agent} size={12} />}
-						{isCoordinatorTask(task) && (
-							<span
-								data-testid="sidebar-coordinator-badge"
-								title={t("task.coordinatorHint")}
-								className="inline-flex flex-shrink-0 items-center rounded border border-dashed border-success/60 px-1 py-px text-nano font-semibold uppercase tracking-[0.06em] text-success-strong"
-							>
-								{t("task.coordinatorBadge")}
-							</span>
-						)}
 						{task.taskType === "pr-review" && (
 							<span
 								data-testid="sidebar-pr-review-badge"
@@ -427,41 +428,19 @@ export default function ActiveTaskRow({
 								{t("task.hibernatedBadge")}
 							</span>
 						)}
-						{disconnected && (
+						{agentless && (
 							<span
-								data-testid="sidebar-disconnected-badge"
-								title={t("task.disconnectedHint")}
+								data-testid="sidebar-no-agent-badge"
+								title={isTaskDisconnected(task) ? t("task.disconnectedHint") : t("task.agentExitedHint")}
 								className="inline-flex flex-shrink-0 items-center rounded border border-dashed border-edge-active px-1 py-px text-nano font-semibold uppercase tracking-[0.06em] text-fg-muted"
 							>
-								{t("task.disconnectedBadge")}
+								{t("task.noAgentBadge")}
 							</span>
 						)}
 						<div className="min-w-0 flex-1 truncate text-nano font-mono text-fg-muted">{agentSummary}</div>
 					</div>
 				</Tooltip>
-				{agePart && (
-					<Tooltip
-						content={t("sidebar.statusChanged", {
-							ago:
-								agePart.unit === "s" && agePart.value < 1
-									? t("activity.justNow")
-									: t(AGE_UNIT_KEY[agePart.unit] as Parameters<typeof t>[0], {
-											count: String(agePart.value),
-										}),
-							date: new Date(task.movedAt!).toLocaleString(locale, { dateStyle: "medium", timeStyle: "short" }),
-						})}
-					>
-						<span
-							className="shrink-0 flex items-center gap-0.5 text-nano text-fg-3 font-mono whitespace-nowrap"
-							data-testid={`sidebar-status-age-${task.id}`}
-						>
-							<span aria-hidden className="leading-none" style={{ fontFamily: "'JetBrainsMono Nerd Font Mono'" }}>
-								{""}
-							</span>
-							{compactAge(task.movedAt, now)}
-						</span>
-					</Tooltip>
-				)}
+				<LiveTaskAgeStamps task={task} tickMs={SIDEBAR_AGE_TICK_MS} testId={`sidebar-age-${task.id}`} />
 				</div>
 
 				{ports && ports.length > 0 && <PortBadgeList ports={ports} testId={`sidebar-ports-${task.id}`} />}
@@ -492,9 +471,11 @@ export default function ActiveTaskRow({
 				dispatch={dispatch}
 				pos={contextMenu.pos}
 				onClose={contextMenu.close}
-				onOpenTask={onOpen}
+				onOpenTask={openTask}
 				testId={`sidebar-task-menu-${task.id}`}
 			/>
 		</div>
 	);
 }
+
+export default memo(ActiveTaskRow);

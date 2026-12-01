@@ -1,6 +1,8 @@
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import App from "../App";
+import { registerBoardViewCommandHandler, resetBoardViewCommandsForTests } from "../board-views/view-commands";
+import { MobileProvider } from "../hooks/useMobile";
 import { I18nProvider } from "../i18n";
 import type { SecretRequest } from "../../shared/secret-request";
 
@@ -20,13 +22,17 @@ vi.mock("../rpc", () => ({
 			getSystemLoad: vi.fn().mockResolvedValue(null),
 			checkSystemRequirements: vi.fn().mockResolvedValue([]),
 			getRosettaWarning: vi.fn().mockResolvedValue(null),
-			getTmuxServerNotice: vi.fn().mockResolvedValue({ predatesLaunchd: false }),
+			getLaunchLocationIssue: vi.fn().mockResolvedValue(null),
+			getTmuxServerNotice: vi.fn().mockResolvedValue({ predatesLaunchd: false, staleBinary: null }),
+			restartTmuxServer: vi.fn().mockResolvedValue({ ok: true }),
+			getTmuxRestartImpact: vi.fn().mockResolvedValue({ taskTerminals: 0, otherSessions: 0, working: [] }),
 			checkGhAvailable: vi.fn().mockResolvedValue({ available: true, notInstalled: false }),
 			getProjects: vi.fn().mockResolvedValue([]),
 			// Opening a project board asks once whether there is anything to import.
 			scanImportableConversations: vi.fn().mockResolvedValue({ conversations: [] }),
 			markConversationImportOffered: vi.fn().mockResolvedValue({ project: null }),
 			getSpaces: vi.fn().mockResolvedValue({ version: 1, spaces: [], order: [] }),
+			reorderMixedOrder: vi.fn(() => new Promise(() => {})),
 			getLastRoute: vi.fn().mockResolvedValue({ route: null }),
 			saveLastRoute: vi.fn().mockResolvedValue(undefined),
 			quitApp: vi.fn().mockResolvedValue(undefined),
@@ -71,6 +77,7 @@ vi.mock("../rpc", () => ({
 			listAgentSkills: vi.fn().mockResolvedValue([]),
 			respondToAgentCompletionRequest: vi.fn().mockResolvedValue(undefined),
 			listPendingCompletionRequests: vi.fn().mockResolvedValue([]),
+			listPendingMergeOffers: vi.fn().mockResolvedValue([]),
 			respondToAgentCancellationRequest: vi.fn().mockResolvedValue(undefined),
 			listPendingCancellationRequests: vi.fn().mockResolvedValue([]),
 			respondToAgentResetRequest: vi.fn().mockResolvedValue(undefined),
@@ -146,17 +153,24 @@ vi.mock("../components/Dashboard", () => ({
 		</div>
 	),
 }));
-vi.mock("../components/WorkspaceTaskOverlay", () => ({
-	default: ({ taskId, dockArtifact, onRequestClose, onOpenFullPage, navigationGuardRef }: { taskId: string; dockArtifact?: boolean; onRequestClose: () => void; onOpenFullPage: () => void; navigationGuardRef?: { current: { isDirty: () => boolean; onSave: () => Promise<void> } | null } }) => (
+vi.mock("../components/WorkspaceTaskOverlay", async () => {
+	const { default: TaskDock } = await import("../task-panels/TaskDock");
+	const { dockedPanelIds, useTaskDock } = await import("../task-panels/dock-store");
+	const { ARTIFACT_PANEL_ID } = await import("../task-panels/artifact-panel");
+	return { default: ({ taskId, onRequestClose, onOpenFullPage, navigationGuardRef }: { taskId: string; onRequestClose: () => void; onOpenFullPage: () => void; navigationGuardRef?: { current: { isDirty: () => boolean; onSave: () => Promise<void> } | null } }) => {
+		const dockArtifact = dockedPanelIds(useTaskDock(taskId)).includes(ARTIFACT_PANEL_ID);
+		return (
 		<div data-testid="workspace-task-overlay" data-task-id={taskId} data-dock-artifact={dockArtifact ? "true" : "false"}>
+			<div className="flex"><TaskDock taskId={taskId} covered={false} canDock /></div>
 			<button onClick={onOpenFullPage}>Open full page</button>
 			<button onClick={onRequestClose}>Close task workspace</button>
 			<button onClick={() => {
 				if (navigationGuardRef) navigationGuardRef.current = { isDirty: () => true, onSave: vi.fn().mockResolvedValue(undefined) };
 			}}>Make workspace dirty</button>
 		</div>
-	),
-}));
+	); },
+	};
+});
 vi.mock("../components/AddProjectModal", () => ({
 	default: ({ onClose }: { onClose: () => void }) => (
 		<div data-testid="add-project-modal">
@@ -170,33 +184,62 @@ vi.mock("../components/GlobalSettings", () => ({
 vi.mock("../components/Changelog", () => ({
 	default: (_props: { navigate: unknown; goBack: unknown; canGoBack: unknown }) => <div data-testid="changelog-screen" />,
 }));
-vi.mock("../components/ProjectView", () => ({
-	default: (props: {
+// The screens offer the task dock a real seat, as the workspace pane does, and report whether
+// the artifact panel sits in it as a tab.
+vi.mock("../components/ProjectView", async () => {
+	const { default: TaskDock } = await import("../task-panels/TaskDock");
+	const { dockedPanelIds, useTaskDock } = await import("../task-panels/dock-store");
+	const { ARTIFACT_PANEL_ID } = await import("../task-panels/artifact-panel");
+	function ArtifactDocked({ taskId, children }: { taskId: string; children: (docked: boolean) => React.ReactNode }) {
+		return <>{children(dockedPanelIds(useTaskDock(taskId)).includes(ARTIFACT_PANEL_ID))}</>;
+	}
+	return { default: (props: {
 		projectId: string;
+		spaceId?: string;
 		activeTaskId?: string;
 		taskDetailId?: string;
 		taskView?: boolean;
 		bellCounts?: Map<string, number>;
-		dockArtifact?: boolean;
+		bellReasons?: Map<string, string[]>;
+		route?: { diff?: unknown };
 		dispatch?: (action: { type: string; request?: unknown }) => void;
+		navigationGuardRef?: { current: { isDirty: () => boolean; onSave: () => Promise<void> } | null };
 	}) => (
+		<ArtifactDocked taskId={props.activeTaskId ?? ""}>{(dockArtifact) => (
 		<div
 			data-testid="project-screen"
 			data-project-id={props.projectId}
+			data-space-id={props.spaceId ?? ""}
 			data-active-task-id={props.activeTaskId ?? ""}
 			data-task-detail-id={props.taskDetailId ?? ""}
 			data-task-view={props.taskView ? "true" : "false"}
-			data-dock-artifact={props.dockArtifact ? "true" : "false"}
+			data-dock-artifact={dockArtifact ? "true" : "false"}
 			data-bell-count={String(props.bellCounts?.get("t-overflow") ?? 0)}
+			data-bell-reasons={JSON.stringify(props.bellReasons?.get("t-overflow") ?? [])}
 		>
+			<button data-testid="mock-make-dirty" onClick={() => { if (props.navigationGuardRef) props.navigationGuardRef.current = { isDirty: () => true, onSave: async () => {} }; }} />
 			<button data-testid="mock-open-diff" onClick={() => props.dispatch?.({ type: "openTaskDiff", request: { mode: "branch" } })} />
 			<button data-testid="mock-close-diff" onClick={() => props.dispatch?.({ type: "closeTaskDiff" })} />
+			{props.activeTaskId && <div className="flex"><TaskDock taskId={props.activeTaskId} covered={!!props.route?.diff} canDock /></div>}
 		</div>
-	),
-}));
-vi.mock("../components/TaskWorkspaceView", () => ({
-	default: (props: { presentation?: "full-page" | "overlay" | "immersive"; dockArtifact?: boolean }) => <div data-testid="task-screen" data-immersive={props.presentation === "immersive" ? "true" : "false"} data-dock-artifact={props.dockArtifact ? "true" : "false"} />,
-}));
+		)}</ArtifactDocked>
+	) };
+});
+vi.mock("../components/TaskWorkspaceView", async () => {
+	const { default: TaskDock } = await import("../task-panels/TaskDock");
+	const { dockedPanelIds, useTaskDock } = await import("../task-panels/dock-store");
+	const { ARTIFACT_PANEL_ID } = await import("../task-panels/artifact-panel");
+	return {
+		default: function TaskScreen(props: { taskId: string; immersive?: boolean }) {
+			const docked = dockedPanelIds(useTaskDock(props.taskId)).includes(ARTIFACT_PANEL_ID);
+			return (
+				<div data-testid="task-screen" data-immersive={props.immersive ? "true" : "false"} data-dock-artifact={docked ? "true" : "false"}>
+					<div className="flex"><TaskDock taskId={props.taskId} covered={false} canDock={!props.immersive} /></div>
+				</div>
+			);
+		},
+	};
+});
 vi.mock("../components/TaskTerminal", () => ({
 	default: () => <div data-testid="task-screen" />,
 }));
@@ -241,11 +284,18 @@ vi.mock("../components/TaskImageViewer", () => ({
 }));
 
 import { api } from "../rpc";
+import { _resetMixedOrderStore, commitMixedOrder } from "../mixed-order-store";
 import { confirm } from "../confirm";
+import { offerCompletion, registerCompletionStrip } from "../completion-offers";
+
+vi.mock("../completion-offers", async (importOriginal) => ({
+	...(await importOriginal<typeof import("../completion-offers")>()),
+	offerCompletion: vi.fn().mockResolvedValue(false),
+}));
 
 vi.mock("../confirm", () => ({
 	confirm: vi.fn().mockResolvedValue(false),
-	ConfirmHost: () => null,
+	ConfirmHost: () => <div data-testid="confirm-host" />,
 	// The stubbed host is always "mounted" here — the real readiness wait is
 	// covered in confirm.test.tsx against the real ConfirmHost.
 	whenConfirmHostMounted: vi.fn().mockResolvedValue(true),
@@ -256,6 +306,7 @@ import { setStreamerMode } from "../streamer-mode";
 import { setAgentTrafficEnabledForTests, syncAgentTrafficFromGlobalSettings } from "../agent-traffic-flag";
 import { OPEN_AGENT_TRAFFIC_LOG_EVENT, openAgentTrafficLog } from "../agent-traffic-events";
 import { RPC_STATUS_EVENT } from "../diagnostics";
+import { installTaskPanelBuiltins } from "../task-panels/__tests__/install-builtins";
 
 const mockedAdjustZoom = vi.mocked(adjustZoom);
 
@@ -315,6 +366,24 @@ function fakePlatform(os: "mac" | "linux") {
 	Object.defineProperty(globalThis, "navigator", { value, writable: true, configurable: true });
 }
 
+/** ⌘/g + digit from a task view looks the target's coordinator up first; let that land. */
+async function settleDigitJump() {
+	await act(async () => {
+		await new Promise((resolve) => setTimeout(resolve, 0));
+	});
+}
+
+/** The next board read finds an ordinary active task on each of these projects. */
+function boardsWithWork(...projectIds: string[]) {
+	vi.mocked(api.request.getAllProjectTasks).mockResolvedValueOnce(
+		projectIds.map((projectId) => ({
+			projectId,
+			tasks: [{ id: `w-${projectId}`, seq: 1, projectId, title: "work", status: "in-progress" }],
+			todoCount: 0,
+		})) as never,
+	);
+}
+
 describe("App keyboard shortcuts", () => {
 	beforeEach(() => {
 		// These assert the DESKTOP keymap (⌘Q, ⌘N, zoom, ⌘1–9). happy-dom looks like
@@ -335,6 +404,35 @@ describe("App keyboard shortcuts", () => {
 		Object.defineProperty(globalThis, "navigator", { value: realNavigator, writable: true, configurable: true });
 	});
 
+	describe("launch-location gate", () => {
+		const issue = {
+			kind: "disk-image" as const,
+			bundlePath: "/Volumes/dev-3.0/dev-3.0.app",
+			volumePath: "/Volumes/dev-3.0",
+			destination: "/Applications/dev-3.0.app",
+			reason: "read-only",
+		};
+
+		afterEach(() => {
+			vi.mocked(api.request.getLaunchLocationIssue).mockResolvedValue(null);
+			(window as Window & { __electrobunWebviewId?: number }).__electrobunWebviewId = 1;
+		});
+
+		it("blocks the desktop app when it runs from a read-only installer", async () => {
+			vi.mocked(api.request.getLaunchLocationIssue).mockResolvedValue(issue);
+			await renderApp();
+			expect(await screen.findByTestId("launch-location-gate")).toBeInTheDocument();
+		});
+
+		it("never asks, or shows it, in a remote browser", async () => {
+			delete (window as unknown as Record<string, unknown>).__electrobunWebviewId;
+			vi.mocked(api.request.getLaunchLocationIssue).mockResolvedValue(issue);
+			await renderApp();
+			expect(api.request.getLaunchLocationIssue).not.toHaveBeenCalled();
+			expect(screen.queryByTestId("launch-location-gate")).toBeNull();
+		});
+	});
+
 	it("opens the native pane layout lab from the debug menu action", async () => {
 		await renderApp();
 		act(() => {
@@ -352,16 +450,104 @@ describe("App keyboard shortcuts", () => {
 		const HINT = /tmux server from an earlier dev-3.0 run/;
 
 		it("warns once when task terminals run on a server that predates the launchd start", async () => {
-			vi.mocked(api.request.getTmuxServerNotice).mockResolvedValueOnce({ predatesLaunchd: true });
+			vi.mocked(api.request.getTmuxServerNotice).mockResolvedValueOnce({ predatesLaunchd: true, staleBinary: null });
 			await renderApp();
 			expect(await screen.findByText(HINT)).toBeInTheDocument();
 			expect(api.request.getTmuxServerNotice).toHaveBeenCalledTimes(1);
 		});
 
 		it("stays silent when the server is launchd-owned", async () => {
-			vi.mocked(api.request.getTmuxServerNotice).mockResolvedValueOnce({ predatesLaunchd: false });
+			vi.mocked(api.request.getTmuxServerNotice).mockResolvedValueOnce({ predatesLaunchd: false, staleBinary: null });
 			await renderApp();
 			expect(screen.queryByText(HINT)).not.toBeInTheDocument();
+			expect(screen.queryByRole("button", { name: "Restart terminals" })).not.toBeInTheDocument();
+		});
+
+		it("offers a restart when the server's tmux was deleted, and keeps the offer if the user cancels", async () => {
+			vi.mocked(api.request.getTmuxServerNotice).mockResolvedValueOnce({ predatesLaunchd: true, staleBinary: "deleted" });
+			await renderApp();
+			expect(await screen.findByText(/dev-3.0 copy was deleted/)).toBeInTheDocument();
+			expect(screen.queryByText(HINT)).not.toBeInTheDocument();
+
+			vi.mocked(confirm).mockResolvedValueOnce(false);
+			await userEvent.click(screen.getByRole("button", { name: "Restart terminals" }));
+			await waitFor(() =>
+				expect(confirm).toHaveBeenCalledWith(
+					expect.objectContaining({ title: "Restart all task terminals?", danger: true, focusCancel: true, cancelLabel: "Restart later" }),
+				),
+			);
+			expect(api.request.restartTmuxServer).not.toHaveBeenCalled();
+			expect(await screen.findByRole("button", { name: "Restart terminals" })).toBeInTheDocument();
+			expect(screen.getByText(/dev-3.0 copy was deleted/)).toBeInTheDocument();
+		});
+
+		it("reports a failed restart and brings the offer back, then restarts once the user confirms again", async () => {
+			vi.mocked(api.request.getTmuxServerNotice).mockResolvedValueOnce({ predatesLaunchd: false, staleBinary: "deleted" });
+			vi.mocked(api.request.restartTmuxServer).mockRejectedValueOnce(new Error("kill-server failed"));
+			vi.mocked(confirm).mockResolvedValueOnce(true).mockResolvedValueOnce(true);
+			await renderApp();
+			await userEvent.click(await screen.findByRole("button", { name: "Restart terminals" }));
+			expect(await screen.findByText(/Couldn't restart terminals/)).toBeInTheDocument();
+			await userEvent.click(await screen.findByRole("button", { name: "Restart terminals" }));
+			await waitFor(() => expect(api.request.restartTmuxServer).toHaveBeenCalledTimes(2));
+		});
+
+		it("lists the agents a restart would cut off mid-turn before Restart now works", async () => {
+			vi.mocked(api.request.getTmuxServerNotice).mockResolvedValueOnce({ predatesLaunchd: false, staleBinary: "deleted" });
+			vi.mocked(api.request.getTmuxRestartImpact).mockResolvedValueOnce({
+				taskTerminals: 3,
+				otherSessions: 0,
+				working: [{ taskId: "t1", seqLabel: "1801", title: "Coordinate the board", projectName: "dev-3.0" }],
+			});
+			vi.mocked(confirm).mockResolvedValueOnce(false);
+			await renderApp();
+			await userEvent.click(await screen.findByRole("button", { name: "Restart terminals" }));
+			await waitFor(() => expect(confirm).toHaveBeenCalled());
+			const { deferred } = vi.mocked(confirm).mock.lastCall![0];
+			expect(deferred?.gateConfirm).toBe(true);
+			await expect(deferred?.promise).resolves.toBe(
+				"3 task terminals close.\nThis agent is mid-turn and gets cut off:\n• #1801 Coordinate the board · dev-3.0",
+			);
+		});
+
+		it("offers a restart for a server no known tmux can drive", async () => {
+			vi.mocked(api.request.getTmuxServerNotice).mockResolvedValueOnce({ predatesLaunchd: false, staleBinary: "incompatible" });
+			await renderApp();
+			expect(await screen.findByText(/can't drive/)).toBeInTheDocument();
+			expect(screen.getByRole("button", { name: "Restart terminals" })).toBeInTheDocument();
+		});
+
+		it("warns about a server running another dev-3.0 copy's tmux", async () => {
+			vi.mocked(api.request.getTmuxServerNotice).mockResolvedValueOnce({ predatesLaunchd: false, staleBinary: "elsewhere" });
+			await renderApp();
+			expect(await screen.findByText(/from another dev-3.0 copy/)).toBeInTheDocument();
+		});
+
+		it("keeps the lost-access restart offer on screen until the user acts on it", async () => {
+			vi.mocked(api.request.getTmuxServerNotice).mockResolvedValueOnce({ predatesLaunchd: false, staleBinary: "deleted" });
+			vi.useFakeTimers({ shouldAdvanceTime: true });
+			try {
+				await renderApp();
+				expect(await screen.findByText(/dev-3.0 copy was deleted/)).toBeInTheDocument();
+				act(() => vi.advanceTimersByTime(10 * 60_000));
+				expect(screen.getByText(/dev-3.0 copy was deleted/)).toBeInTheDocument();
+				expect(screen.getByRole("button", { name: "Restart terminals" })).toBeInTheDocument();
+			} finally {
+				vi.useRealTimers();
+			}
+		});
+
+		it("lets the another-copy notice time out: a second running copy shares the server on purpose", async () => {
+			vi.mocked(api.request.getTmuxServerNotice).mockResolvedValueOnce({ predatesLaunchd: false, staleBinary: "elsewhere" });
+			vi.useFakeTimers({ shouldAdvanceTime: true });
+			try {
+				await renderApp();
+				expect(await screen.findByText(/from another dev-3.0 copy/)).toBeInTheDocument();
+				act(() => vi.advanceTimersByTime(10 * 60_000));
+				await waitFor(() => expect(screen.queryByText(/from another dev-3.0 copy/)).not.toBeInTheDocument());
+			} finally {
+				vi.useRealTimers();
+			}
 		});
 	});
 
@@ -372,10 +558,20 @@ describe("App keyboard shortcuts", () => {
 			});
 		}
 
-		it("opens the quit dialog when bun requests it", async () => {
+		it("opens the quit dialog when bun requests it; Escape closes it and stops the countdown", async () => {
+			vi.mocked(api.request.quitApp).mockResolvedValue(undefined);
 			await renderApp();
 			requestQuitDialog();
 			expect(screen.getByText("Sessions keep running")).toBeInTheDocument();
+			await userEvent.keyboard("{Escape}");
+			expect(screen.queryByText("Sessions keep running")).not.toBeInTheDocument();
+			vi.useFakeTimers();
+			try {
+				act(() => vi.advanceTimersByTime(15_000));
+				expect(api.request.quitApp).not.toHaveBeenCalled();
+			} finally {
+				vi.useRealTimers();
+			}
 		});
 
 		it("shows the dialog on mount when a quit is pending (reopened window)", async () => {
@@ -390,34 +586,18 @@ describe("App keyboard shortcuts", () => {
 			expect(screen.queryByText("Sessions keep running")).not.toBeInTheDocument();
 		});
 
-		it("Cmd+Q forwards to bun via requestQuit (no native accelerator reliance)", async () => {
-			vi.mocked(api.request.requestQuit).mockResolvedValue(undefined);
-			await renderApp();
-			await userEvent.keyboard("{Meta>}q{/Meta}");
-			expect(api.request.requestQuit).toHaveBeenCalled();
-		});
-
-		it("Ctrl+Q forwards to bun via requestQuit off macOS", async () => {
-			fakePlatform("linux");
-			vi.mocked(api.request.requestQuit).mockResolvedValue(undefined);
-			await renderApp();
-			await userEvent.keyboard("{Control>}q{/Control}");
-			expect(api.request.requestQuit).toHaveBeenCalled();
-		});
-
-		it("Ctrl+Q on macOS is XON for the terminal, not a quit", async () => {
+		// Cmd+Q is caught in the renderer (no native accelerator reliance); on macOS
+		// Ctrl+Q is XON for the terminal, off macOS it is the quit.
+		it("Cmd+Q forwards to bun via requestQuit, Ctrl+Q only off macOS", async () => {
 			vi.mocked(api.request.requestQuit).mockResolvedValue(undefined);
 			await renderApp();
 			await userEvent.keyboard("{Control>}q{/Control}");
 			expect(api.request.requestQuit).not.toHaveBeenCalled();
-		});
-
-		it("Escape closes the quit dialog", async () => {
-			await renderApp();
-			requestQuitDialog();
-			expect(screen.getByText("Sessions keep running")).toBeInTheDocument();
-			await userEvent.keyboard("{Escape}");
-			expect(screen.queryByText("Sessions keep running")).not.toBeInTheDocument();
+			await userEvent.keyboard("{Meta>}q{/Meta}");
+			expect(api.request.requestQuit).toHaveBeenCalledTimes(1);
+			fakePlatform("linux");
+			await userEvent.keyboard("{Control>}q{/Control}");
+			expect(api.request.requestQuit).toHaveBeenCalledTimes(2);
 		});
 
 		it("Quit button confirms via quitApp (dontShowAgain=false by default)", async () => {
@@ -426,15 +606,6 @@ describe("App keyboard shortcuts", () => {
 			requestQuitDialog();
 			await userEvent.click(screen.getByRole("button", { name: "Quit" }));
 			expect(api.request.quitApp).toHaveBeenCalledWith({ dontShowAgain: false });
-		});
-
-		it("Quit with 'don't show again' checked passes dontShowAgain=true", async () => {
-			vi.mocked(api.request.quitApp).mockResolvedValue(undefined);
-			await renderApp();
-			requestQuitDialog();
-			await userEvent.click(screen.getByRole("checkbox"));
-			await userEvent.click(screen.getByRole("button", { name: "Quit" }));
-			expect(api.request.quitApp).toHaveBeenCalledWith({ dontShowAgain: true });
 		});
 
 		it("counts down and quits on its own after 10 seconds", async () => {
@@ -454,7 +625,7 @@ describe("App keyboard shortcuts", () => {
 			}
 		});
 
-		it("the first click drops the countdown — only an abandoned dialog quits itself", async () => {
+		it("the first click drops the countdown — only an abandoned dialog quits itself; 'don't show again' reaches quitApp", async () => {
 			vi.mocked(api.request.quitApp).mockResolvedValue(undefined);
 			await renderApp();
 			requestQuitDialog();
@@ -467,6 +638,8 @@ describe("App keyboard shortcuts", () => {
 			} finally {
 				vi.useRealTimers();
 			}
+			await userEvent.click(screen.getByRole("button", { name: "Quit" }));
+			expect(api.request.quitApp).toHaveBeenCalledWith({ dontShowAgain: true });
 		});
 
 		it("a keystroke drops the countdown too", async () => {
@@ -484,39 +657,18 @@ describe("App keyboard shortcuts", () => {
 			}
 		});
 
-		it("stops counting down once the dialog is dismissed", async () => {
-			vi.mocked(api.request.quitApp).mockResolvedValue(undefined);
-			await renderApp();
-			requestQuitDialog();
-			await userEvent.keyboard("{Escape}");
-			vi.useFakeTimers();
-			try {
-				act(() => vi.advanceTimersByTime(15_000));
-				expect(api.request.quitApp).not.toHaveBeenCalled();
-			} finally {
-				vi.useRealTimers();
-			}
-		});
 	});
 
 	describe("hide (Cmd+H / Ctrl+H)", () => {
-		it("Cmd+H calls hideApp", async () => {
-			await renderApp();
-			await userEvent.keyboard("{Meta>}h{/Meta}");
-			expect(api.request.hideApp).toHaveBeenCalled();
-		});
-
-		it("Ctrl+H calls hideApp off macOS", async () => {
-			fakePlatform("linux");
-			await renderApp();
-			await userEvent.keyboard("{Control>}h{/Control}");
-			expect(api.request.hideApp).toHaveBeenCalled();
-		});
-
-		it("Ctrl+H on macOS is backspace for the terminal, not a hide", async () => {
+		it("Cmd+H calls hideApp; Ctrl+H is backspace on macOS and a hide elsewhere", async () => {
 			await renderApp();
 			await userEvent.keyboard("{Control>}h{/Control}");
 			expect(api.request.hideApp).not.toHaveBeenCalled();
+			await userEvent.keyboard("{Meta>}h{/Meta}");
+			expect(api.request.hideApp).toHaveBeenCalledTimes(1);
+			fakePlatform("linux");
+			await userEvent.keyboard("{Control>}h{/Control}");
+			expect(api.request.hideApp).toHaveBeenCalledTimes(2);
 		});
 	});
 
@@ -535,21 +687,20 @@ describe("App keyboard shortcuts", () => {
 			{ combo: "Ctrl+O (open file)", init: { key: "o", code: "KeyO" } },
 		];
 
-		it.each(stolen)("leaves $combo alone", async ({ init }) => {
+		it("leaves every terminal Ctrl combo alone on macOS, and still claims them off macOS", async () => {
 			await renderApp();
-			const event = new KeyboardEvent("keydown", { ...init, ctrlKey: true, bubbles: true, cancelable: true });
-			act(() => window.dispatchEvent(event));
-			expect(event.defaultPrevented).toBe(false);
-			expect(api.request.requestQuit).not.toHaveBeenCalled();
-			expect(api.request.hideApp).not.toHaveBeenCalled();
-			expect(screen.getByTestId("dashboard-screen")).toBeInTheDocument();
-			expect(screen.queryByTestId("add-project-modal")).not.toBeInTheDocument();
-			expect(screen.queryByText("New Task")).not.toBeInTheDocument();
-		});
+			for (const { combo, init } of stolen) {
+				const event = new KeyboardEvent("keydown", { ...init, ctrlKey: true, bubbles: true, cancelable: true });
+				act(() => window.dispatchEvent(event));
+				expect(event.defaultPrevented, combo).toBe(false);
+				expect(api.request.requestQuit, combo).not.toHaveBeenCalled();
+				expect(api.request.hideApp, combo).not.toHaveBeenCalled();
+				expect(screen.getByTestId("dashboard-screen"), combo).toBeInTheDocument();
+				expect(screen.queryByTestId("add-project-modal"), combo).not.toBeInTheDocument();
+				expect(screen.queryByText("New Task"), combo).not.toBeInTheDocument();
+			}
 
-		it("still claims the same keys with Ctrl off macOS", async () => {
 			fakePlatform("linux");
-			await renderApp();
 			const event = new KeyboardEvent("keydown", { key: "p", code: "KeyP", ctrlKey: true, bubbles: true, cancelable: true });
 			act(() => window.dispatchEvent(event));
 			expect(event.defaultPrevented).toBe(true);
@@ -585,32 +736,45 @@ describe("App keyboard shortcuts", () => {
 	});
 
 	describe("settings (Cmd+, / Ctrl+,)", () => {
-		it("Cmd+, navigates to the settings screen", async () => {
-			await renderApp();
-			await userEvent.keyboard("{Meta>},{/Meta}");
-			expect(screen.getByTestId("settings-screen")).toBeInTheDocument();
-		});
-
-		it("Ctrl+, navigates to the settings screen", async () => {
-			// The app modifier is platform-exact: Ctrl combos are the LINUX keymap.
-			// On macOS ⌃, belongs to the terminal, so this must run as Linux.
-			fakePlatform("linux");
-			await renderApp();
-			await userEvent.keyboard("{Control>},{/Control}");
-			expect(screen.getByTestId("settings-screen")).toBeInTheDocument();
-		});
-
-		it("Escape from settings goes back to dashboard", async () => {
+		it("Cmd+, (Ctrl+, off macOS) navigates to the settings screen, and Escape goes back to dashboard", async () => {
 			await renderApp();
 			await userEvent.keyboard("{Meta>},{/Meta}");
 			expect(screen.getByTestId("settings-screen")).toBeInTheDocument();
 			await userEvent.keyboard("{Escape}");
 			expect(screen.getByTestId("dashboard-screen")).toBeInTheDocument();
+			// The app modifier is platform-exact: Ctrl combos are the LINUX keymap.
+			// On macOS ⌃, belongs to the terminal.
+			fakePlatform("linux");
+			await userEvent.keyboard("{Control>},{/Control}");
+			expect(screen.getByTestId("settings-screen")).toBeInTheDocument();
+		});
+	});
+
+	describe("board view chord (v 1..9 / v v)", () => {
+		afterEach(() => resetBoardViewCommandsForTests());
+
+		it("is inert off a board and while typing in a field; v then a digit picks the Nth view, v then v the previous one", async () => {
+			await renderApp();
+			await userEvent.keyboard("v2");
+			const handler = vi.fn(() => true);
+			registerBoardViewCommandHandler(handler);
+			const input = document.createElement("input");
+			document.body.appendChild(input);
+			input.focus();
+			await userEvent.keyboard("v2");
+			input.remove();
+			expect(handler).not.toHaveBeenCalled();
+
+			await userEvent.keyboard("v2");
+			expect(handler).toHaveBeenLastCalledWith({ kind: "nth", n: 2 }, false);
+			await userEvent.keyboard("vv");
+			expect(handler).toHaveBeenLastCalledWith({ kind: "previous" }, false);
+			expect(handler).toHaveBeenCalledTimes(2);
 		});
 	});
 
 	describe("history navigation aliases", () => {
-		it("uses Ctrl+- for back and Ctrl+Shift+- for forward", async () => {
+		it("uses Ctrl+- / Ctrl+Shift+- and keeps the command-bracket aliases for back and forward", async () => {
 			await renderApp();
 			await userEvent.keyboard("{Meta>},{/Meta}");
 			expect(screen.getByTestId("settings-screen")).toBeInTheDocument();
@@ -620,12 +784,6 @@ describe("App keyboard shortcuts", () => {
 			expect(mockedAdjustZoom).not.toHaveBeenCalled();
 
 			await userEvent.keyboard("{Control>}{Shift>}-{/Shift}{/Control}");
-			expect(screen.getByTestId("settings-screen")).toBeInTheDocument();
-		});
-
-		it("keeps the existing command-bracket aliases", async () => {
-			await renderApp();
-			await userEvent.keyboard("{Meta>},{/Meta}");
 			expect(screen.getByTestId("settings-screen")).toBeInTheDocument();
 
 			const back = new KeyboardEvent("keydown", {
@@ -653,6 +811,7 @@ describe("App keyboard shortcuts", () => {
 	});
 
 	describe("workspace task overlay", () => {
+		beforeEach(installTaskPanelBuiltins);
 		const project = {
 			id: "p-overlay",
 			name: "Overlay Project",
@@ -844,6 +1003,375 @@ describe("App keyboard shortcuts", () => {
 		});
 	});
 
+	describe("number keys follow spaces", () => {
+		const base = { path: "/x", setupScript: "", devScript: "", cleanupScript: "", defaultBaseBranch: "main", createdAt: "" };
+		const projects = [
+			{ ...base, id: "ops", name: "Operations", kind: "virtual" as const, builtin: true },
+			{ ...base, id: "p1", name: "Alpha" },
+			{ ...base, id: "p2", name: "Beta" },
+			{ ...base, id: "p3", name: "Gamma" },
+			{ ...base, id: "p4", name: "Delta" },
+		];
+		// Mixed order: Alpha, the space (slot of Beta), Delta.
+		// Off, the dashboard lists the space first: Beta, Gamma, then Home: Alpha, Delta.
+		const alphaDigit = (follow: boolean) => (follow ? "1" : "3");
+		const spacesFile = {
+			version: 1,
+			spaces: [{ id: "sp_a", name: "Client", parentId: null, projectIds: ["p2", "p3"], createdAt: 1 }],
+			order: ["sp_a"],
+		};
+
+		async function renderWith(follow: boolean, spaces: object = spacesFile) {
+			vi.mocked(api.request.getProjects).mockResolvedValue(projects);
+			vi.mocked(api.request.getSpaces).mockResolvedValue(spaces as never);
+			vi.mocked(api.request.getGlobalSettings).mockResolvedValue({
+				defaultAgentId: "builtin-claude",
+				defaultConfigId: "claude-default",
+				taskSortOrder: "oldest-first",
+				updateChannel: "stable",
+				...(follow ? { digitsFollowSpaces: true } : {}),
+			} as never);
+			await renderApp();
+			// Settings and spaces load after the first screen; let them land.
+			await act(async () => {
+				await new Promise((resolve) => setTimeout(resolve, 0));
+			});
+		}
+
+		function press(init: KeyboardEventInit) {
+			act(() => {
+				window.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, cancelable: true, ...init }));
+			});
+		}
+
+		const project = () => screen.getByTestId("project-screen");
+
+		afterEach(() => {
+			_resetMixedOrderStore();
+			localStorage.removeItem("dev3-space-last-project-sp_a");
+			vi.mocked(api.request.getSpaces).mockResolvedValue({ version: 1, spaces: [], order: [] });
+			vi.mocked(api.request.getGlobalSettings).mockResolvedValue({
+				defaultAgentId: "builtin-claude",
+				defaultConfigId: "claude-default",
+				taskSortOrder: "oldest-first",
+				updateChannel: "stable",
+			} as never);
+		});
+
+		it("⌘2 / g 2 open the space board on its first member, ⌘3 the standalone project, ⌘0 Operations, g 1 skips it, ⇧⌘2 opens the task view", async () => {
+			await renderWith(true);
+			press({ key: "2", code: "Digit2", metaKey: true });
+			expect(project()).toHaveAttribute("data-project-id", "p2");
+			expect(project()).toHaveAttribute("data-space-id", "sp_a");
+
+			press({ key: "3", code: "Digit3", metaKey: true });
+			expect(project()).toHaveAttribute("data-project-id", "p4");
+			expect(project()).toHaveAttribute("data-space-id", "");
+
+			press({ key: "0", code: "Digit0", metaKey: true });
+			expect(project()).toHaveAttribute("data-project-id", "ops");
+
+			press({ key: "g", code: "KeyG" });
+			press({ key: "2", code: "Digit2" });
+			expect(project()).toHaveAttribute("data-project-id", "p2");
+			expect(project()).toHaveAttribute("data-space-id", "sp_a");
+
+			press({ key: "g", code: "KeyG" });
+			press({ key: "1", code: "Digit1" });
+			expect(project()).toHaveAttribute("data-project-id", "p1");
+
+			press({ key: "@", code: "Digit2", metaKey: true, shiftKey: true });
+			expect(project()).toHaveAttribute("data-project-id", "p2");
+			expect(project()).toHaveAttribute("data-space-id", "sp_a");
+			expect(project()).toHaveAttribute("data-task-view", "true");
+		});
+
+		it("⌘2 anchors on the member last used on that board while it is still a member, else on the first member", async () => {
+			localStorage.setItem("dev3-space-last-project-sp_a", "p4");
+			await renderWith(true);
+			press({ key: "2", code: "Digit2", metaKey: true });
+			expect(project()).toHaveAttribute("data-project-id", "p2");
+
+			press({ key: "3", code: "Digit3", metaKey: true });
+			localStorage.setItem("dev3-space-last-project-sp_a", "p3");
+			press({ key: "2", code: "Digit2", metaKey: true });
+			expect(project()).toHaveAttribute("data-project-id", "p3");
+			expect(project()).toHaveAttribute("data-space-id", "sp_a");
+		});
+
+		it.each([true, false])("⌘1 from a space board's split view lands on the project alone (follow=%s)", async (follow) => {
+			vi.mocked(api.request.getLastRoute).mockResolvedValue({
+				route: JSON.stringify({ screen: "project", projectId: "p2", spaceId: "sp_a", taskView: true }),
+			});
+			await renderWith(follow);
+			expect(project()).toHaveAttribute("data-space-id", "sp_a");
+			boardsWithWork("p1");
+			const digit = alphaDigit(follow);
+			press({ key: digit, code: `Digit${digit}`, metaKey: true });
+			await settleDigitJump();
+			expect(project()).toHaveAttribute("data-project-id", "p1");
+			expect(project()).toHaveAttribute("data-space-id", "");
+			expect(project()).toHaveAttribute("data-task-view", "true");
+		});
+
+		// A switch discarded through the unsaved-changes dialog must still be a switch.
+		it("⌘1 from a space board's split view lands on the project alone after Discard on a dirty form", async () => {
+			vi.mocked(api.request.getLastRoute).mockResolvedValue({
+				route: JSON.stringify({ screen: "project", projectId: "p2", spaceId: "sp_a", taskView: true }),
+			});
+			await renderWith(false);
+			await userEvent.click(screen.getByTestId("mock-make-dirty"));
+			press({ key: "3", code: "Digit3", metaKey: true });
+			await settleDigitJump();
+			expect(project()).toHaveAttribute("data-space-id", "sp_a");
+			await userEvent.click(await screen.findByRole("button", { name: "Discard" }));
+			expect(project()).toHaveAttribute("data-project-id", "p1");
+			expect(project()).toHaveAttribute("data-space-id", "");
+		});
+
+		it("g then t, left to time out, keeps the board's space", async () => {
+			vi.useFakeTimers({ shouldAdvanceTime: true });
+			try {
+				vi.mocked(api.request.getLastRoute).mockResolvedValue({
+					route: JSON.stringify({ screen: "project", projectId: "p2", spaceId: "sp_a" }),
+				});
+				await renderWith(false);
+				press({ key: "g", code: "KeyG" });
+				press({ key: "t", code: "KeyT" });
+				await act(async () => {
+					await vi.advanceTimersByTimeAsync(1200);
+				});
+				expect(project()).toHaveAttribute("data-project-id", "p2");
+				expect(project()).toHaveAttribute("data-space-id", "sp_a");
+				expect(project()).toHaveAttribute("data-task-view", "true");
+			} finally {
+				vi.useRealTimers();
+			}
+		});
+
+		it("g then p, left to time out, keeps the board's space", async () => {
+			vi.useFakeTimers({ shouldAdvanceTime: true });
+			try {
+				vi.mocked(api.request.getLastRoute).mockResolvedValue({
+					route: JSON.stringify({ screen: "project", projectId: "p2", spaceId: "sp_a", taskView: true }),
+				});
+				await renderWith(false);
+				press({ key: "g", code: "KeyG" });
+				press({ key: "p", code: "KeyP" });
+				await act(async () => {
+					await vi.advanceTimersByTimeAsync(1200);
+				});
+				expect(project()).toHaveAttribute("data-space-id", "sp_a");
+				expect(project()).toHaveAttribute("data-task-view", "false");
+			} finally {
+				vi.useRealTimers();
+			}
+		});
+
+		it("⌘ + the digit, or g then the digit, of the board on screen keeps the selected task", async () => {
+			vi.mocked(api.request.getLastRoute).mockResolvedValue({
+				route: JSON.stringify({ screen: "project", projectId: "p1", activeTaskId: "t1", taskView: true }),
+			});
+			await renderWith(false);
+			press({ key: "3", code: "Digit3", metaKey: true });
+			await settleDigitJump();
+			expect(project()).toHaveAttribute("data-project-id", "p1");
+			expect(project()).toHaveAttribute("data-active-task-id", "t1");
+			press({ key: "g", code: "KeyG" });
+			press({ key: "3", code: "Digit3" });
+			await settleDigitJump();
+			expect(project()).toHaveAttribute("data-project-id", "p1");
+			expect(project()).toHaveAttribute("data-active-task-id", "t1");
+		});
+
+		it("⌘2 on its space board, anchored on a non-first member, keeps the selected task", async () => {
+			vi.mocked(api.request.getLastRoute).mockResolvedValue({
+				route: JSON.stringify({ screen: "project", projectId: "p3", spaceId: "sp_a", activeTaskId: "t1", taskView: true }),
+			});
+			await renderWith(true);
+			press({ key: "2", code: "Digit2", metaKey: true });
+			await settleDigitJump();
+			expect(project()).toHaveAttribute("data-project-id", "p3");
+			expect(project()).toHaveAttribute("data-active-task-id", "t1");
+		});
+
+		it("⌘ + the digit of another board switches to it and clears the selected task", async () => {
+			vi.mocked(api.request.getLastRoute).mockResolvedValue({
+				route: JSON.stringify({ screen: "project", projectId: "p1", activeTaskId: "t1", taskView: true }),
+			});
+			await renderWith(true);
+			press({ key: "2", code: "Digit2", metaKey: true });
+			await settleDigitJump();
+			expect(project()).toHaveAttribute("data-project-id", "p2");
+			expect(project()).toHaveAttribute("data-space-id", "sp_a");
+			expect(project()).toHaveAttribute("data-active-task-id", "");
+		});
+
+		it("g then the digit of another board switches to it and clears the selected task", async () => {
+			vi.mocked(api.request.getLastRoute).mockResolvedValue({
+				route: JSON.stringify({ screen: "project", projectId: "p1", activeTaskId: "t1", taskView: true }),
+			});
+			await renderWith(true);
+			press({ key: "g", code: "KeyG" });
+			press({ key: "3", code: "Digit3" });
+			await settleDigitJump();
+			expect(project()).toHaveAttribute("data-project-id", "p4");
+			expect(project()).toHaveAttribute("data-active-task-id", "");
+		});
+
+		describe("from a task view, the digit opens the target's coordinator", () => {
+			const coordinator = (id: string, projectId: string, over: Record<string, unknown> = {}) => ({
+				id, seq: Number(id.replace(/\D/g, "")), projectId, title: id, status: "in-progress", taskType: "coordinator", worktreePath: `/w/${id}`, ...over,
+			});
+			function mockBoards(boards: Record<string, unknown[]>) {
+				vi.mocked(api.request.getAllProjectTasks).mockResolvedValue(
+					Object.entries(boards).map(([projectId, tasks]) => ({ projectId, tasks, todoCount: 0 })) as never,
+				);
+			}
+			afterEach(() => {
+				vi.mocked(api.request.getAllProjectTasks).mockResolvedValue([]);
+				localStorage.removeItem("dev3-task-open-mode");
+			});
+			// With follow off the dashboard order makes Gamma (p3) digit 2.
+			const fromTask = () =>
+				vi.mocked(api.request.getLastRoute).mockResolvedValue({
+					route: JSON.stringify({ screen: "project", projectId: "p1", activeTaskId: "t1", taskView: true }),
+				});
+
+			it("⌘2 lands on the live coordinator, not a hibernated or finished one", async () => {
+				fromTask();
+				mockBoards({ p3: [coordinator("c1", "p3", { hibernated: true }), coordinator("c2", "p3"), coordinator("c3", "p3", { status: "completed" })] });
+				await renderWith(false);
+				press({ key: "2", code: "Digit2", metaKey: true });
+				await settleDigitJump();
+				expect(project()).toHaveAttribute("data-project-id", "p3");
+				expect(project()).toHaveAttribute("data-active-task-id", "c2");
+			});
+
+			it("a pinned key opens the coordinator of the project pinned to it", async () => {
+				fromTask();
+				mockBoards({ p3: [coordinator("c2", "p3")], p4: [coordinator("c4", "p4")] });
+				await renderWith(false, { ...spacesFile, digitSlots: ["p4"] });
+				press({ key: "1", code: "Digit1", metaKey: true });
+				await settleDigitJump();
+				expect(project()).toHaveAttribute("data-project-id", "p4");
+				expect(project()).toHaveAttribute("data-active-task-id", "c4");
+			});
+
+			it("g then 2 does the same", async () => {
+				fromTask();
+				mockBoards({ p3: [coordinator("c2", "p3")] });
+				await renderWith(false);
+				press({ key: "g", code: "KeyG" });
+				press({ key: "2", code: "Digit2" });
+				await settleDigitJump();
+				expect(project()).toHaveAttribute("data-active-task-id", "c2");
+			});
+
+			it("a space digit finds the coordinator on any member and keeps the space", async () => {
+				fromTask();
+				mockBoards({ p3: [coordinator("c5", "p3")] });
+				await renderWith(true);
+				press({ key: "2", code: "Digit2", metaKey: true });
+				await settleDigitJump();
+				expect(project()).toHaveAttribute("data-project-id", "p3");
+				expect(project()).toHaveAttribute("data-space-id", "sp_a");
+				expect(project()).toHaveAttribute("data-active-task-id", "c5");
+			});
+
+			it("a space digit keeps the task view when only a non-anchor member has work", async () => {
+				fromTask();
+				mockBoards({ p3: [coordinator("w3", "p3", { taskType: undefined })] });
+				await renderWith(true);
+				press({ key: "2", code: "Digit2", metaKey: true });
+				await settleDigitJump();
+				expect(project()).toHaveAttribute("data-project-id", "p2");
+				expect(project()).toHaveAttribute("data-space-id", "sp_a");
+				expect(project()).toHaveAttribute("data-task-view", "true");
+			});
+
+			it("a target with only hidden or hibernated tasks lands on its board", async () => {
+				fromTask();
+				mockBoards({ p3: [coordinator("w1", "p3", { taskType: undefined, hidden: true }), coordinator("w2", "p3", { taskType: undefined, hibernated: true })] });
+				await renderWith(false);
+				press({ key: "2", code: "Digit2", metaKey: true });
+				await settleDigitJump();
+				expect(project()).toHaveAttribute("data-project-id", "p3");
+				expect(project()).not.toHaveAttribute("data-task-view", "true");
+			});
+
+			it("from a board the digit still opens the board, not the coordinator", async () => {
+				mockBoards({ p3: [coordinator("c2", "p3")] });
+				await renderWith(false);
+				press({ key: "2", code: "Digit2", metaKey: true });
+				await settleDigitJump();
+				expect(project()).toHaveAttribute("data-project-id", "p3");
+				expect(project()).toHaveAttribute("data-active-task-id", "");
+			});
+
+			it("⇧⌘2 from a task still opens the board", async () => {
+				fromTask();
+				mockBoards({ p3: [coordinator("c2", "p3")] });
+				await renderWith(false);
+				press({ key: "@", code: "Digit2", metaKey: true, shiftKey: true });
+				await settleDigitJump();
+				expect(project()).toHaveAttribute("data-project-id", "p3");
+				expect(project()).toHaveAttribute("data-active-task-id", "");
+				expect(project()).toHaveAttribute("data-task-view", "false");
+			});
+
+			it("on the target's own coordinator, full-page, the digit still leads to its board", async () => {
+				localStorage.setItem("dev3-task-open-mode", "fullscreen");
+				vi.mocked(api.request.getLastRoute).mockResolvedValue({
+					route: JSON.stringify({ screen: "task", projectId: "p3", taskId: "c2" }),
+				});
+				mockBoards({ p3: [coordinator("c2", "p3")] });
+				await renderWith(false);
+				press({ key: "2", code: "Digit2", metaKey: true });
+				await settleDigitJump();
+				expect(project()).toHaveAttribute("data-project-id", "p3");
+				expect(project()).toHaveAttribute("data-active-task-id", "");
+				expect(project()).toHaveAttribute("data-task-view", "false");
+			});
+
+			it("drops a lookup that lands after the user navigated elsewhere", async () => {
+				fromTask();
+				let resolve: (value: unknown) => void = () => {};
+				await renderWith(false);
+				vi.mocked(api.request.getAllProjectTasks).mockReturnValueOnce(new Promise((r) => { resolve = r; }) as never);
+				press({ key: "2", code: "Digit2", metaKey: true });
+				press({ key: "g", code: "KeyG" });
+				press({ key: "d", code: "KeyD" });
+				expect(screen.getByTestId("dashboard-screen")).toBeInTheDocument();
+				await act(async () => {
+					resolve([{ projectId: "p3", tasks: [coordinator("c2", "p3")], todoCount: 0 }]);
+				});
+				await settleDigitJump();
+				expect(screen.getByTestId("dashboard-screen")).toBeInTheDocument();
+				expect(screen.queryByTestId("project-screen")).toBeNull();
+			});
+		});
+
+it("digits follow the order just chosen, before the host has stored it", async () => {
+			await renderWith(true);
+			act(() => commitMixedOrder(["sp_a", "p1", "p4"]));
+			press({ key: "1", code: "Digit1", metaKey: true });
+			expect(project()).toHaveAttribute("data-space-id", "sp_a");
+		});
+
+		it("with the setting off, g then 1 skips Operations and ⌘N walks the dashboard's rows, the space's members first, never a space", async () => {
+			await renderWith(false);
+			press({ key: "g", code: "KeyG" });
+			press({ key: "1", code: "Digit1" });
+			expect(project()).toHaveAttribute("data-project-id", "p2");
+			const opened = ["1", "2", "3", "4"].map((digit) => {
+				press({ key: digit, code: `Digit${digit}`, metaKey: true });
+				return [project().getAttribute("data-project-id"), project().getAttribute("data-space-id")];
+			});
+			expect(opened).toEqual([["p2", ""], ["p3", ""], ["p1", ""], ["p4", ""]]);
+		});
+	});
+
 	describe("terminal immersive fullscreen", () => {
 		const projects = [
 			{ id: "p1", name: "Alpha", path: "/a", setupScript: "", devScript: "", cleanupScript: "", defaultBaseBranch: "main", createdAt: "" },
@@ -874,6 +1402,38 @@ describe("App keyboard shortcuts", () => {
 			await userEvent.click(screen.getByRole("button", { name: "Exit full screen" }));
 			expect(screen.queryByTestId("terminal-immersive-chrome")).not.toBeInTheDocument();
 			expect(screen.getByTestId("project-screen")).toHaveAttribute("data-active-task-id", "t1");
+		});
+
+		// Agents block on these answers, so immersive must not hide the hosts that ask:
+		// with no ConfirmHost mounted, confirm() declines on the user's behalf.
+		it("keeps confirmations and agent requests answerable in immersive mode", async () => {
+			vi.mocked(api.request.getProjects).mockResolvedValue(projects);
+			vi.mocked(api.request.getLastRoute).mockResolvedValue({
+				route: JSON.stringify({ screen: "task", projectId: "p1", taskId: "t1" }),
+			});
+
+			await renderApp();
+			await userEvent.keyboard("{F11}");
+			expect(screen.getByTestId("terminal-immersive-chrome")).toBeInTheDocument();
+			expect(screen.getByTestId("confirm-host")).toBeInTheDocument();
+
+			await act(async () => {
+				window.dispatchEvent(new CustomEvent("rpc:agentLaunchRequested", {
+					detail: {
+						requestId: "launch-immersive",
+						taskId: "t1",
+						projectId: "p1",
+						taskTitle: "Peer task",
+						targetStatus: "in-progress",
+						scratch: false,
+						requesterSeq: 42,
+						requesterTitle: "Asking task",
+						subject: { seqLabel: "7", projectName: "Alpha", overview: "Waiting to start." },
+					},
+				}));
+			});
+			expect(screen.getByRole("dialog", { name: /Peer task|Start/i })).toBeInTheDocument();
+			expect(screen.getByTestId("terminal-immersive-chrome")).toBeInTheDocument();
 		});
 
 		it("Cmd/Ctrl+Shift+F toggles immersive mode on a task terminal", async () => {
@@ -1143,7 +1703,9 @@ describe("App keyboard shortcuts", () => {
 			expect(before).toHaveAttribute("data-project-id", "p1");
 			expect(before).toHaveAttribute("data-active-task-id", "t1");
 
+			boardsWithWork("p2");
 			await userEvent.keyboard("{Meta>}2{/Meta}");
+			await settleDigitJump();
 
 			const after = screen.getByTestId("project-screen");
 			expect(after).toHaveAttribute("data-project-id", "p2");
@@ -1160,11 +1722,63 @@ describe("App keyboard shortcuts", () => {
 			await renderApp();
 			expect(screen.getByTestId("task-screen")).toBeInTheDocument();
 
+			boardsWithWork("p2");
 			await userEvent.keyboard("{Meta>}2{/Meta}");
+			await settleDigitJump();
 
 			const after = screen.getByTestId("project-screen");
 			expect(after).toHaveAttribute("data-project-id", "p2");
 			expect(after).toHaveAttribute("data-task-view", "true");
+		});
+
+		it.each([
+			["Active Tasks", { screen: "project", projectId: "p1", activeTaskId: "t1" }],
+			["a full-page task", { screen: "task", projectId: "p1", taskId: "t1" }],
+		])("from %s, Cmd+2 onto a project with no active task lands on its board", async (_from, route) => {
+			vi.mocked(api.request.getProjects).mockResolvedValue(twoProjects);
+			vi.mocked(api.request.getLastRoute).mockResolvedValue({ route: JSON.stringify(route) });
+			await renderApp();
+
+			boardsWithWork("p1");
+			await userEvent.keyboard("{Meta>}2{/Meta}");
+			await settleDigitJump();
+
+			const after = screen.getByTestId("project-screen");
+			expect(after).toHaveAttribute("data-project-id", "p2");
+			expect(after).not.toHaveAttribute("data-task-view", "true");
+			expect(after).toHaveAttribute("data-active-task-id", "");
+		});
+
+		it("keeps the view when the board read fails", async () => {
+			vi.mocked(api.request.getProjects).mockResolvedValue(twoProjects);
+			vi.mocked(api.request.getLastRoute).mockResolvedValue({
+				route: JSON.stringify({ screen: "project", projectId: "p1", activeTaskId: "t1" }),
+			});
+			await renderApp();
+
+			vi.mocked(api.request.getAllProjectTasks).mockRejectedValueOnce(new Error("boom"));
+			await userEvent.keyboard("{Meta>}2{/Meta}");
+			await settleDigitJump();
+
+			expect(screen.getByTestId("project-screen")).toHaveAttribute("data-task-view", "true");
+		});
+
+		it("fullscreen mode: Cmd+1 on the full-page task of that project goes to its Kanban board", async () => {
+			localStorage.setItem("dev3-task-open-mode", "fullscreen");
+			vi.mocked(api.request.getProjects).mockResolvedValue(twoProjects);
+			vi.mocked(api.request.getLastRoute).mockResolvedValue({
+				route: JSON.stringify({ screen: "task", projectId: "p1", taskId: "t1" }),
+			});
+
+			await renderApp();
+			expect(screen.getByTestId("task-screen")).toBeInTheDocument();
+
+			await userEvent.keyboard("{Meta>}1{/Meta}");
+			await settleDigitJump();
+
+			const after = screen.getByTestId("project-screen");
+			expect(after).toHaveAttribute("data-project-id", "p1");
+			expect(after).toHaveAttribute("data-task-view", "false");
 		});
 
 		it("keeps board view: Cmd+2 from the Kanban board switches project without task view", async () => {
@@ -1197,6 +1811,7 @@ describe("App keyboard shortcuts", () => {
 			expect(screen.getByTestId("project-screen")).toHaveAttribute("data-active-task-id", "t1");
 
 			await userEvent.keyboard("{Meta>}2{/Meta}");
+			await settleDigitJump();
 
 			const after = screen.getByTestId("project-screen");
 			expect(after).toHaveAttribute("data-project-id", "p2");
@@ -1215,6 +1830,7 @@ describe("App keyboard shortcuts", () => {
 			expect(screen.getByTestId("task-screen")).toBeInTheDocument();
 
 			await userEvent.keyboard("{Meta>}2{/Meta}");
+			await settleDigitJump();
 
 			const after = screen.getByTestId("project-screen");
 			expect(after).toHaveAttribute("data-project-id", "p2");
@@ -1467,6 +2083,8 @@ describe("App keyboard shortcuts", () => {
 	});
 
 	describe("CLI shared-artifact updates", () => {
+		// The viewer is the task dock's built-in artifact panel.
+		beforeEach(installTaskPanelBuiltins);
 		const oneProject = [
 			{ id: "p1", name: "Alpha", path: "/a", setupScript: "", devScript: "", cleanupScript: "", defaultBaseBranch: "main", createdAt: "" },
 		];
@@ -1869,19 +2487,6 @@ describe("App keyboard shortcuts", () => {
 			});
 		}
 
-		it("names both sides and the card opens the sending task with the beta off", async () => {
-			await renderWithBoard();
-			disableTrafficBeta();
-			dispatchAgentMessage();
-
-			expect(screen.getByRole("button", { name: "Open sender task #7 Coordinator" })).toBeInTheDocument();
-			expect(screen.getByRole("button", { name: "Open recipient task #42 Receiver" })).toBeInTheDocument();
-			await userEvent.click(await toastButton());
-			await waitFor(() => {
-				expect(screen.getByTestId("project-screen")).toHaveAttribute("data-active-task-id", "t-sender");
-			});
-		});
-
 		it("stacks a burst behind the newest message and names each covered pair", async () => {
 			await renderWithBoard();
 			dispatchAgentMessage({ preview: "first" });
@@ -1941,32 +2546,9 @@ describe("App keyboard shortcuts", () => {
 		// board opened the screen scoped to the board in view, so the message that
 		// raised the toast was filtered out of its own destination. A notification
 		// click always lands on all active projects (no seeded project id).
-		it("opens at all active projects when the traffic belongs to another board", async () => {
-			await renderWithBoard();
-			enableTrafficBeta();
-			dispatchAgentMessage({ projectId: "p2", fromProjectId: "p2" });
-
-			await userEvent.click(await trafficAction());
-
-			expect(await screen.findByTestId("agent-traffic-screen")).toHaveAttribute("data-scope-project-id", "");
-		});
-
-		// Same rule when both ends sit on the board in view: the destination does not
-		// depend on where the message came from, only on how the screen was opened.
-		it("opens at all active projects for same-board traffic too", async () => {
-			await renderWithBoard();
-			enableTrafficBeta();
-			dispatchAgentMessage();
-
-			await userEvent.click(await trafficAction());
-
-			expect(await screen.findByTestId("agent-traffic-screen")).toHaveAttribute("data-scope-project-id", "");
-		});
-
-		// Opening the screen was only half of it: the click is about ONE task, so the
-		// receiver arrives as the screen's subject and opens selected. Without it the
-		// user landed on the whole scene and had to hunt for the card the toast named.
-		it("hands the receiving task to the screen as its subject", async () => {
+		// And the click is about ONE task, so the receiver arrives as the screen's
+		// subject and opens selected — no hunting for the card the toast named.
+		it("opens at all active projects when the traffic belongs to another board, with the receiver as subject", async () => {
 			await renderWithBoard();
 			enableTrafficBeta();
 			dispatchAgentMessage({ projectId: "p2", fromProjectId: "p2", taskId: "t-receiver" });
@@ -1974,6 +2556,7 @@ describe("App keyboard shortcuts", () => {
 			await userEvent.click(await trafficAction());
 
 			const view = await screen.findByTestId("agent-traffic-screen");
+			expect(view).toHaveAttribute("data-scope-project-id", "");
 			expect(view).toHaveAttribute("data-focus-task-id", "t-receiver");
 			expect(view).toHaveAttribute("data-focus-project-id", "p2");
 		});
@@ -1991,10 +2574,12 @@ describe("App keyboard shortcuts", () => {
 
 		// The row is fixed when the toast is raised: a beta switched on later adds no
 		// traffic action, and the card still opens the sender its label names.
-		it("keeps the sender as the card's destination when the beta is switched on mid-toast", async () => {
+		it("names both sides, and keeps the sender as the card's destination when the beta is switched on mid-toast", async () => {
 			await renderWithBoard();
 			disableTrafficBeta();
 			dispatchAgentMessage();
+			expect(screen.getByRole("button", { name: "Open sender task #7 Coordinator" })).toBeInTheDocument();
+			expect(screen.getByRole("button", { name: "Open recipient task #42 Receiver" })).toBeInTheDocument();
 			enableTrafficBeta();
 
 			await userEvent.click(await toastButton());
@@ -2023,52 +2608,37 @@ describe("App keyboard shortcuts", () => {
 			expect(screen.queryByTestId("agent-traffic-screen")).toBeNull();
 		});
 
-		it("offers three labelled destinations: sender, agent traffic, recipient", async () => {
-			await renderWithBoard();
-			enableTrafficBeta();
-			dispatchAgentMessage();
-			await toastButton();
-
-			const actions = document.querySelector("[data-toast-actions]") as HTMLElement;
-			// Compact labels on one row; the spoken names keep the roles.
-			expect(Array.from(actions.querySelectorAll("button")).map((b) => b.textContent)).toEqual([
-				"#7",
-				"Agent traffic",
-				"#42",
-			]);
-			expect(Array.from(actions.querySelectorAll("button")).map((b) => b.getAttribute("aria-label"))).toEqual([
-				"Sender #7",
-				null,
-				"Recipient #42",
-			]);
-		});
-
-		it.each([
-			["the sender action", "Sender #7", "t-sender"],
-			["the recipient action", "Recipient #42", "t-receiver"],
-			["the sender header link", "Open sender task #7 Coordinator", "t-sender"],
-			["the recipient header link", "Open recipient task #42 Receiver", "t-receiver"],
-		])("%s opens that task, never the traffic screen", async (_what, name, expected) => {
+		it("each sender/recipient action and header link opens that task, never the traffic screen", async () => {
 			mockBoards({ p1: [{ id: "t-sender", status: "in-progress" }, { id: "t-receiver", status: "in-progress" }] });
 			await renderWithBoard();
 			enableTrafficBeta();
-			dispatchAgentMessage();
-			await toastButton();
 			const trafficOpens = vi.fn();
 			window.addEventListener(OPEN_AGENT_TRAFFIC_LOG_EVENT, trafficOpens);
+			try {
+				for (const [name, expected] of [
+					["Sender #7", "t-sender"],
+					["Recipient #42", "t-receiver"],
+					["Open sender task #7 Coordinator", "t-sender"],
+					["Open recipient task #42 Receiver", "t-receiver"],
+				] as const) {
+					dispatchAgentMessage();
+					await toastButton();
 
-			await userEvent.click(screen.getByRole("button", { name }));
+					await userEvent.click(screen.getByRole("button", { name }));
 
-			await waitFor(() => {
-				expect(screen.getByTestId("project-screen")).toHaveAttribute("data-active-task-id", expected);
-			});
-			window.removeEventListener(OPEN_AGENT_TRAFFIC_LOG_EVENT, trafficOpens);
-			// The click did not also fall through to the card's own destination — not
-			// even on the way: a traffic hop followed by the task would end up here too.
-			expect(trafficOpens).not.toHaveBeenCalled();
-			expect(screen.queryByTestId("agent-traffic-screen")).toBeNull();
-			// Acting is answering: the toast goes.
-			expect(screen.queryByRole("button", { name: `Open sender task #7 Coordinator: ${CARD}` })).toBeNull();
+					await waitFor(() => {
+						expect(screen.getByTestId("project-screen")).toHaveAttribute("data-active-task-id", expected);
+					});
+					// The click did not also fall through to the card's own destination — not
+					// even on the way: a traffic hop followed by the task would end up here too.
+					expect(trafficOpens, name).not.toHaveBeenCalled();
+					expect(screen.queryByTestId("agent-traffic-screen")).toBeNull();
+					// Acting is answering: the toast goes.
+					expect(screen.queryByRole("button", { name: `Open sender task #7 Coordinator: ${CARD}` })).toBeNull();
+				}
+			} finally {
+				window.removeEventListener(OPEN_AGENT_TRAFFIC_LOG_EVENT, trafficOpens);
+			}
 		});
 
 		it("draws both task names in the header as underlined links that keep the number", async () => {
@@ -2087,7 +2657,9 @@ describe("App keyboard shortcuts", () => {
 			expect(links[0]!.children[1]!.className).toContain("truncate");
 		});
 
-		it("the traffic action opens the traffic screen with the receiver as subject", async () => {
+		// Same rule when both ends sit on the board in view: the destination does not
+		// depend on where the message came from, only on how the screen was opened.
+		it("the traffic action opens the traffic screen at all active projects with the receiver as subject for same-board traffic too", async () => {
 			await renderWithBoard();
 			enableTrafficBeta();
 			dispatchAgentMessage();
@@ -2096,6 +2668,7 @@ describe("App keyboard shortcuts", () => {
 			await userEvent.click(screen.getByRole("button", { name: "Agent traffic" }));
 
 			const view = await screen.findByTestId("agent-traffic-screen");
+			expect(view).toHaveAttribute("data-scope-project-id", "");
 			expect(view).toHaveAttribute("data-focus-task-id", "t-receiver");
 		});
 
@@ -2306,8 +2879,9 @@ describe("App keyboard shortcuts", () => {
 		});
 
 		// The traffic screen already shows the message in full; a toast on top of it
-		// previews what is right there and covers its own destination.
-		it("raises no toast while this window is on the traffic screen", async () => {
+		// previews what is right there and covers its own destination. Suppression is
+		// about THIS message on ITS screen: an ordinary `dev3 notify` still gets through.
+		it("raises no toast for the message while this window is on the traffic screen, but leaves an unrelated CLI toast visible", async () => {
 			await renderWithBoard();
 			enableTrafficBeta();
 			await userEvent.keyboard("{Shift>}{Meta>}m{/Meta}{/Shift}");
@@ -2316,25 +2890,6 @@ describe("App keyboard shortcuts", () => {
 			dispatchAgentMessage();
 
 			expect(screen.queryByRole("button", { name: /check the payload/ })).not.toBeInTheDocument();
-		});
-
-		// Off the screen the toast is the only signal there is — the beta being on
-		// must not silence it board-wide.
-		it("still raises the toast on another route with the beta on", async () => {
-			await renderWithBoard();
-			enableTrafficBeta();
-			dispatchAgentMessage();
-
-			expect(await toastButton()).toBeInTheDocument();
-		});
-
-		// Suppression is about THIS message on ITS screen, not about muting the
-		// traffic screen: an ordinary `dev3 notify` still gets through there.
-		it("leaves an unrelated CLI toast visible on the traffic screen", async () => {
-			await renderWithBoard();
-			enableTrafficBeta();
-			await userEvent.keyboard("{Shift>}{Meta>}m{/Meta}{/Shift}");
-			expect(await screen.findByTestId("agent-traffic-screen")).toBeInTheDocument();
 
 			act(() => {
 				window.dispatchEvent(new CustomEvent("rpc:cliToast", {
@@ -2461,6 +3016,23 @@ describe("App keyboard shortcuts", () => {
 
 			await waitFor(() => expect(screen.getByTestId("project-screen")).toHaveAttribute("data-bell-count", "0"));
 		});
+
+		it("words a questions badge itself instead of showing the empty reason", async () => {
+			vi.mocked(api.request.getProjects).mockResolvedValue(oneProject);
+			vi.mocked(api.request.getLastRoute).mockResolvedValue({
+				route: JSON.stringify({ screen: "project", projectId: "p1" }),
+			});
+
+			await renderApp();
+			act(() => {
+				window.dispatchEvent(new CustomEvent("rpc:cliAttention", {
+					detail: { taskId: "t-overflow", projectId: "p1", reason: "", kind: "questions" },
+				}));
+			});
+
+			await waitFor(() => expect(screen.getByTestId("project-screen")).toHaveAttribute("data-bell-count", "1"));
+			expect(screen.getByTestId("project-screen")).toHaveAttribute("data-bell-reasons", JSON.stringify(["Waiting for your answer"]));
+		});
 	});
 
 	describe("route restore on launch", () => {
@@ -2508,14 +3080,20 @@ describe("App keyboard shortcuts", () => {
 			vi.mocked(api.request.getLastRoute).mockResolvedValue({ route: null });
 
 			await renderApp();
-			await userEvent.keyboard("{Meta>},{/Meta}");
-			expect(screen.getByTestId("settings-screen")).toBeInTheDocument();
-
-			await waitFor(() =>
-				expect(api.request.saveLastRoute).toHaveBeenCalledWith({
-					route: JSON.stringify({ screen: "settings" }),
-				}),
-			);
+			// The save is debounced; drive its timer instead of waiting it out.
+			vi.useFakeTimers();
+			try {
+				act(() => {
+					window.dispatchEvent(new KeyboardEvent("keydown", { key: ",", code: "Comma", metaKey: true, bubbles: true, cancelable: true }));
+				});
+				expect(screen.getByTestId("settings-screen")).toBeInTheDocument();
+				act(() => vi.advanceTimersByTime(400));
+			} finally {
+				vi.useRealTimers();
+			}
+			expect(api.request.saveLastRoute).toHaveBeenCalledWith({
+				route: JSON.stringify({ screen: "settings" }),
+			});
 		});
 	});
 
@@ -2600,14 +3178,9 @@ describe("App keyboard shortcuts", () => {
 	});
 
 	describe("Add Project modal", () => {
-		it("initializes task sound playback on mount", async () => {
-			await renderApp();
-			expect(initTaskSoundPlayback).toHaveBeenCalled();
-		});
-
 		// #1337: without a settings load at boot the mirror kept its default and
 		// the chime played on every UI-driven completion despite the setting.
-		it("mirrors the stored completion-sound setting on mount", async () => {
+		it("initializes task sound playback, mirrors the stored completion-sound setting on mount, and plays pushed sounds", async () => {
 			vi.mocked(api.request.getGlobalSettings).mockResolvedValue({
 				defaultAgentId: "builtin-claude",
 				defaultConfigId: "claude-default",
@@ -2617,16 +3190,23 @@ describe("App keyboard shortcuts", () => {
 
 			await renderApp();
 
+			expect(initTaskSoundPlayback).toHaveBeenCalled();
 			await waitFor(() => expect(setTaskCompletionSoundEnabled).toHaveBeenCalledWith(false));
+			await act(async () => {
+				window.dispatchEvent(new CustomEvent("rpc:taskSound", { detail: { status: "completed", taskId: "task-9" } }));
+			});
+			expect(playTaskSoundFromPush).toHaveBeenCalledWith("completed");
 		});
 
-		it("opens when rpc:openAddProjectModal fires", async () => {
+		it("opens when rpc:openAddProjectModal fires, and closes when the modal requests close", async () => {
 			await renderApp();
 			await act(async () => {
 				window.dispatchEvent(new CustomEvent("rpc:openAddProjectModal"));
 			});
 			expect(screen.getByTestId("dashboard-screen")).toBeInTheDocument();
 			expect(await screen.findByTestId("add-project-modal")).toBeInTheDocument();
+			await userEvent.click(await screen.findByText("Close Add Project"));
+			expect(screen.queryByTestId("add-project-modal")).not.toBeInTheDocument();
 		});
 
 		it("Cmd+P returns to dashboard and opens Add Project from the full task screen", async () => {
@@ -2665,47 +3245,19 @@ describe("App keyboard shortcuts", () => {
 			expect(await screen.findByTestId("add-project-modal")).toBeInTheDocument();
 		});
 
-		it("closes when the modal requests close", async () => {
-			await renderApp();
-			await act(async () => {
-				window.dispatchEvent(new CustomEvent("rpc:openAddProjectModal"));
-			});
-			await userEvent.click(await screen.findByText("Close Add Project"));
-			expect(screen.queryByTestId("add-project-modal")).not.toBeInTheDocument();
-		});
-
-		it("plays task sounds when rpc:taskSound fires", async () => {
-			await renderApp();
-			await act(async () => {
-				window.dispatchEvent(new CustomEvent("rpc:taskSound", { detail: { status: "completed", taskId: "task-9" } }));
-			});
-			expect(playTaskSoundFromPush).toHaveBeenCalledWith("completed");
-		});
 	});
 
 	describe("New Window (Cmd+Shift+N)", () => {
-		it("Cmd+Shift+N opens a new window via openNewWindow", async () => {
+		it("Cmd+Shift+N (Ctrl+Shift+N off macOS) opens a new window, never the New Task modal", async () => {
 			vi.mocked(api.request.openNewWindow).mockResolvedValue(undefined);
 			await renderApp();
 			await userEvent.keyboard("{Meta>}{Shift>}n{/Shift}{/Meta}");
-			expect(api.request.openNewWindow).toHaveBeenCalled();
-		});
-
-		it("Cmd+Shift+N does not open the New Task modal", async () => {
-			vi.mocked(api.request.openNewWindow).mockResolvedValue(undefined);
-			await renderApp();
-			await userEvent.keyboard("{Meta>}{Shift>}n{/Shift}{/Meta}");
+			expect(api.request.openNewWindow).toHaveBeenCalledTimes(1);
 			expect(screen.queryByText("New Task")).not.toBeInTheDocument();
-		});
-
-		it("Ctrl+Shift+N opens a new window", async () => {
 			// Ctrl combos are the Linux keymap — the app modifier is platform-exact.
 			fakePlatform("linux");
-
-			vi.mocked(api.request.openNewWindow).mockResolvedValue(undefined);
-			await renderApp();
 			await userEvent.keyboard("{Control>}{Shift>}n{/Shift}{/Control}");
-			expect(api.request.openNewWindow).toHaveBeenCalled();
+			expect(api.request.openNewWindow).toHaveBeenCalledTimes(2);
 		});
 	});
 
@@ -3028,34 +3580,19 @@ describe("App keyboard shortcuts", () => {
 	});
 
 	describe("project switching (Cmd+1..9)", () => {
-		it("Cmd+1 navigates to the first project", async () => {
+		it("Cmd+1 and Cmd+2 open those projects, Cmd+9 past the end does nothing", async () => {
 			vi.mocked(api.request.getProjects).mockResolvedValue([
 				{ id: "p1", name: "Alpha", path: "/a", setupScript: "", devScript: "", cleanupScript: "", defaultBaseBranch: "main", createdAt: "" },
 				{ id: "p2", name: "Beta", path: "/b", setupScript: "", devScript: "", cleanupScript: "", defaultBaseBranch: "main", createdAt: "" },
-			]);
-			await renderApp();
-			await userEvent.keyboard("{Meta>}1{/Meta}");
-			expect(screen.getByTestId("project-screen")).toBeInTheDocument();
-		});
-
-		it("Cmd+2 navigates to the second project", async () => {
-			vi.mocked(api.request.getProjects).mockResolvedValue([
-				{ id: "p1", name: "Alpha", path: "/a", setupScript: "", devScript: "", cleanupScript: "", defaultBaseBranch: "main", createdAt: "" },
-				{ id: "p2", name: "Beta", path: "/b", setupScript: "", devScript: "", cleanupScript: "", defaultBaseBranch: "main", createdAt: "" },
-			]);
-			await renderApp();
-			await userEvent.keyboard("{Meta>}2{/Meta}");
-			expect(screen.getByTestId("project-screen")).toBeInTheDocument();
-		});
-
-		it("Cmd+9 does nothing when fewer than 9 projects", async () => {
-			vi.mocked(api.request.getProjects).mockResolvedValue([
-				{ id: "p1", name: "Alpha", path: "/a", setupScript: "", devScript: "", cleanupScript: "", defaultBaseBranch: "main", createdAt: "" },
 			]);
 			await renderApp();
 			await userEvent.keyboard("{Meta>}9{/Meta}");
-			// Should stay on dashboard
+			// Fewer than 9 projects: stays on the dashboard.
 			expect(screen.getByTestId("dashboard-screen")).toBeInTheDocument();
+			await userEvent.keyboard("{Meta>}1{/Meta}");
+			expect(screen.getByTestId("project-screen")).toHaveAttribute("data-project-id", "p1");
+			await userEvent.keyboard("{Meta>}2{/Meta}");
+			expect(screen.getByTestId("project-screen")).toHaveAttribute("data-project-id", "p2");
 		});
 
 		it("skips deleted projects in the index", async () => {
@@ -3076,10 +3613,10 @@ describe("App keyboard shortcuts", () => {
 			]);
 			await renderApp();
 			await userEvent.keyboard("{Meta>}0{/Meta}");
-			expect(screen.getByTestId("project-screen")).toBeInTheDocument();
+			expect(screen.getByTestId("project-screen")).toHaveAttribute("data-project-id", "ops");
 		});
 
-		it("Cmd+0 does nothing when there is no built-in Operations board", async () => {
+		it("Cmd+0 and Cmd+` do nothing on a dashboard with no built-in Operations board", async () => {
 			vi.mocked(api.request.getProjects).mockResolvedValue([
 				{ id: "p1", name: "Alpha", path: "/a", setupScript: "", devScript: "", cleanupScript: "", defaultBaseBranch: "main", createdAt: "" },
 			]);
@@ -3167,57 +3704,30 @@ describe("App keyboard shortcuts", () => {
 		});
 	});
 
+
 	describe("zoom (Cmd/Ctrl + = - 0)", () => {
-		it("Cmd+= calls adjustZoom with +ZOOM_STEP", async () => {
+		it("zooms with Cmd on macOS and Ctrl elsewhere, and resets only with Shift+0", async () => {
 			await renderApp();
 			await userEvent.keyboard("{Meta>}={/Meta}");
-			expect(mockedAdjustZoom).toHaveBeenCalledWith(ZOOM_STEP);
-		});
-
-		it("Ctrl+= calls adjustZoom with +ZOOM_STEP", async () => {
-			// Ctrl combos are the Linux keymap — the app modifier is platform-exact.
-			fakePlatform("linux");
-
-			await renderApp();
-			await userEvent.keyboard("{Control>}={/Control}");
-			expect(mockedAdjustZoom).toHaveBeenCalledWith(ZOOM_STEP);
-		});
-
-		it("Cmd+- calls adjustZoom with -ZOOM_STEP", async () => {
-			await renderApp();
+			expect(mockedAdjustZoom).toHaveBeenLastCalledWith(ZOOM_STEP);
 			await userEvent.keyboard("{Meta>}-{/Meta}");
-			expect(mockedAdjustZoom).toHaveBeenCalledWith(-ZOOM_STEP);
-		});
-
-		it("Ctrl+Alt+- calls adjustZoom with -ZOOM_STEP", async () => {
-			// Ctrl combos are the Linux keymap — the app modifier is platform-exact.
-			fakePlatform("linux");
-
-			await renderApp();
-			await userEvent.keyboard("{Control>}{Alt>}-{/Alt}{/Control}");
-			expect(mockedAdjustZoom).toHaveBeenCalledWith(-ZOOM_STEP);
-		});
-
-		it("Cmd+Shift+0 calls applyZoom with DEFAULT_ZOOM", async () => {
+			expect(mockedAdjustZoom).toHaveBeenLastCalledWith(-ZOOM_STEP);
 			// Reset-zoom relocated from ⌘0 (now Jump to Operations) to ⇧⌘0.
-			await renderApp();
-			await userEvent.keyboard("{Meta>}{Shift>}0{/Shift}{/Meta}");
-			expect(mockedApplyZoom).toHaveBeenCalledWith(DEFAULT_ZOOM);
-		});
-
-		it("Ctrl+Shift+0 calls applyZoom with DEFAULT_ZOOM", async () => {
-			// Ctrl combos are the Linux keymap — the app modifier is platform-exact.
-			fakePlatform("linux");
-
-			await renderApp();
-			await userEvent.keyboard("{Control>}{Shift>}0{/Shift}{/Control}");
-			expect(mockedApplyZoom).toHaveBeenCalledWith(DEFAULT_ZOOM);
-		});
-
-		it("Cmd+0 (no shift) does NOT reset zoom (it jumps to Operations instead)", async () => {
-			await renderApp();
 			await userEvent.keyboard("{Meta>}0{/Meta}");
 			expect(mockedApplyZoom).not.toHaveBeenCalled();
+			await userEvent.keyboard("{Meta>}{Shift>}0{/Shift}{/Meta}");
+			expect(mockedApplyZoom).toHaveBeenLastCalledWith(DEFAULT_ZOOM);
+
+			// Ctrl combos are the Linux keymap — the app modifier is platform-exact.
+			fakePlatform("linux");
+			mockedAdjustZoom.mockClear();
+			mockedApplyZoom.mockClear();
+			await userEvent.keyboard("{Control>}={/Control}");
+			expect(mockedAdjustZoom).toHaveBeenLastCalledWith(ZOOM_STEP);
+			await userEvent.keyboard("{Control>}{Alt>}-{/Alt}{/Control}");
+			expect(mockedAdjustZoom).toHaveBeenLastCalledWith(-ZOOM_STEP);
+			await userEvent.keyboard("{Control>}{Shift>}0{/Shift}{/Control}");
+			expect(mockedApplyZoom).toHaveBeenLastCalledWith(DEFAULT_ZOOM);
 		});
 	});
 
@@ -3252,7 +3762,7 @@ describe("App keyboard shortcuts", () => {
 			expect(writeText).toHaveBeenCalledWith(qrData.accessUrl);
 		});
 
-		it("keeps the active tunnel indicator after the QR modal closes", async () => {
+		it("keeps the active tunnel indicator after the QR modal closes, and hides the interface picker while connected", async () => {
 			await renderApp();
 			const remoteButton = screen.getByLabelText("Open on your phone — scan QR code for remote access");
 			const qrData = {
@@ -3262,6 +3772,14 @@ describe("App keyboard shortcuts", () => {
 				tunnelBinaryInstalled: true,
 				tunnelProvider: "cloudflare" as const,
 				tunnelFailureReason: null,
+				interfaces: [
+					{ name: "en0", address: "192.168.0.1", internal: false },
+					{ name: "loopback", address: "127.0.0.1", internal: true },
+				],
+				selectedHost: "192.168.0.1",
+				staticCodeActive: false,
+				signInLink: null,
+				serverStatus: { running: true, port: 51473, failure: null },
 			};
 
 			window.dispatchEvent(new CustomEvent("rpc:showRemoteAccessQR", { detail: qrData }));
@@ -3269,6 +3787,8 @@ describe("App keyboard shortcuts", () => {
 				expect(remoteButton.className).toContain("remote-access-active");
 				expect(remoteButton.className).toContain("text-accent");
 			});
+			await waitFor(() => expect(screen.getByText("Copy URL")).toBeInTheDocument());
+			expect(screen.queryByText("Reachable at")).not.toBeInTheDocument();
 
 			await userEvent.click(screen.getByText("Close"));
 			await waitFor(() => expect(screen.queryByText("Copy URL")).not.toBeInTheDocument());
@@ -3322,36 +3842,6 @@ describe("App keyboard shortcuts", () => {
 			await waitFor(() => expect(remoteButton.className).not.toContain("remote-access-active"));
 		});
 
-		it("shows 'Connected' overlay and disables Copy when qrTokenConsumed fires", async () => {
-			await renderApp();
-
-			// Open QR modal via push event
-			const qrData = {
-				qrDataUrl: "data:image/png;base64,test",
-				accessUrl: "http://192.168.0.1:1234/?token=test",
-				tunnelState: "idle",
-				tunnelBinaryInstalled: false,
-				tunnelProvider: "cloudflare" as const,
-				tunnelFailureReason: null,
-			};
-			window.dispatchEvent(new CustomEvent("rpc:showRemoteAccessQR", { detail: qrData }));
-
-			// QR modal should be open with active Copy button
-			await waitFor(() => {
-				expect(screen.getByText("Copy URL")).toBeInTheDocument();
-			});
-			expect(screen.getByText("Copy URL")).not.toBeDisabled();
-
-			// Simulate a client connecting
-			window.dispatchEvent(new CustomEvent("rpc:qrTokenConsumed"));
-
-			// Copy URL should be disabled, "Connected" label should appear
-			await waitFor(() => {
-				expect(screen.getByText("Copy URL")).toBeDisabled();
-			});
-			expect(screen.getByText("Connected")).toBeInTheDocument();
-		});
-
 		it("is a real dialog: labelled, focus pulled in, Escape closes it", async () => {
 			await renderApp();
 			window.dispatchEvent(new CustomEvent("rpc:showRemoteAccessQR", {
@@ -3375,31 +3865,10 @@ describe("App keyboard shortcuts", () => {
 		});
 
 		// A permanent access code is a second, always-open door into the box. Before
-		// this it was visible only from `dev3 remote status` on the host.
-		it("names an active access code, and warns while the public tunnel is up", async () => {
-			await renderApp();
-
-			window.dispatchEvent(new CustomEvent("rpc:showRemoteAccessQR", {
-				detail: {
-					qrDataUrl: "data:image/png;base64,tunnel",
-					accessUrl: "https://foo.trycloudflare.com/?token=t",
-					tunnelState: "connected",
-					tunnelBinaryInstalled: true,
-					tunnelProvider: "cloudflare" as const,
-					tunnelFailureReason: null,
-					staticCodeActive: true,
-				},
-			}));
-
-			expect(await screen.findByTestId("remote-static-code-active")).toBeInTheDocument();
-			expect(screen.getByTestId("remote-static-code-tunnel-warning")).toBeInTheDocument();
-			// The code itself never reaches the renderer — only the fact that one is set.
-			expect(document.body.textContent).not.toContain("sesame");
-		});
-
-		// The link is copied, never rendered: this modal is the one people
-		// screenshot to share the QR, and the link holds the permanent code.
-		it("copies the sign-in link without ever putting it on screen", async () => {
+		// this it was visible only from `dev3 remote status` on the host. The link is
+		// copied, never rendered: this modal is the one people screenshot to share the
+		// QR, and the link holds the permanent code.
+		it("names an active access code, warns while the public tunnel is up, and copies the sign-in link without ever putting it on screen", async () => {
 			await renderApp();
 			const link = "https://foo.trycloudflare.com/?token=one-time#code=sesame-open-up";
 			const writeText = vi.fn().mockResolvedValue(undefined);
@@ -3418,15 +3887,18 @@ describe("App keyboard shortcuts", () => {
 				},
 			}));
 
-			const button = await screen.findByTestId("remote-copy-sign-in-link");
-			expect(document.body.textContent).not.toContain("sesame-open-up");
+			expect(await screen.findByTestId("remote-static-code-active")).toBeInTheDocument();
+			expect(screen.getByTestId("remote-static-code-tunnel-warning")).toBeInTheDocument();
+			// The code itself never reaches the renderer — only the fact that one is set.
+			const button = screen.getByTestId("remote-copy-sign-in-link");
+			expect(document.body.textContent).not.toContain("sesame");
 
 			await userEvent.click(button);
 			expect(writeText).toHaveBeenCalledWith(link);
 			expect(await screen.findByText("Sign-in link copied")).toBeInTheDocument();
 		});
 
-		it("offers no sign-in link when the host has no access code", async () => {
+		it("offers no sign-in link and says nothing about an access code when none is configured", async () => {
 			await renderApp();
 
 			window.dispatchEvent(new CustomEvent("rpc:showRemoteAccessQR", {
@@ -3445,26 +3917,6 @@ describe("App keyboard shortcuts", () => {
 
 			await screen.findByRole("dialog");
 			expect(screen.queryByTestId("remote-copy-sign-in-link")).not.toBeInTheDocument();
-		});
-
-		it("says nothing about an access code when none is configured", async () => {
-			await renderApp();
-
-			window.dispatchEvent(new CustomEvent("rpc:showRemoteAccessQR", {
-				detail: {
-					qrDataUrl: "data:image/png;base64,local",
-					accessUrl: "http://192.168.0.1:1234/?token=t",
-					tunnelState: "idle",
-					tunnelBinaryInstalled: true,
-					tunnelProvider: "cloudflare" as const,
-					tunnelFailureReason: null,
-					staticCodeActive: false,
-					signInLink: null,
-					serverStatus: { running: true, port: 51473, failure: null },
-				},
-			}));
-
-			await screen.findByRole("dialog");
 			expect(screen.queryByTestId("remote-static-code-active")).not.toBeInTheDocument();
 		});
 
@@ -3583,7 +4035,7 @@ describe("App keyboard shortcuts", () => {
 			expect(toggle).not.toBeChecked();
 		});
 
-		it("resets consumed state when modal is reopened", async () => {
+		it("shows 'Connected' and disables Copy when qrTokenConsumed fires, and resets that when the modal is reopened", async () => {
 			await renderApp();
 
 			const qrData = {
@@ -3595,11 +4047,13 @@ describe("App keyboard shortcuts", () => {
 				tunnelFailureReason: null,
 			};
 
-			// Open → consume → should be disabled
+			// Open → consume → "Connected" overlay, Copy disabled
 			window.dispatchEvent(new CustomEvent("rpc:showRemoteAccessQR", { detail: qrData }));
 			await waitFor(() => { expect(screen.getByText("Copy URL")).toBeInTheDocument(); });
+			expect(screen.getByText("Copy URL")).not.toBeDisabled();
 			window.dispatchEvent(new CustomEvent("rpc:qrTokenConsumed"));
 			await waitFor(() => { expect(screen.getByText("Copy URL")).toBeDisabled(); });
+			expect(screen.getByText("Connected")).toBeInTheDocument();
 
 			// Close modal
 			await userEvent.click(screen.getByText("Close"));
@@ -3906,30 +4360,18 @@ describe("App keyboard shortcuts", () => {
 			expect(await screen.findByText("Copied!")).toBeInTheDocument();
 		});
 
-		it("hides the interface picker when the tunnel is connected", async () => {
-			await renderApp();
-			window.dispatchEvent(new CustomEvent("rpc:showRemoteAccessQR", {
-				detail: {
-					qrDataUrl: "data:image/png;base64,test",
-					accessUrl: "https://abc.trycloudflare.com/?token=test",
-					tunnelState: "connected",
-					tunnelBinaryInstalled: true,
-					tunnelProvider: "cloudflare" as const,
-					tunnelFailureReason: null,
-					interfaces: [
-						{ name: "en0", address: "192.168.0.1", internal: false },
-						{ name: "loopback", address: "127.0.0.1", internal: true },
-					],
-					selectedHost: "192.168.0.1",
-					staticCodeActive: false,
-					signInLink: null,
-					serverStatus: { running: true, port: 51473, failure: null },
-				},
-			}));
-			await waitFor(() => expect(screen.getByText("Copy URL")).toBeInTheDocument());
-			expect(screen.queryByText("Reachable at")).not.toBeInTheDocument();
-		});
 	});
+
+	/** Runs `body` with the given completion offer style in the settings App loads on mount. */
+	async function withCompletionOfferStyle(style: "dialog" | "inline", body: () => Promise<void>) {
+		const base = { defaultAgentId: "builtin-claude", defaultConfigId: "claude-default", taskSortOrder: "oldest-first", updateChannel: "stable" } as const;
+		vi.mocked(api.request.getGlobalSettings).mockResolvedValue({ ...base, completionOfferStyle: style });
+		try {
+			await body();
+		} finally {
+			vi.mocked(api.request.getGlobalSettings).mockResolvedValue(base);
+		}
+	}
 
 	describe("branch-merged completion popup", () => {
 		const fireBranchMerged = (taskId: string, projectId: string, fingerprint: string) =>
@@ -3954,7 +4396,7 @@ describe("App keyboard shortcuts", () => {
 			vi.mocked(api.request.getLastRoute).mockResolvedValue({
 				route: JSON.stringify({ screen: "task", projectId: "p1", taskId: "t1" }),
 			});
-			vi.mocked(confirm).mockResolvedValue(true);
+			vi.mocked(offerCompletion).mockResolvedValue(true);
 			vi.mocked(api.request.moveTask).mockResolvedValue({} as never);
 
 			await renderApp();
@@ -3984,7 +4426,7 @@ describe("App keyboard shortcuts", () => {
 			vi.mocked(api.request.getLastRoute).mockResolvedValue({
 				route: JSON.stringify({ screen: "task", projectId: "p1", taskId: "t1" }),
 			});
-			vi.mocked(confirm).mockResolvedValue(false);
+			vi.mocked(offerCompletion).mockResolvedValue(false);
 
 			await renderApp();
 			expect(screen.getByTestId("task-screen")).toBeInTheDocument();
@@ -4001,7 +4443,7 @@ describe("App keyboard shortcuts", () => {
 		});
 
 		it("offers manual completion and persists it without completing the task", async () => {
-			vi.mocked(confirm).mockResolvedValue("manual" as never);
+			vi.mocked(offerCompletion).mockResolvedValue("manual" as never);
 			await renderApp();
 
 			await fireBranchMerged("t1", "p1", "fp-manual-1");
@@ -4014,60 +4456,92 @@ describe("App keyboard shortcuts", () => {
 				});
 			});
 			expect(api.request.moveTask).not.toHaveBeenCalled();
-			expect(confirm).toHaveBeenCalledWith(expect.objectContaining({
-				title: "The branch is in the base branch",
-				message: "The merge is complete. Is the task complete too?",
-				confirmLabel: "Complete task",
-				cancelLabel: "Not now",
-				alternativeAction: { label: "I’ll complete it myself", value: "manual" },
-				outcomeCards: {
-					kicker: "Branch merged",
-					statusLabel: "Merged",
-					statusValue: "feat/whatever",
-					confirmDescription: "Move the task to Completed now.",
-					cancelDescription: "Keep it open and ask again after the next merge.",
-					alternativeDescription: "Keep it open and stop asking after merges.",
-				},
-				dismissOnBackdrop: false,
+			expect(offerCompletion).toHaveBeenCalledWith(expect.objectContaining({
+				taskId: "t1",
+				projectId: "p1",
+				kind: "merge",
+				branchName: "feat/whatever",
 			}));
 		});
 
-		it("passes the full task context to the merge popup", async () => {
-			await renderApp();
-			await act(async () => {
-				window.dispatchEvent(new CustomEvent("rpc:branchMerged", {
-					detail: {
-						taskId: "t1",
-						projectId: "p1",
-						taskTitle: "Some task",
-						branchName: "feat/whatever",
-						fingerprint: "fp-rich-context-1",
-						subject: {
-							seqLabel: "1004",
-							projectName: "Alpha",
-							priority: "P2",
-							labels: [],
-							overview: "Branch merged; waiting for rollout verification.",
-						},
-					},
-				}));
-			});
+		it("tells a user who is looking elsewhere with a toast, never a modal, on the inline style", async () => {
+			await withCompletionOfferStyle("inline", async () => {
+				await renderApp();
 
-			await waitFor(() => expect(confirm).toHaveBeenCalledWith(expect.objectContaining({
-				info: {
-					title: "Some task",
-					body: "Branch merged; waiting for rollout verification.",
-					seqLabel: "1004",
-					projectName: "Alpha",
-					priority: "P2",
-					labels: [],
-					onClick: expect.any(Function),
-				},
-			})));
+				await fireBranchMerged("t1", "p1", "fp-toast-1");
+
+				expect(await screen.findByText("Branch merged. Is this task done?")).toBeInTheDocument();
+				expect(confirm).not.toHaveBeenCalled();
+			});
+		});
+
+		it("drops the toast and the bell for a sensitive project in streamer mode", async () => {
+			await withCompletionOfferStyle("inline", async () => {
+				vi.mocked(api.request.getProjects).mockResolvedValue([
+					{ id: "p1", name: "Alpha", path: "/a", setupScript: "", devScript: "", cleanupScript: "", defaultBaseBranch: "main", createdAt: "" },
+					{ id: "p2", name: "Secret", path: "/b", setupScript: "", devScript: "", cleanupScript: "", defaultBaseBranch: "main", createdAt: "", sensitive: true },
+				]);
+				vi.mocked(api.request.getLastRoute).mockResolvedValue({
+					route: JSON.stringify({ screen: "project", projectId: "p1" }),
+				});
+				vi.mocked(offerCompletion).mockReturnValue(new Promise(() => {}) as never);
+				try {
+					await renderApp();
+					setStreamerMode(true);
+
+					await act(async () => {
+						window.dispatchEvent(new CustomEvent("rpc:branchMerged", {
+							detail: {
+								taskId: "t-overflow", projectId: "p2", taskTitle: "Secret task", branchName: "feat/secret", fingerprint: "fp-sensitive-1",
+								subject: { seqLabel: "9", projectName: "Secret", priority: "P3", labels: [], overview: null },
+							},
+						}));
+					});
+
+					await waitFor(() => expect(offerCompletion).toHaveBeenCalledWith(expect.objectContaining({ taskId: "t-overflow", kind: "merge" })));
+					expect(screen.queryByText("Branch merged. Is this task done?")).not.toBeInTheDocument();
+					expect(screen.queryByText(/Secret task/)).not.toBeInTheDocument();
+					expect(screen.getByTestId("project-screen")).toHaveAttribute("data-bell-count", "0");
+				} finally {
+					setStreamerMode(false);
+					delete document.documentElement.dataset.streamer;
+				}
+			});
+		});
+
+		it("sends no toast on the default dialog style: the dialog is the notice", async () => {
+			await renderApp();
+
+			await fireBranchMerged("t1", "p1", "fp-toast-2");
+
+			await waitFor(() => expect(offerCompletion).toHaveBeenCalledWith(expect.objectContaining({ kind: "merge" })));
+			expect(screen.queryByText("Branch merged. The task is ready to complete.")).not.toBeInTheDocument();
+		});
+
+		it("replays an unanswered merge offer after a reload on the inline style", async () => {
+			await withCompletionOfferStyle("inline", async () => {
+				vi.mocked(api.request.listPendingMergeOffers).mockResolvedValueOnce([{
+					taskId: "t1", projectId: "p1", taskTitle: "Some task", branchName: "feat/replayed", fingerprint: "fp-replay-1",
+					subject: { seqLabel: "1", projectName: "Alpha", priority: "P3", labels: [], overview: null },
+				}] as never);
+
+				await renderApp();
+
+				await waitFor(() => expect(offerCompletion).toHaveBeenCalledWith(expect.objectContaining({
+					taskId: "t1", kind: "merge", branchName: "feat/replayed",
+				})));
+			});
+		});
+
+		it("does not replay merge offers on the default dialog style", async () => {
+			await renderApp();
+			await act(async () => {});
+
+			expect(api.request.listPendingMergeOffers).not.toHaveBeenCalled();
 		});
 
 		it("re-asks on the next merge after Not now", async () => {
-			vi.mocked(confirm).mockResolvedValue(false);
+			vi.mocked(offerCompletion).mockResolvedValue(false);
 			await renderApp();
 
 			await fireBranchMerged("t1", "p1", "fp-not-now-1");
@@ -4075,7 +4549,7 @@ describe("App keyboard shortcuts", () => {
 
 			await fireBranchMerged("t1", "p1", "fp-not-now-2");
 			await waitFor(() => expect(api.request.dismissMergeCompletionPrompt).toHaveBeenCalledTimes(2));
-			expect(confirm).toHaveBeenCalledTimes(2);
+			expect(offerCompletion).toHaveBeenCalledTimes(2);
 		});
 
 		it("shows a notice instead of a popup when merge prompting is disabled", async () => {
@@ -4094,7 +4568,7 @@ describe("App keyboard shortcuts", () => {
 				}));
 			});
 
-			expect(confirm).not.toHaveBeenCalled();
+			expect(offerCompletion).not.toHaveBeenCalled();
 			expect(await screen.findByText('Branch of task "Some task" was merged.')).toBeInTheDocument();
 		});
 
@@ -4124,7 +4598,7 @@ describe("App keyboard shortcuts", () => {
 			vi.mocked(api.request.getLastRoute).mockResolvedValue({
 				route: JSON.stringify({ screen: "task", projectId: "p1", taskId: "t2" }),
 			});
-			vi.mocked(confirm).mockResolvedValue(true);
+			vi.mocked(offerCompletion).mockResolvedValue(true);
 			vi.mocked(api.request.moveTask).mockResolvedValue({} as never);
 
 			await renderApp();
@@ -4182,24 +4656,64 @@ describe("App keyboard shortcuts", () => {
 			vi.mocked(api.request.getLastRoute).mockResolvedValue({
 				route: JSON.stringify({ screen: "task", projectId: "p1", taskId: "t1" }),
 			});
-			vi.mocked(confirm).mockResolvedValue(true);
+			vi.mocked(offerCompletion).mockResolvedValue(true);
 
 			await renderApp();
 			expect(screen.getByTestId("task-screen")).toBeInTheDocument();
 
+			// The task screen is a stub here, so stand in for its mounted strip.
+			const unregister = registerCompletionStrip("t1");
 			await fireAgentCompletionRequested("req-1", "t1", "p1");
+			unregister();
 
 			await waitFor(() => {
 				expect(api.request.respondToAgentCompletionRequest).toHaveBeenCalledWith({
 					requestId: "req-1",
-					approved: true,
+					approved: true, attachedRepo: null
 				});
 			});
 			expect(screen.getByTestId("project-screen")).toBeInTheDocument();
 			expect(screen.queryByTestId("task-screen")).not.toBeInTheDocument();
 			// The move itself happens in the bun process, not the renderer.
 			expect(api.request.moveTask).not.toHaveBeenCalled();
-			expect(vi.mocked(confirm).mock.calls[0][0]).toMatchObject({ agentInitiated: true, danger: true });
+			expect(vi.mocked(offerCompletion).mock.calls[0][0]).toMatchObject({ kind: "agent", taskId: "t1", projectId: "p1" });
+			expect(confirm).not.toHaveBeenCalled();
+			// The strip was on screen, so no toast.
+			expect(screen.queryByText("The agent asks to complete this task.")).not.toBeInTheDocument();
+		});
+
+		it("hands the in-folder attached repo to the offer, and reports it approved only once its check succeeded", async () => {
+			const REPO_A = "/ops/s/ab/work/wt-a";
+			vi.mocked(api.request.getProjects).mockResolvedValue([
+				{ id: "p1", name: "Alpha", path: "/a", setupScript: "", devScript: "", cleanupScript: "", defaultBaseBranch: "main", createdAt: "" },
+			]);
+			vi.mocked(api.request.getLastRoute).mockResolvedValue({ route: JSON.stringify({ screen: "project", projectId: "p1" }) });
+			await renderApp();
+			const inFolder = { seqLabel: "1", projectName: "Alpha", priority: "P1", labels: [], overview: null, keepsFolder: true, attachedRepoInFolder: true, attachedRepo: REPO_A };
+			const fire = (requestId: string, subject: object) =>
+				act(async () => {
+					window.dispatchEvent(new CustomEvent("rpc:agentCompletionRequested", {
+						detail: { requestId, taskId: "t1", projectId: "p1", taskTitle: "Some task", subject },
+					}));
+				});
+
+			vi.mocked(offerCompletion).mockImplementationOnce(async (params) => {
+				params.attachedWorktree?.onChecked(params.attachedWorktree.repo);
+				return true;
+			});
+			await fire("req-checked", inFolder);
+			await waitFor(() => expect(api.request.respondToAgentCompletionRequest).toHaveBeenCalledWith({ requestId: "req-checked", approved: true, attachedRepo: REPO_A }));
+			expect(vi.mocked(offerCompletion).mock.calls[0][0].attachedWorktree?.repo).toBe(REPO_A);
+
+			// The check never succeeded (the repo was re-attached): nothing is approved for removal.
+			vi.mocked(offerCompletion).mockResolvedValueOnce(true);
+			await fire("req-unchecked", inFolder);
+			await waitFor(() => expect(api.request.respondToAgentCompletionRequest).toHaveBeenCalledWith({ requestId: "req-unchecked", approved: true, attachedRepo: null }));
+
+			vi.mocked(offerCompletion).mockResolvedValueOnce(false);
+			await fire("req-plain", { ...inFolder, attachedRepoInFolder: undefined, attachedRepo: undefined });
+			await waitFor(() => expect(offerCompletion).toHaveBeenCalledTimes(3));
+			expect(vi.mocked(offerCompletion).mock.calls[2][0].attachedWorktree).toBeUndefined();
 		});
 
 		it("responds with approved:false and stays in place when declined", async () => {
@@ -4209,7 +4723,7 @@ describe("App keyboard shortcuts", () => {
 			vi.mocked(api.request.getLastRoute).mockResolvedValue({
 				route: JSON.stringify({ screen: "task", projectId: "p1", taskId: "t1" }),
 			});
-			vi.mocked(confirm).mockResolvedValue(false);
+			vi.mocked(offerCompletion).mockResolvedValue(false);
 
 			await renderApp();
 			expect(screen.getByTestId("task-screen")).toBeInTheDocument();
@@ -4219,49 +4733,67 @@ describe("App keyboard shortcuts", () => {
 			await waitFor(() => {
 				expect(api.request.respondToAgentCompletionRequest).toHaveBeenCalledWith({
 					requestId: "req-2",
-					approved: false,
+					approved: false, attachedRepo: null
 				});
 			});
 			expect(screen.getByTestId("task-screen")).toBeInTheDocument();
 			expect(api.request.moveTask).not.toHaveBeenCalled();
 		});
 
-		it("passes the task subject (project, seq, priority, labels, overview) into the confirm dialog", async () => {
-			vi.mocked(confirm).mockResolvedValue(false);
-			await renderApp();
+		it("toasts when the user is not looking at the asking task, on the inline style", async () => {
+			await withCompletionOfferStyle("inline", async () => {
+				await renderApp();
 
-			await act(async () => {
-				window.dispatchEvent(
-					new CustomEvent("rpc:agentCompletionRequested", {
-						detail: {
-							requestId: "req-3",
-							taskId: "t1",
-							projectId: "p1",
-							taskTitle: "Ship the thing",
-							subject: {
-								seqLabel: "1159-1",
-								projectName: "dev-3.0",
-								priority: "P0",
-								labels: [{ id: "l1", name: "Feature", color: "#84cc16" }],
-								overview: "Almost done, wiring the dialog.",
-							},
-						},
-					}),
-				);
+				await fireAgentCompletionRequested("req-3", "t1", "p1");
+
+				expect(await screen.findByText("The agent reports this task is done")).toBeInTheDocument();
+				expect(confirm).not.toHaveBeenCalled();
+			});
+		});
+	});
+
+	// One rule for agent requests: the repo the dialog checked is the only one it reports as approved.
+	// Completion asks go through the offer store: see the completion request tests above and the offer hosts.
+	describe("agent requests approve only the attached repo their check covered", () => {
+		const REPO_A = "/ops/s/ab/work/wt-a";
+		const subject = { seqLabel: "1", projectName: "Alpha", priority: "P1", labels: [], overview: null, keepsFolder: true, attachedRepoInFolder: true, attachedRepo: REPO_A };
+		const cases = [
+			{ kind: "cancellation", event: "rpc:agentCancellationRequested", respond: () => api.request.respondToAgentCancellationRequest },
+			{ kind: "reset", event: "rpc:agentResetRequested", respond: () => api.request.respondToAgentResetRequest },
+		] as const;
+
+		afterEach(() => {
+			vi.mocked(api.request.getUnsavedWork).mockResolvedValue({ insertions: 0, deletions: 0, unpushed: 0, ahead: 0, baseUnreachable: false } as never);
+		});
+
+		describe.each(cases)("$kind dialog", ({ event, respond }) => {
+			async function openAndConfirm(requestId: string) {
+				vi.mocked(api.request.getProjects).mockResolvedValue([
+					{ id: "p1", name: "Alpha", path: "/a", setupScript: "", devScript: "", cleanupScript: "", defaultBaseBranch: "main", createdAt: "" },
+				]);
+				vi.mocked(api.request.getLastRoute).mockResolvedValue({ route: JSON.stringify({ screen: "project", projectId: "p1" }) });
+				// Like the real dialog, the answer waits for the streamed check to settle.
+				vi.mocked(confirm).mockImplementation(async (options) => {
+					await options.deferred?.promise.catch(() => undefined);
+					return true;
+				});
+				await renderApp();
+				await act(async () => {
+					window.dispatchEvent(new CustomEvent(event, { detail: { requestId, taskId: "t1", projectId: "p1", taskTitle: "Some task", subject } }));
+				});
+				await waitFor(() => expect(respond()).toHaveBeenCalled());
+			}
+
+			it("checks the repo from the request, and reports exactly that one as approved", async () => {
+				await openAndConfirm("req-bind-ok");
+				expect(api.request.getUnsavedWork).toHaveBeenCalledWith({ taskId: "t1", projectId: "p1", expectedAttachedRepo: REPO_A });
+				expect(respond()).toHaveBeenCalledWith({ requestId: "req-bind-ok", approved: true, attachedRepo: REPO_A });
 			});
 
-			await waitFor(() => {
-				expect(api.request.respondToAgentCompletionRequest).toHaveBeenCalled();
-			});
-			const calls = vi.mocked(confirm).mock.calls;
-			const info = calls[calls.length - 1][0].info;
-			expect(info).toEqual({
-				title: "Ship the thing",
-				body: "Almost done, wiring the dialog.",
-				seqLabel: "1159-1",
-				projectName: "dev-3.0",
-				priority: "P0",
-				labels: [{ id: "l1", name: "Feature", color: "#84cc16" }],
+			it("reports no repo when the task was re-attached (A, B, A): the check was refused, so nothing is approved", async () => {
+				vi.mocked(api.request.getUnsavedWork).mockRejectedValue(new Error("The attached repository changed since this dialog opened"));
+				await openAndConfirm("req-bind-swapped");
+				expect(respond()).toHaveBeenCalledWith({ requestId: "req-bind-swapped", approved: true, attachedRepo: null });
 			});
 		});
 	});
@@ -4302,7 +4834,7 @@ describe("App keyboard shortcuts", () => {
 			await waitFor(() => {
 				expect(api.request.respondToAgentCancellationRequest).toHaveBeenCalledWith({
 					requestId: "req-c1",
-					approved: true,
+					approved: true, attachedRepo: null
 				});
 			});
 			expect(screen.getByTestId("project-screen")).toBeInTheDocument();
@@ -4313,7 +4845,24 @@ describe("App keyboard shortcuts", () => {
 			// The confirm button stays unavailable until the git check settles — a
 			// mis-click must not get past a warning that has not arrived yet.
 			expect(opts.deferred?.gateConfirm).toBe(true);
-			expect(api.request.getUnsavedWork).toHaveBeenCalledWith({ taskId: "t1", projectId: "p1" });
+			expect(api.request.getUnsavedWork).toHaveBeenCalledWith({ taskId: "t1", projectId: "p1", expectedAttachedRepo: null });
+		});
+
+		it("says the folder is kept, not deleted, when the project's git workflow is off", async () => {
+			vi.mocked(api.request.getProjects).mockResolvedValue([
+				{ id: "p1", name: "Alpha", path: "/a", setupScript: "", devScript: "", cleanupScript: "", defaultBaseBranch: "main", createdAt: "", gitWorkflow: false },
+			]);
+			vi.mocked(confirm).mockResolvedValue(false);
+
+			await renderApp();
+			await fireAgentCancellationRequested("req-c9", "t1", "p1");
+
+			await waitFor(() => {
+				expect(api.request.respondToAgentCancellationRequest).toHaveBeenCalledWith({ requestId: "req-c9", approved: false, attachedRepo: null });
+			});
+			const opts = vi.mocked(confirm).mock.calls[0][0];
+			expect(opts.message).toContain("The working folder and its files are kept.");
+			expect(opts.confirmLabel).toBe("Cancel task");
 		});
 
 		it("responds with approved:false and stays in place when declined", async () => {
@@ -4333,7 +4882,7 @@ describe("App keyboard shortcuts", () => {
 			await waitFor(() => {
 				expect(api.request.respondToAgentCancellationRequest).toHaveBeenCalledWith({
 					requestId: "req-c2",
-					approved: false,
+					approved: false, attachedRepo: null
 				});
 			});
 			expect(screen.getByTestId("task-screen")).toBeInTheDocument();
@@ -4361,10 +4910,10 @@ describe("App keyboard shortcuts", () => {
 			await waitFor(() => {
 				expect(api.request.respondToAgentCancellationRequest).toHaveBeenCalledWith({
 					requestId: "req-c-cross",
-					approved: true,
+					approved: true, attachedRepo: null
 				});
 			});
-			expect(api.request.getUnsavedWork).toHaveBeenCalledWith({ taskId: "t-target", projectId: "p2" });
+			expect(api.request.getUnsavedWork).toHaveBeenCalledWith({ taskId: "t-target", projectId: "p2", expectedAttachedRepo: null });
 			expect(screen.getByTestId("task-screen")).toBeInTheDocument();
 		});
 
@@ -4389,7 +4938,7 @@ describe("App keyboard shortcuts", () => {
 			await waitFor(() => {
 				expect(api.request.respondToAgentCancellationRequest).toHaveBeenCalledWith({
 					requestId: "req-c-dropped",
-					approved: false,
+					approved: false, attachedRepo: null
 				});
 			});
 		});
@@ -4424,7 +4973,7 @@ describe("App keyboard shortcuts", () => {
 			await waitFor(() => {
 				expect(api.request.respondToAgentCancellationRequest).toHaveBeenCalledWith({
 					requestId: "req-c-orphan",
-					approved: false,
+					approved: false, attachedRepo: null
 				});
 			});
 		});
@@ -4460,12 +5009,26 @@ describe("App keyboard shortcuts", () => {
 				}));
 			});
 			await waitFor(() => {
-				expect(api.request.respondToAgentResetRequest).toHaveBeenCalledWith({ requestId: "req-r1", approved: false });
+				expect(api.request.respondToAgentResetRequest).toHaveBeenCalledWith({ requestId: "req-r1", approved: false, attachedRepo: null });
 			});
 			expect(api.request.respondToAgentCancellationRequest).not.toHaveBeenCalled();
 			const opts = vi.mocked(confirm).mock.calls[0][0];
 			expect(opts).toMatchObject({ agentInitiated: true, danger: true, tone: "danger", title: "Reset to To Do requested" });
 			expect(opts.deferred?.gateConfirm).toBe(true);
+		});
+
+		it("says the branch is kept when the task's branch survives the reset", async () => {
+			vi.mocked(confirm).mockResolvedValue(false);
+			await renderApp();
+			await act(async () => {
+				window.dispatchEvent(new CustomEvent("rpc:agentResetRequested", {
+					detail: { requestId: "req-r2", taskId: "t1", projectId: "p1", taskTitle: "Ops task", branchKept: true },
+				}));
+			});
+			await waitFor(() => expect(confirm).toHaveBeenCalled());
+			const message = vi.mocked(confirm).mock.calls[0][0].message as string;
+			expect(message).toContain("branch is kept");
+			expect(message).not.toContain("plus its branch");
 		});
 
 		it("replays a pending reset request on connect", async () => {
@@ -4475,7 +5038,7 @@ describe("App keyboard shortcuts", () => {
 			vi.mocked(confirm).mockResolvedValue(false);
 			await renderApp();
 			await waitFor(() => {
-				expect(api.request.respondToAgentResetRequest).toHaveBeenCalledWith({ requestId: "req-r-orphan", approved: false });
+				expect(api.request.respondToAgentResetRequest).toHaveBeenCalledWith({ requestId: "req-r-orphan", approved: false, attachedRepo: null });
 			});
 		});
 	});
@@ -4516,31 +5079,31 @@ describe("App keyboard shortcuts", () => {
 	});
 
 	describe("pending completion requests on connect", () => {
-		it("draws a dialog for a request that was pushed before this window existed", async () => {
+		it("offers a request that was pushed before this window existed", async () => {
 			vi.mocked(api.request.listPendingCompletionRequests).mockResolvedValue([
 				{ requestId: "req-orphan", taskId: "t1", projectId: "p1", taskTitle: "Stranded task", subject: undefined },
 			] as never);
-			vi.mocked(confirm).mockResolvedValue(false);
+			vi.mocked(offerCompletion).mockResolvedValue(false);
 
 			await renderApp();
 
 			await waitFor(() => {
 				expect(api.request.respondToAgentCompletionRequest).toHaveBeenCalledWith({
 					requestId: "req-orphan",
-					approved: false,
+					approved: false, attachedRepo: null
 				});
 			});
 		});
 
-		it("does not stack two dialogs when the push and the replay name the same request", async () => {
+		it("does not offer twice when the push and the replay name the same request", async () => {
 			vi.mocked(api.request.listPendingCompletionRequests).mockResolvedValue([
 				{ requestId: "req-dup", taskId: "t1", projectId: "p1", taskTitle: "Same task", subject: undefined },
 			] as never);
 			// Never settles, so the first dialog is still open when the push arrives.
-			vi.mocked(confirm).mockImplementation((() => new Promise<boolean>(() => {})) as never);
+			vi.mocked(offerCompletion).mockImplementation((() => new Promise<boolean>(() => {})) as never);
 
 			await renderApp();
-			await waitFor(() => expect(vi.mocked(confirm)).toHaveBeenCalledTimes(1));
+			await waitFor(() => expect(vi.mocked(offerCompletion)).toHaveBeenCalledTimes(1));
 
 			await act(async () => {
 				window.dispatchEvent(new CustomEvent("rpc:agentCompletionRequested", {
@@ -4548,7 +5111,30 @@ describe("App keyboard shortcuts", () => {
 				}));
 			});
 
-			expect(vi.mocked(confirm)).toHaveBeenCalledTimes(1);
+			expect(vi.mocked(offerCompletion)).toHaveBeenCalledTimes(1);
+		});
+
+		// The replay lists a request, then waits for the confirm host. If the task
+		// completed by another path in that gap, the backend voided the request and
+		// pushed `agentRequestResolved` — the dialog must never open for it.
+		it("never opens a replayed dialog whose request resolved while it was being listed", async () => {
+			let releaseList!: (value: unknown) => void;
+			vi.mocked(api.request.listPendingCompletionRequests).mockReturnValue(
+				new Promise((resolve) => { releaseList = resolve; }) as never,
+			);
+			vi.mocked(offerCompletion).mockResolvedValue(false);
+
+			await renderApp();
+			await act(async () => {
+				window.dispatchEvent(new CustomEvent("rpc:agentRequestResolved", {
+					detail: { requestId: "req-done-meanwhile", kind: "complete", taskId: "t1", projectId: "p1" },
+				}));
+				releaseList([{ requestId: "req-done-meanwhile", taskId: "t1", projectId: "p1", taskTitle: "Done task", subject: undefined }]);
+			});
+			await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
+
+			expect(vi.mocked(offerCompletion)).not.toHaveBeenCalled();
+			expect(api.request.respondToAgentCompletionRequest).not.toHaveBeenCalled();
 		});
 	});
 
@@ -4567,8 +5153,8 @@ describe("App keyboard shortcuts", () => {
 			expect(await screen.findByRole("dialog", { name: /Agent wants to add an agent/i })).toBeInTheDocument();
 		});
 
-		it("closes the completion dialog and skips this client's side effects", async () => {
-			vi.mocked(confirm).mockImplementation(((opts: { signal?: AbortSignal }) =>
+		it("withdraws the completion offer and skips this client's side effects", async () => {
+			vi.mocked(offerCompletion).mockImplementation(((opts: { signal?: AbortSignal }) =>
 				new Promise<boolean>((resolve) => {
 					opts.signal?.addEventListener("abort", () => resolve(false));
 				})) as never);
@@ -4580,7 +5166,7 @@ describe("App keyboard shortcuts", () => {
 					detail: { requestId: "req-elsewhere", taskId: "t1", projectId: "p1", taskTitle: "Some task" },
 				}));
 			});
-			expect(vi.mocked(confirm)).toHaveBeenCalled();
+			expect(vi.mocked(offerCompletion)).toHaveBeenCalled();
 			expect(api.request.respondToAgentCompletionRequest).not.toHaveBeenCalled();
 
 			await act(async () => {
@@ -4592,6 +5178,55 @@ describe("App keyboard shortcuts", () => {
 			// The winning client already answered the blocked CLI; this one must not
 			// send a second (declining) answer.
 			expect(api.request.respondToAgentCompletionRequest).not.toHaveBeenCalled();
+		});
+
+		it("withdraws the offer's bell once another client answers it, on the inline style", async () => {
+			await withCompletionOfferStyle("inline", async () => {
+				vi.mocked(api.request.getProjects).mockResolvedValue([
+					{ id: "p1", name: "Alpha", path: "/a", setupScript: "", devScript: "", cleanupScript: "", defaultBaseBranch: "main", createdAt: "" },
+				]);
+				vi.mocked(api.request.getLastRoute).mockResolvedValue({
+					route: JSON.stringify({ screen: "project", projectId: "p1" }),
+				});
+				vi.mocked(offerCompletion).mockImplementation(((opts: { signal?: AbortSignal }) =>
+					new Promise<boolean>((resolve) => {
+						opts.signal?.addEventListener("abort", () => resolve(false));
+					})) as never);
+
+				await renderApp();
+				await act(async () => {
+					window.dispatchEvent(new CustomEvent("rpc:agentCompletionRequested", {
+						detail: { requestId: "req-bell", taskId: "t-overflow", projectId: "p1", taskTitle: "Some task" },
+					}));
+				});
+				await waitFor(() => expect(screen.getByTestId("project-screen")).toHaveAttribute("data-bell-count", "1"));
+
+				await act(async () => {
+					window.dispatchEvent(new CustomEvent("rpc:agentRequestResolved", {
+						detail: { requestId: "req-bell", kind: "complete", taskId: "t-overflow", projectId: "p1" },
+					}));
+				});
+				await waitFor(() => expect(screen.getByTestId("project-screen")).toHaveAttribute("data-bell-count", "0"));
+			});
+		});
+
+		it("raises no bell for an agent's completion request on the default dialog style", async () => {
+			vi.mocked(api.request.getProjects).mockResolvedValue([
+				{ id: "p1", name: "Alpha", path: "/a", setupScript: "", devScript: "", cleanupScript: "", defaultBaseBranch: "main", createdAt: "" },
+			]);
+			vi.mocked(api.request.getLastRoute).mockResolvedValue({
+				route: JSON.stringify({ screen: "project", projectId: "p1" }),
+			});
+			vi.mocked(offerCompletion).mockReturnValue(new Promise(() => {}) as never);
+
+			await renderApp();
+			await act(async () => {
+				window.dispatchEvent(new CustomEvent("rpc:agentCompletionRequested", {
+					detail: { requestId: "req-no-bell", taskId: "t-overflow", projectId: "p1", taskTitle: "Some task" },
+				}));
+			});
+			await waitFor(() => expect(offerCompletion).toHaveBeenCalled());
+			expect(screen.getByTestId("project-screen")).toHaveAttribute("data-bell-count", "0");
 		});
 
 		it("closes the launch dialog without answering", async () => {
@@ -4635,7 +5270,7 @@ describe("App keyboard shortcuts", () => {
 			document.title = "dev-3.0";
 		});
 
-		it("reports the project name on a board route", async () => {
+		it("reports the project name on a board route, and no context on the dashboard", async () => {
 			vi.mocked(api.request.getProjects).mockResolvedValue([
 				{ id: "p1", name: "Alpha", path: "/a", setupScript: "", devScript: "", cleanupScript: "", defaultBaseBranch: "main", createdAt: "" },
 			]);
@@ -4646,14 +5281,12 @@ describe("App keyboard shortcuts", () => {
 			await renderApp();
 
 			expect(document.title).toBe("Alpha · dev-3.0");
-			expect(api.request.setWindowTitleContext).toHaveBeenCalledWith({ context: "Alpha" });
-		});
+			expect(api.request.setWindowTitleContext).toHaveBeenLastCalledWith({ context: "Alpha" });
 
-		it("reports no context on the dashboard", async () => {
-			await renderApp();
-
-			expect(document.title).toBe("dev-3.0");
-			expect(api.request.setWindowTitleContext).toHaveBeenCalledWith({ context: null });
+			await userEvent.keyboard("{Escape}");
+			expect(screen.getByTestId("dashboard-screen")).toBeInTheDocument();
+			await waitFor(() => expect(document.title).toBe("dev-3.0"));
+			expect(api.request.setWindowTitleContext).toHaveBeenLastCalledWith({ context: null });
 		});
 	});
 });
@@ -4733,5 +5366,103 @@ describe("App navigation palettes are mutually exclusive", () => {
 		expect(openPalettes()).toEqual([]);
 		expect(document.activeElement).toBe(trigger);
 		trigger.remove();
+	});
+});
+
+describe("Browser-mode Safari top band", () => {
+	const originalScreenWidth = window.screen.width;
+
+	function setScreenWidth(width: number) {
+		Object.defineProperty(window.screen, "width", { value: width, configurable: true, writable: true });
+	}
+
+	async function renderAppWithMobile() {
+		render(
+			<I18nProvider>
+				<MobileProvider>
+					<App />
+				</MobileProvider>
+			</I18nProvider>,
+		);
+		await waitFor(() => expect(screen.queryByTestId("dashboard-screen") || screen.queryByTestId("project-screen")).toBeInTheDocument());
+		await act(async () => {
+			await Promise.resolve();
+		});
+	}
+
+	// The status-bar spacer is the aria-hidden sibling rendered right before the top chrome.
+	function hasStatusBarSpacerBefore(chrome: Element) {
+		return chrome.previousElementSibling?.getAttribute("aria-hidden") === "true";
+	}
+
+	beforeEach(() => {
+		(window as Window & { __electrobunWebviewId?: number }).__electrobunWebviewId = 1;
+		rpcTransport.isElectrobun = true;
+		fakePlatform("mac");
+		setScreenWidth(1440);
+		vi.clearAllMocks();
+		vi.mocked(api.request.checkSystemRequirements).mockResolvedValue([]);
+		vi.mocked(api.request.getProjects).mockResolvedValue([]);
+		vi.mocked(api.request.getLastRoute).mockResolvedValue({ route: null });
+		vi.mocked(api.request.listTmuxSessions).mockResolvedValue([]);
+		vi.mocked(api.request.getAllProjectTasks).mockResolvedValue([]);
+	});
+
+	afterEach(() => {
+		rpcTransport.isElectrobun = true;
+		setScreenWidth(originalScreenWidth);
+		Object.defineProperty(globalThis, "navigator", { value: realNavigator, writable: true, configurable: true });
+	});
+
+	it("makes a mobile browser header a sticky full-width opaque bg-base band without glass-header", async () => {
+		rpcTransport.isElectrobun = false;
+		setScreenWidth(390);
+		await renderAppWithMobile();
+
+		const header = screen.getByRole("banner", { name: "Application header" });
+		expect(header).toHaveClass("sticky", "top-0", "w-full", "bg-base", "pt-[env(safe-area-inset-top,0px)]");
+		expect(header.querySelector(".glass-header")).toBeNull();
+		expect(hasStatusBarSpacerBefore(header)).toBe(false);
+	});
+
+	it("wraps the mobile browser immersive chrome in the same opaque band", async () => {
+		rpcTransport.isElectrobun = false;
+		setScreenWidth(390);
+		vi.mocked(api.request.getProjects).mockResolvedValue([
+			{ id: "p1", name: "Alpha", path: "/a", setupScript: "", devScript: "", cleanupScript: "", defaultBaseBranch: "main", createdAt: "" },
+		]);
+		vi.mocked(api.request.getLastRoute).mockResolvedValue({
+			route: JSON.stringify({ screen: "project", projectId: "p1", activeTaskId: "t1" }),
+		});
+		await renderAppWithMobile();
+
+		await userEvent.keyboard("{Meta>}{Shift>}F{/Shift}{/Meta}");
+		const chrome = screen.getByTestId("terminal-immersive-chrome");
+		expect(chrome).toHaveClass("bg-base");
+		expect(chrome).not.toHaveClass("bg-raised");
+		expect(chrome.parentElement).toHaveClass("sticky", "top-0", "bg-base", "pt-[env(safe-area-inset-top,0px)]");
+		expect(hasStatusBarSpacerBefore(chrome.parentElement!)).toBe(false);
+	});
+
+	it("keeps glass-header and a static header for a desktop browser remote session", async () => {
+		rpcTransport.isElectrobun = false;
+		setScreenWidth(1440);
+		await renderAppWithMobile();
+
+		const header = screen.getByRole("banner", { name: "Application header" });
+		expect(header).not.toHaveClass("sticky", "pt-[env(safe-area-inset-top,0px)]");
+		expect(header.querySelector(".glass-header")).not.toBeNull();
+		// A wide browser can still have a top inset (an iPad home-screen app), so the spacer stays.
+		expect(hasStatusBarSpacerBefore(header)).toBe(true);
+	});
+
+	it("keeps the desktop Electrobun header static with glass-header", async () => {
+		rpcTransport.isElectrobun = true;
+		setScreenWidth(390);
+		await renderAppWithMobile();
+
+		const header = screen.getByRole("banner", { name: "Application header" });
+		expect(header).not.toHaveClass("sticky", "pt-[env(safe-area-inset-top,0px)]");
+		expect(header.querySelector(".glass-header")).not.toBeNull();
 	});
 });

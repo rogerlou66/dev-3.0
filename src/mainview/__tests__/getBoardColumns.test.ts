@@ -131,6 +131,21 @@ describe("getBoardColumns", () => {
 		expect(result).toEqual(["todo", "in-progress", "review-by-user", "blocked", "completed", "cancelled"]);
 	});
 
+	it("a project with the git workflow off hides both AI Review and PR Review", () => {
+		const result = tokens(one(project({ gitWorkflow: false })));
+		expect(result).toEqual(["todo", "in-progress", "review-by-user", "blocked", "completed", "cancelled"]);
+	});
+
+	it("keeps occupied review lanes reachable after the git workflow is turned off", () => {
+		const result = tokens(one(project({ gitWorkflow: false }), {
+			occupiedStatuses: new Set(["review-by-ai", "review-by-colleague"] as const),
+		}));
+		expect(result).toContain("review-by-ai");
+		expect(result).toContain("review-by-colleague");
+		expect(result).not.toContain("user-questions");
+		expect(result).toContain("blocked");
+	});
+
 	it("respects an explicit columnOrder, placing custom columns where listed", () => {
 		const cols = [customCol("deploy")];
 		// columnOrder holds raw ids: built-in status strings + custom column ids.

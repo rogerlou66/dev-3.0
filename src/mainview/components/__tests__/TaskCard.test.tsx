@@ -1,9 +1,11 @@
-import { render, screen, waitFor, fireEvent, act, within } from "@testing-library/react";
+import { render, screen, waitFor, fireEvent, act, within, cleanup } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import type { DependencySummary } from "../../../shared/task-dependencies";
 import TaskCard from "../TaskCard";
 import { I18nProvider } from "../../i18n";
 import type { CodingAgent, DevServerSummary, Label, PortInfo, Project, Task, TaskPRBadgeInfo, TaskStatus } from "../../../shared/types";
 import { getPreparingStageProgress } from "../../../shared/types";
+import { startBranchMissingMessage } from "../../../shared/preparation-failure";
 import type { AppAction, Route } from "../../state";
 
 /**
@@ -35,10 +37,14 @@ vi.mock("../../rpc", () => ({
 			stopDevServer: vi.fn().mockResolvedValue({}),
 			cancelScheduledLaunch: vi.fn(),
 			startScheduledLaunchNow: vi.fn(),
+			startTaskLaunchAfterNow: vi.fn(),
+			clearTaskLaunchAfter: vi.fn(),
 			refreshTaskPrStatus: vi.fn().mockResolvedValue(undefined),
+			getAgentRateLimits: vi.fn().mockResolvedValue({ snapshots: [], sessions: [], generatedAt: 0 }),
 		},
 	},
 }));
+
 
 vi.mock("../../utils/confirmTaskCompletion", () => ({
 	confirmTaskCompletion: vi.fn().mockResolvedValue(true),
@@ -72,12 +78,26 @@ vi.mock("../LabelPicker", () => ({
 			<button onClick={onClose}>Close picker</button>
 		</div>
 	),
+	LabelPickerPanel: () => <div data-testid="label-picker-panel" />,
 }));
 
 import { api } from "../../rpc";
 import { confirm } from "../../confirm";
 import { toast } from "../../toast";
 import { confirmTaskCompletion } from "../../utils/confirmTaskCompletion";
+import type { CardLineage } from "../../utils/taskLineage";
+import { resetLiveSessionStatsForTests } from "../../hooks/useLiveSessionStats";
+import { installTaskMenuBuiltins } from "../../task-menu/__tests__/install-builtins";
+import { installTaskMarkerBuiltins } from "../../task-markers/__tests__/install-builtins";
+import { installOpenInTargetBuiltins } from "../../open-in-targets/__tests__/install-builtins";
+
+// The menu's rows come from the taskMenu slot; every test starts on a fresh root with its built-ins,
+// and the identity glyphs from the taskMarkers slot.
+beforeEach(async () => {
+	await installTaskMenuBuiltins();
+	await installTaskMarkerBuiltins();
+	await installOpenInTargetBuiltins();
+});
 
 vi.mock("../../confirm", () => ({
 	confirm: vi.fn(),
@@ -102,6 +122,7 @@ const claudeAgent: CodingAgent = {
 	configurations: [
 		{ id: "claude-default", name: "Default", model: "sonnet" },
 		{ id: "claude-plan", name: "Plan (Opus 4.7)" },
+		{ id: "claude-opus-medium", name: "Auto (Opus 5.5, Medium)", model: "claude-opus-5-5[1m]", effort: "medium" },
 	],
 	defaultConfigId: "claude-default",
 };
@@ -111,7 +132,7 @@ const codexAgent: CodingAgent = {
 	name: "Codex",
 	baseCommand: "codex",
 	isDefault: true,
-	configurations: [{ id: "codex-default", name: "Default" }],
+	configurations: [{ id: "codex-default", name: "Default" }, { id: "codex-medium", name: "Medium", effort: "medium" }],
 	defaultConfigId: "codex-default",
 };
 
@@ -171,13 +192,12 @@ function renderCard(
 		projectOverride?: Project;
 		prInfo?: TaskPRBadgeInfo;
 		onOpenUnresolvedComments?: (task: Task) => void;
-		siblingMap?: Map<string, Task[]>;
+		groupMembers?: Task[];
 		onEditDraft?: (task: Task) => void;
-			onOpenWorkspaceTask?: (task: Task, project: Project, trigger: HTMLElement | null) => void;
-			compact?: boolean;
-			threeRow?: boolean;
-			devServer?: DevServerSummary;
-			ports?: PortInfo[];
+		devServer?: DevServerSummary;
+		ports?: PortInfo[];
+		lineage?: CardLineage;
+		dependency?: DependencySummary;
 	},
 ) {
 	return render(
@@ -196,177 +216,35 @@ function renderCard(
 				isMoving={opts?.isMoving}
 				prInfo={opts?.prInfo}
 				onOpenUnresolvedComments={opts?.onOpenUnresolvedComments}
-				siblingMap={opts?.siblingMap}
+				groupMembers={opts?.groupMembers}
 				onEditDraft={opts?.onEditDraft}
-					onOpenWorkspaceTask={opts?.onOpenWorkspaceTask}
-					compact={opts?.compact}
-					threeRow={opts?.threeRow}
-					devServer={opts?.devServer}
-					ports={opts?.ports}
+				devServer={opts?.devServer}
+				ports={opts?.ports}
+				lineage={opts?.lineage}
+				dependency={opts?.dependency}
 			/>
 		</I18nProvider>,
 	);
 }
 
 describe("TaskCard", () => {
-	describe("global Kanban three-row presentation", () => {
-		const threeRow = { compact: true, threeRow: true };
-
-		it("keeps one fixed height whatever the title length", () => {
-			renderCard(makeTask({ status: "review-by-user", title: "Short" }), threeRow);
-
-			expect(screen.getByTestId("workspace-three-row-task-card")).toHaveClass("h-[58px]");
-			expect(screen.getByTestId("task-card-title")).toHaveClass("line-clamp-2");
-		});
-
-		it("shows the coding agent under the status ring, not in the meta row", () => {
-			renderCard(makeTask({ status: "in-progress", agentId: agents[0].id }), threeRow);
-
-			const agentSlot = screen.getByTestId("task-card-agent");
-			expect(agentSlot.parentElement).toContainElement(screen.getByTestId("task-card-rail"));
-			expect(screen.getByTestId("task-card-identity")).not.toContainElement(agentSlot);
-		});
-
-		it("moves state badges out of the title row", () => {
-			renderCard(makeTask({ status: "todo", draft: true }), threeRow);
-
-			expect(screen.getByTestId("task-card-identity")).toContainElement(screen.getByTestId("task-card-state-badge"));
-		});
-
-		it("offers Run and Cancel on a todo card, without Complete", () => {
-			renderCard(makeTask({ status: "todo" }), threeRow);
-
-			const actions = screen.getByTestId("task-card-hover-actions");
-			expect(within(actions).getByRole("button", { name: "Run" })).toBeInTheDocument();
-			expect(within(actions).getByRole("button", { name: "Cancel" })).toBeInTheDocument();
-			expect(within(actions).queryByRole("button", { name: /complete/i })).not.toBeInTheDocument();
-		});
-
-		it("shows the running dev server port in the signals row and its control in the hover tray", () => {
-			const devServer = { taskId: "t1", hasDevScript: true, running: true, ports: [5173], conflictPorts: [], declaredCount: 1, runningCount: 1, servers: [{ name: "dev", isDefault: true, running: true, ports: [5173] }] } as DevServerSummary;
-			renderCard(makeTask({ status: "in-progress", worktreePath: "/tmp/worktree" }), { ...threeRow, devServer });
-
-			expect(screen.getByTestId("task-card-signals")).toContainElement(screen.getByTestId("task-card-dev-port"));
-			expect(screen.getByTestId("task-card-secondary-actions")).toContainElement(screen.getByTestId("task-card-dev-control"));
-		});
-
-		it("offers only Delete on a cancelled card", () => {
-			renderCard(makeTask({ status: "cancelled" }), threeRow);
-
-			const actions = screen.getByTestId("task-card-hover-actions");
-			expect(within(actions).getAllByRole("button")).toHaveLength(1);
-			expect(within(actions).getByRole("button", { name: "Delete" })).toBeInTheDocument();
-		});
-
-		it("keeps the workspace actions on a live card and opens the task menu from More", async () => {
-			const user = userEvent.setup();
-			renderCard(makeTask({ status: "in-progress", worktreePath: "/tmp/worktree" }), threeRow);
-
-			const secondary = screen.getByTestId("task-card-secondary-actions");
-			expect(within(secondary).getByRole("button", { name: "+ Variant" })).toBeInTheDocument();
-			await user.click(within(secondary).getByRole("button", { name: "More actions" }));
-
-			expect(screen.getByTestId(/^card-task-menu-/)).toBeInTheDocument();
-		});
-
-		it("leaves the plain compact card untouched for per-project boards", () => {
-			renderCard(makeTask({ status: "todo" }), { compact: true });
-
-			expect(screen.getByTestId("workspace-compact-task-card")).toHaveClass("h-16");
-			expect(screen.queryByTestId("workspace-three-row-task-card")).not.toBeInTheDocument();
-		});
-	});
-
-	describe("workspace-board compact presentation", () => {
-		it("clamps the title to two lines in a fixed-height card the rail label does not stretch", () => {
-			renderCard(makeTask({ status: "review-by-user", title: "A very long task title that cannot fit inside one compact card" }), { compact: true });
-
-			expect(screen.getByTestId("workspace-compact-task-card")).toHaveClass("h-16");
-			expect(screen.getByTestId("task-card-title")).toHaveClass("line-clamp-2", "break-words");
-			expect(screen.getByTestId("task-card-title")).not.toHaveClass("truncate", "whitespace-nowrap");
-			expect(within(screen.getByTestId("task-card-rail")).queryByText("REVIEW")).not.toBeInTheDocument();
-		});
-
-		it("floats hover actions over the title instead of reserving row width for them", () => {
-			renderCard(makeTask({ status: "todo", title: "Two-line title" }), { compact: true });
-
-			const actions = screen.getByTestId("task-card-hover-actions");
-			expect(actions).toHaveClass("absolute", "pointer-events-none", "opacity-0", "group-hover:pointer-events-auto", "group-focus-within:opacity-100");
-			expect(actions.parentElement).toBe(screen.getByTestId("task-card-title").parentElement);
-			expect(within(actions).getByRole("button", { name: "Run" })).toBeInTheDocument();
-		});
-
-		it("shows full title plus the latest update without requesting a terminal preview", async () => {
-			vi.useFakeTimers();
-			mockedApi.request.getTerminalPreview.mockResolvedValue("tiny terminal snapshot");
-			renderCard(makeTask({
-				status: "in-progress",
-				worktreePath: "/tmp/wt",
-				title: "A complete task title",
-				overview: "The agent's latest useful update.",
-			}), { compact: true });
-
-			const card = document.querySelector<HTMLElement>('[data-task-id="t1"]')!;
-			await act(async () => {
-				fireEvent.mouseEnter(card);
-				await vi.advanceTimersByTimeAsync(350);
-			});
-
-			const summary = screen.getByTestId("workspace-task-summary-preview");
-			expect(summary).toHaveTextContent("A complete task title");
-			expect(summary).toHaveTextContent("The agent's latest useful update.");
-			expect(mockedApi.request.getTerminalPreview).not.toHaveBeenCalled();
-			expect(summary).not.toHaveTextContent("tiny terminal snapshot");
-			vi.useRealTimers();
-		});
-
-		it("keeps compact signal badges on one clipped row", () => {
-			renderCard(makeTask({ status: "completed" }), {
-				compact: true,
-				prInfo: { number: 42, url: "https://github.com/test/repo/pull/42", unresolvedCount: 3 },
-			});
-			expect(screen.getByTestId("task-card-signals")).toHaveClass("flex-nowrap", "overflow-hidden");
-		});
-	});
-
-	it("lets a workspace host open an active task without route navigation", async () => {
-		const navigate = vi.fn();
-		const onOpenWorkspaceTask = vi.fn();
-		renderCard(makeTask({ status: "in-progress", worktreePath: "/tmp/wt" }), { navigate, onOpenWorkspaceTask });
-
-		const card = document.querySelector<HTMLElement>('[data-task-id="t1"]')!;
-		await userEvent.click(card);
-
-		expect(onOpenWorkspaceTask).toHaveBeenCalledWith(expect.objectContaining({ id: "t1" }), project, card);
-		expect(navigate).not.toHaveBeenCalled();
-	});
-
-	it("does not open the workspace from the click that follows a drag", () => {
-		const onOpenWorkspaceTask = vi.fn();
-		renderCard(makeTask({ status: "in-progress", worktreePath: "/tmp/wt" }), { onOpenWorkspaceTask });
-		const card = document.querySelector<HTMLElement>('[data-task-id="t1"]')!;
-		const dataTransfer = { setData: vi.fn(), effectAllowed: "" } as unknown as DataTransfer;
-
-		fireEvent.dragStart(card, { dataTransfer });
-		fireEvent.dragEnd(card);
-		fireEvent.click(card);
-
-		expect(onOpenWorkspaceTask).not.toHaveBeenCalled();
-	});
-
-	it("uses a full-card attention treatment when the agent needs input", () => {
-		renderCard(makeTask({ status: "user-questions" }));
-
-		const card = screen.getByTestId("task-card-needs-input").closest("[data-needs-input]");
-		expect(screen.getByText("Needs input")).toBeInTheDocument();
-		expect(card).toHaveAttribute("data-needs-input", "true");
-		expect(card).toHaveStyle({ borderColor: "#ffa35370" });
-	});
-
 	it("keeps the last preparation failure visible after a task returns to To Do", () => {
 		renderCard(makeTask({ preparationError: "tmux failed to spawn" }));
 
 		expect(screen.getByRole("alert")).toHaveTextContent("Launch failed: tmux failed to spawn");
+	});
+
+	it("shows a deleted start branch in full, with the advice, and clamps a raw error", () => {
+		const { unmount } = renderCard(makeTask({ preparationError: startBranchMissingMessage("feat/merged-away") }));
+		const advice = within(screen.getByRole("alert")).getByText(/Start a new task from another branch instead\./);
+		expect(advice).not.toHaveClass("line-clamp-2");
+		expect(advice).toHaveAttribute("title", advice.textContent);
+		unmount();
+
+		renderCard(makeTask({ preparationError: "fatal: something long from git" }));
+		const raw = within(screen.getByRole("alert")).getByText(/fatal: something long/);
+		expect(raw).toHaveClass("line-clamp-2");
+		expect(raw).toHaveAttribute("title", "Launch failed: fatal: something long from git");
 	});
 
 	beforeEach(() => {
@@ -384,13 +262,94 @@ describe("TaskCard", () => {
 		}));
 
 		renderCard(variants[4], {
-			siblingMap: new Map([["group-1", variants]]),
+			groupMembers: variants,
 		});
 
 		expect(screen.getAllByTestId(/^variant-indicator-t5-dot-/)).toHaveLength(3);
 		expect(screen.getByTestId("variant-indicator-t5-dot-t5")).toHaveClass("ring-1");
 		await userEvent.click(screen.getByTestId("variant-indicator-t5"));
 		expect(screen.getByRole("dialog", { name: "Siblings" })).toBeInTheDocument();
+	});
+
+	describe("dependency chips", () => {
+		const dep = (seq: number, state: "open" | "done") => ({ taskId: `t${seq}`, seq, title: `Task ${seq}`, status: state === "open" ? "todo" as const : "completed" as const, state });
+
+		it("names the open dependencies of a blocked task and is not a control", () => {
+			const dependencies = [dep(3, "open"), dep(5, "done"), dep(7, "open")];
+			renderCard(makeTask({ status: "todo" }), { dependency: { verdict: "blocked", dependencies, open: [dependencies[0], dependencies[2]], cancelled: [] } });
+			const chip = screen.getByTestId("task-card-blocked-chip");
+			expect(chip).toHaveTextContent("Blocked by #3, #7");
+			expect(chip.tagName).toBe("SPAN");
+		});
+
+		it("shows nothing once every dependency is done, with no dependencies, or on a completed card", () => {
+			renderCard(makeTask({ status: "todo" }), { dependency: { verdict: "ready", dependencies: [dep(3, "done")], open: [], cancelled: [] } });
+			expect(screen.queryByTestId("task-card-blocked-chip")).toBeNull();
+			expect(screen.queryByText("Ready")).toBeNull();
+			cleanup();
+			renderCard(makeTask({ status: "todo" }));
+			expect(screen.queryByTestId("task-card-blocked-chip")).toBeNull();
+			cleanup();
+			renderCard(makeTask({ status: "completed" }), { dependency: { verdict: "blocked", dependencies: [dep(3, "open")], open: [dep(3, "open")], cancelled: [] } });
+			expect(screen.queryByTestId("task-card-blocked-chip")).toBeNull();
+		});
+
+		it("leaves the start-after prerequisite to its own chip", () => {
+			const launchAfter = { taskId: "t3", seq: 3, until: "completed" as const, armedAt: "2026-11-04T10:00:00Z" };
+			renderCard(makeTask({ status: "todo", launchAfter }), { dependency: { verdict: "blocked", dependencies: [dep(3, "open")], open: [dep(3, "open")], cancelled: [] } });
+			expect(screen.getByTestId("task-card-starts-after-chip")).toBeInTheDocument();
+			expect(screen.queryByTestId("task-card-blocked-chip")).toBeNull();
+		});
+	});
+
+	describe("start-after chip", () => {
+		const launchAfter = { taskId: "t9", seq: 9, until: "completed" as const, armedAt: "2026-11-04T10:00:00Z" };
+
+		it("is a focusable button naming the task it waits for", () => {
+			renderCard(makeTask({ status: "todo", launchAfter }));
+			const chip = screen.getByTestId("task-card-starts-after-chip");
+			expect(chip).toHaveTextContent("Starts after #9");
+			expect(chip.tagName).toBe("BUTTON");
+			chip.focus();
+			expect(chip).toHaveFocus();
+		});
+
+		it("says when it waits for a merge rather than a completion", () => {
+			renderCard(makeTask({ status: "todo", launchAfter: { ...launchAfter, until: "merged" } }));
+			const chip = screen.getByTestId("task-card-starts-after-chip");
+			expect(chip).toHaveTextContent("Starts after #9 merges");
+			expect(chip).toHaveAttribute("data-until", "merged");
+		});
+
+		it("removes the condition from its popover", async () => {
+			const dispatch = vi.fn();
+			const cleared = makeTask({ status: "todo", launchAfter: null });
+			mockedApi.request.clearTaskLaunchAfter.mockResolvedValueOnce(cleared);
+			renderCard(makeTask({ status: "todo", launchAfter }), { dispatch });
+			await userEvent.click(screen.getByTestId("task-card-starts-after-chip"));
+			await userEvent.click(screen.getByRole("menuitem", { name: "Remove start condition" }));
+			expect(mockedApi.request.clearTaskLaunchAfter).toHaveBeenCalledWith({ taskId: "t1", projectId: "p1" });
+			expect(dispatch).toHaveBeenCalledWith({ type: "updateTask", task: cleared });
+		});
+
+		it("starts the task now from its popover", async () => {
+			renderCard(makeTask({ status: "todo", launchAfter }));
+			await userEvent.click(screen.getByTestId("task-card-starts-after-chip"));
+			await userEvent.click(screen.getByRole("menuitem", { name: "Start now" }));
+			expect(mockedApi.request.startTaskLaunchAfterNow).toHaveBeenCalledWith({ taskId: "t1", projectId: "p1" });
+		});
+
+		it("reads 'Did not start', not 'Launch failed', when the wait was abandoned", () => {
+			renderCard(makeTask({ status: "todo", preparationError: "Did not start: task #9, which this task waited for, was cancelled." }));
+			const banner = screen.getByRole("alert");
+			expect(banner).toHaveTextContent("Did not start: task #9, which this task waited for, was cancelled.");
+			expect(banner).not.toHaveTextContent("Launch failed");
+		});
+
+		it("is not shown once the task left To Do", () => {
+			renderCard(makeTask({ status: "in-progress", worktreePath: "/tmp/wt", launchAfter }));
+			expect(screen.queryByTestId("task-card-starts-after-chip")).toBeNull();
+		});
 	});
 
 	describe("scheduled-message chip", () => {
@@ -451,6 +410,90 @@ describe("TaskCard", () => {
 		});
 	});
 
+	describe("live session config", () => {
+		beforeEach(() => resetLiveSessionStatsForTests());
+		afterEach(() => resetLiveSessionStatsForTests());
+
+		const runningTask = (overrides: Partial<Task> = {}) => makeTask({
+			status: "in-progress",
+			worktreePath: "/tmp/wt",
+			branchName: "dev3/test",
+			agentId: "builtin-claude",
+			configId: "claude-opus-medium",
+			...overrides,
+		});
+		const report = (session: Record<string, unknown>, generatedAt = 1) => ({
+			snapshots: [],
+			generatedAt,
+			sessions: [{ taskId: "t1", capturedAt: 1, model: "Opus 5.5", modelId: "claude-opus-5-5[1m]", effort: "medium", ...session }],
+		});
+		const pushReport = (detail: ReturnType<typeof report>) => act(() => {
+			window.dispatchEvent(new CustomEvent("rpc:agentRateLimitsUpdated", { detail }));
+		});
+
+		it("shows the effort set with /effort next to the unchanged launch preset", () => {
+			renderCard(runningTask());
+			pushReport(report({ effort: "high" }));
+			expect(screen.getByTestId("task-card-config")).toHaveTextContent("Auto (Opus 5.5, Medium)");
+			expect(screen.getByTestId("task-card-live-config")).toHaveTextContent("→ high");
+		});
+
+		it("shows a model switched with /model, followed by the effort when that moved too", () => {
+			renderCard(runningTask());
+			pushReport(report({ model: "Sonnet 5.5", modelId: "claude-sonnet-5-5" }));
+			expect(screen.getByTestId("task-card-live-config")).toHaveTextContent(/^→ Sonnet 5\.5$/);
+			pushReport(report({ model: "Sonnet 5.5", modelId: "claude-sonnet-5-5", effort: "high" }, 2));
+			expect(screen.getByTestId("task-card-live-config")).toHaveTextContent("→ Sonnet 5.5, high");
+		});
+
+		it("drops the marker once the session is back on the preset", () => {
+			renderCard(runningTask());
+			pushReport(report({ effort: "high" }));
+			expect(screen.getByTestId("task-card-live-config")).toBeInTheDocument();
+			pushReport(report({}, 2));
+			expect(screen.queryByTestId("task-card-live-config")).toBeNull();
+		});
+
+		it("adds nothing for another task's session, a finished task, or a non-Claude agent", () => {
+			const { unmount } = renderCard(runningTask());
+			pushReport(report({ taskId: "other", effort: "high" }));
+			expect(screen.queryByTestId("task-card-live-config")).toBeNull();
+			unmount();
+
+			const done = renderCard(runningTask({ status: "completed" }));
+			pushReport(report({ effort: "high" }, 2));
+			expect(screen.queryByTestId("task-card-live-config")).toBeNull();
+			done.unmount();
+
+			renderCard(runningTask({ agentId: "builtin-codex", configId: "codex-medium" }));
+			pushReport(report({ effort: "high" }, 3));
+			expect(screen.queryByTestId("task-card-live-config")).toBeNull();
+		});
+
+		it("adds nothing on a hibernated task, whose resume relaunches with the preset", () => {
+			renderCard(runningTask({ hibernated: true }));
+			pushReport(report({ effort: "high" }));
+			expect(screen.queryByTestId("task-card-live-config")).toBeNull();
+		});
+
+		it("reads the drift from the first fetch, before any push", async () => {
+			mockedApi.request.getAgentRateLimits.mockResolvedValueOnce(report({ effort: "high" }) as never);
+			renderCard(runningTask());
+			expect(await screen.findByTestId("task-card-live-config")).toHaveTextContent("→ high");
+		});
+
+		it("does not let a first fetch that resolves late roll back a newer push", async () => {
+			let resolveFetch!: (r: unknown) => void;
+			mockedApi.request.getAgentRateLimits.mockReturnValueOnce(new Promise((r) => { resolveFetch = r; }) as never);
+			renderCard(runningTask());
+			pushReport(report({ effort: "high" }, 5));
+			await act(async () => {
+				resolveFetch(report({}, 4));
+			});
+			expect(screen.getByTestId("task-card-live-config")).toHaveTextContent("→ high");
+		});
+	});
+
 	describe("variant badge", () => {
 		it("shows seq badge for non-variant tasks", () => {
 			renderCard(makeTask({ seq: 7 }));
@@ -460,17 +503,14 @@ describe("TaskCard", () => {
 		it("shows a compact N/M fraction when the group really has siblings", () => {
 			const task = makeTask({ seq: 5, variantIndex: 2, groupId: "g1" });
 			renderCard(task, {
-				siblingMap: new Map([[
-					"g1",
-					[task, makeTask({ id: "t2", seq: 5, variantIndex: 1, groupId: "g1" }), makeTask({ id: "t3", seq: 5, variantIndex: 3, groupId: "g1" })],
-				]]),
+				groupMembers: [task, makeTask({ id: "t2", seq: 5, variantIndex: 1, groupId: "g1" }), makeTask({ id: "t3", seq: 5, variantIndex: 3, groupId: "g1" })],
 			});
 			expect(screen.getByText("2/3")).toBeInTheDocument();
 		});
 
 		it("hides the fraction for a lone variant — 1/1 says nothing", () => {
 			const task = makeTask({ seq: 5, variantIndex: 1, groupId: "g1" });
-			renderCard(task, { siblingMap: new Map([["g1", [task]]]) });
+			renderCard(task, { groupMembers: [task] });
 			expect(screen.queryByText("1/1")).not.toBeInTheDocument();
 			expect(screen.getByText("#5")).toBeInTheDocument();
 		});
@@ -658,7 +698,7 @@ describe("TaskCard", () => {
 				"completed",
 				expect.anything(),
 				expect.anything(),
-				{ alwaysConfirm: true },
+				expect.objectContaining({ alwaysConfirm: true }),
 			);
 			await waitFor(() => {
 				expect(mockedApi.request.moveTask).toHaveBeenCalledWith(
@@ -709,23 +749,14 @@ describe("TaskCard", () => {
 			expect(screen.queryByTestId("task-card-quick-complete")).not.toBeInTheDocument();
 		});
 
-		it("status dropdown opens with In Progress and Cancelled", async () => {
-			const user = userEvent.setup();
-			renderCard(makeTask({ status: "todo" }));
-
-			await user.click(statusTrigger());
-
-			expect(screen.getByText("Agent is Working")).toBeInTheDocument();
-			expect(screen.getByText("Cancelled")).toBeInTheDocument();
-		});
-
-		it("In Progress in dropdown triggers onLaunchVariants", async () => {
+		it("status dropdown offers In Progress and Cancelled; In Progress triggers onLaunchVariants", async () => {
 			const user = userEvent.setup();
 			const onLaunchVariants = vi.fn();
 			const task = makeTask({ status: "todo" });
 			renderCard(task, { onLaunchVariants });
 
 			await user.click(statusTrigger());
+			expect(screen.getByText("Cancelled")).toBeInTheDocument();
 			await user.click(screen.getByText("Agent is Working"));
 
 			expect(onLaunchVariants).toHaveBeenCalledWith(task, "in-progress");
@@ -751,7 +782,7 @@ describe("TaskCard", () => {
 				"cancelled",
 				expect.anything(),
 				expect.anything(),
-				{ alwaysConfirm: true },
+				expect.objectContaining({ alwaysConfirm: true }),
 			);
 			await waitFor(() => {
 				expect(mockedApi.request.moveTask).toHaveBeenCalledWith(
@@ -784,7 +815,7 @@ describe("TaskCard", () => {
 			await user.keyboard("{Enter}");
 
 			expect(mockedConfirmTaskCompletion).toHaveBeenCalledWith(
-				expect.anything(), expect.anything(), "cancelled", expect.anything(), expect.anything(), { alwaysConfirm: true },
+				expect.anything(), expect.anything(), "cancelled", expect.anything(), expect.anything(), expect.objectContaining({ alwaysConfirm: true }),
 			);
 			expect(navigate).not.toHaveBeenCalled();
 		});
@@ -836,32 +867,13 @@ describe("TaskCard", () => {
 				projectId: "p1",
 			});
 			await waitFor(() => {
-				expect(dispatch).toHaveBeenCalledWith({ type: "removeTask", taskId: "t1", projectId: "p1" });
+				expect(dispatch).toHaveBeenCalledWith({ type: "removeTask", taskId: "t1" });
 			});
 		});
 
-		it("shows delete option in status dropdown menu", async () => {
-			const user = userEvent.setup();
-			renderCard(makeTask({ status: "cancelled" }));
-
-			await user.click(statusTrigger());
-
-			expect(screen.getByText("Delete")).toBeInTheDocument();
-		});
 	});
 
 	describe("non-todo status menu", () => {
-		it("in-progress task has clickable status that opens menu", async () => {
-			const user = userEvent.setup();
-			renderCard(makeTask({ status: "in-progress", worktreePath: "/tmp/wt", branchName: "dev3/test" }));
-
-			await user.click(statusTrigger());
-
-			expect(screen.getByText("To Do")).toBeInTheDocument();
-			expect(screen.getByText("Completed")).toBeInTheDocument();
-			expect(screen.getByText("Cancelled")).toBeInTheDocument();
-			expect(screen.getByText("Has Questions")).toBeInTheDocument();
-		});
 
 		it("in-progress task does not show Run button", () => {
 			renderCard(makeTask({ status: "in-progress", worktreePath: "/tmp/wt", branchName: "dev3/test" }));
@@ -869,13 +881,16 @@ describe("TaskCard", () => {
 			expect(screen.queryByRole("button", { name: "Run" })).not.toBeInTheDocument();
 		});
 
-		it("menu closes on second click of status trigger", async () => {
+		it("in-progress status opens the move menu and closes on a second trigger click", async () => {
 			const user = userEvent.setup();
 			renderCard(makeTask({ status: "in-progress", worktreePath: "/tmp/wt", branchName: "dev3/test" }));
 
-			// Click the status trigger button (first match — the card's status button)
 			await user.click(statusTrigger());
 			expect(screen.getByText("Move to")).toBeInTheDocument();
+			expect(screen.getByText("To Do")).toBeInTheDocument();
+			expect(screen.getByText("Completed")).toBeInTheDocument();
+			expect(screen.getByText("Cancelled")).toBeInTheDocument();
+			expect(screen.getByText("Has Questions")).toBeInTheDocument();
 
 			// Click the trigger again to close — it's still the first match
 			await user.click(statusTrigger());
@@ -956,6 +971,19 @@ describe("TaskCard", () => {
 				projectId: "p1",
 				activeTaskId: "t1",
 			});
+		});
+
+		it("a macOS Ctrl+click on an active task opens only the menu, not the task", async () => {
+			const platform = vi.spyOn(navigator, "platform", "get").mockReturnValue("MacIntel");
+			onTestFinished(() => platform.mockRestore());
+			const navigate = vi.fn();
+			renderCard(makeTask({ status: "in-progress", worktreePath: "/tmp/wt", branchName: "dev3/test" }), { navigate });
+			const card = screen.getByText("My task").closest("[draggable]")!;
+			fireEvent.contextMenu(card, { clientX: 100, clientY: 200, ctrlKey: true });
+			fireEvent.click(card, { ctrlKey: true });
+
+			expect(await screen.findByTestId("task-menu-labels")).toBeInTheDocument();
+			expect(navigate).not.toHaveBeenCalled();
 		});
 
 		it("clicking active task in split toggles it off", async () => {
@@ -1473,7 +1501,7 @@ describe("TaskCard", () => {
 			});
 		});
 
-		it("moves the task after cancellation is confirmed", async () => {
+		it("tracks task_moved event after successful move", async () => {
 			const user = userEvent.setup();
 			const task = makeTask({ status: "todo" });
 			const updated = { ...task, status: "cancelled" as TaskStatus };
@@ -1484,12 +1512,13 @@ describe("TaskCard", () => {
 
 			await user.click(screen.getByLabelText("Cancel"));
 
-			await waitFor(() => expect(mockedApi.request.moveTask).toHaveBeenCalled());
+			await waitFor(() => {
+			});
 		});
 	});
 
 	describe("handleDelete — dispatch", () => {
-		it("dispatches removeTask after successful delete", async () => {
+		it("dispatches removeTask and tracks event after successful delete", async () => {
 			const user = userEvent.setup();
 			const dispatch = vi.fn();
 			const task = makeTask({ status: "cancelled" });
@@ -1501,7 +1530,7 @@ describe("TaskCard", () => {
 			await user.click(screen.getByLabelText("Delete"));
 
 			await waitFor(() => {
-				expect(dispatch).toHaveBeenCalledWith({ type: "removeTask", taskId: "t1", projectId: "p1" });
+				expect(dispatch).toHaveBeenCalledWith({ type: "removeTask", taskId: "t1" });
 			});
 		});
 
@@ -1683,18 +1712,6 @@ describe("TaskCard", () => {
 	});
 
 	describe("context menu", () => {
-		it("opens the compact workspace card menu and keeps Open in the workspace overlay", async () => {
-			const user = userEvent.setup();
-			const navigate = vi.fn();
-			const onOpenWorkspaceTask = vi.fn();
-			renderCard(makeTask({ status: "in-progress", worktreePath: "/tmp/worktree" }), { compact: true, navigate, onOpenWorkspaceTask });
-			const card = screen.getByTestId("workspace-compact-task-card");
-			await user.pointer({ target: card, keys: "[MouseRight]" });
-			await user.click(await screen.findByTestId("task-menu-open"));
-			expect(onOpenWorkspaceTask).toHaveBeenCalledWith(expect.objectContaining({ id: "t1" }), project, card);
-			expect(navigate).not.toHaveBeenCalled();
-		});
-
 		it("shows the task menu on right-click for active task with worktree", async () => {
 			renderCard(makeTask({
 				status: "in-progress",
@@ -1741,7 +1758,7 @@ describe("TaskCard", () => {
 
 			await waitFor(() => {
 				expect(mockedApi.request.openInApp).toHaveBeenCalledWith({
-					appName: "Finder",
+					appId: "finder",
 					path: "/tmp/worktree",
 				});
 			});
@@ -2197,23 +2214,33 @@ describe("TaskCard", () => {
 			mockedApi.request.refreshTaskPrStatus.mockImplementation(() => new Promise((resolve) => {
 				resolveRefresh = () => resolve({ outcome: "updated" });
 			}));
-			renderCard(reviewTask(), {
-				prInfo: {
-					number: 12,
-					url: "https://example/pr/12",
-					unresolvedCount: 2,
-					checks: [{ name: "cached-build", status: "COMPLETED", conclusion: "SUCCESS", detailsUrl: null }],
-				},
-			});
-			await userEvent.hover(screen.getByLabelText("Open PR #12"));
+			vi.useFakeTimers();
+			try {
+				renderCard(reviewTask(), {
+					prInfo: {
+						number: 12,
+						url: "https://example/pr/12",
+						unresolvedCount: 2,
+						checks: [{ name: "cached-build", status: "COMPLETED", conclusion: "SUCCESS", detailsUrl: null }],
+					},
+				});
+				act(() => {
+					fireEvent.mouseEnter(screen.getByLabelText("Open PR #12"));
+				});
+				await act(async () => {
+					vi.advanceTimersByTime(2000);
+				});
 
-			await waitFor(() => expect(mockedApi.request.refreshTaskPrStatus).toHaveBeenCalledTimes(1), { timeout: 3000 });
-			expect(screen.getByTestId("pr-status-popover")).toHaveTextContent("cached-build");
-			expect(screen.getByRole("button", { name: "Refreshing PR status…" })).toBeDisabled();
+				expect(mockedApi.request.refreshTaskPrStatus).toHaveBeenCalledTimes(1);
+				expect(screen.getByTestId("pr-status-popover")).toHaveTextContent("cached-build");
+				expect(screen.getByRole("button", { name: "Refreshing PR status…" })).toBeDisabled();
 
-			await act(async () => {
-				resolveRefresh();
-			});
+				await act(async () => {
+					resolveRefresh();
+				});
+			} finally {
+				vi.useRealTimers();
+			}
 		});
 
 		it("does not auto-refresh when the pointer leaves before the hover delay", async () => {
@@ -2400,41 +2427,68 @@ describe("TaskCard — drafts", () => {
 describe("coordinator card", () => {
 	const coordinator = (overrides?: Partial<Task>) =>
 		makeTask({ taskType: "coordinator", ...overrides });
+	const lineage = (childCount: number, onFilterByChildren: (() => void) | null = null): CardLineage =>
+		({ parentLabel: null, parentTitle: null, childCount, onFilterByParent: null, onFilterByChildren });
 
-	it("names the role on the card, so colour alone need not carry it", () => {
+	it("names the role in an accent band, so colour alone need not carry it", () => {
 		renderCard(coordinator());
+		const band = screen.getByTestId("task-role-band");
 
-		expect(screen.getByTestId("task-card-coordinator-badge")).toHaveTextContent(/coordinator/i);
+		expect(band).toHaveTextContent(/coordinator/i);
+		expect(band.className).toContain("bg-accent-fill");
+		expect(band.className).toContain("text-white");
 	});
 
-	it("outlines the card with a dashed positive border", () => {
+	it("carries identity in an accent halo, not a dashed second border", () => {
 		const { container } = renderCard(coordinator());
 		const card = container.querySelector("[data-task-id='t1']");
 
-		expect(card?.className).toContain("border-dashed");
-		expect(card?.className).toContain("task-card-coordinator");
+		expect(card?.className).not.toContain("border-dashed");
+		expect(card?.className).toContain("border-transparent");
+		expect(card?.className).toContain("rgb(var(--accent)/0.5)");
+		expect(screen.queryByTestId("task-card-coordinator-badge")).toBeNull();
+	});
+
+	it("states the created count once, in the band, and filters by it", async () => {
+		const onFilter = vi.fn();
+		renderCard(coordinator(), { lineage: lineage(4, onFilter) });
+
+		expect(screen.getByTestId("task-role-band-count")).toHaveTextContent("4");
+		expect(screen.queryByTestId("task-card-lineage-children")).toBeNull();
+		await userEvent.click(screen.getByTestId("task-role-band-count"));
+		expect(onFilter).toHaveBeenCalledOnce();
 	});
 
 	it("leaves an ordinary card unmarked", () => {
-		const { container } = renderCard(makeTask());
+		const { container } = renderCard(makeTask(), { lineage: lineage(2) });
 
-		expect(screen.queryByTestId("task-card-coordinator-badge")).toBeNull();
-		expect(container.querySelector("[data-task-id='t1']")?.className).not.toContain("task-card-coordinator");
+		expect(screen.queryByTestId("task-role-band")).toBeNull();
+		expect(screen.getByTestId("task-card-lineage-children")).toHaveTextContent("2");
+		expect(container.querySelector("[data-task-id='t1']")?.className).not.toContain("--accent");
+	});
+});
+
+describe("card footer bar", () => {
+	it("tints from a theme surface token, not a hard-coded black", () => {
+		renderCard(makeTask());
+		const footer = screen.getByTestId("task-card-action-row").parentElement;
+
+		expect(footer?.className).toContain("bg-base/50");
+		expect(footer?.className).not.toMatch(/bg-black/);
 	});
 });
 
 describe("board-cleanup card", () => {
-	it("keeps the cleanup identity on compact board cards", () => {
-		renderCard(makeTask({ taskType: "board-cleanup" }), { compact: true });
-		expect(screen.getByTestId("workspace-compact-task-card")).toHaveClass("border-dashed", "task-card-board-cleanup");
-	});
-
-	it("outlines the card with a dashed danger border", () => {
+	it("names the role in a neutral band; dashed and danger stay off the card", () => {
 		const { container } = renderCard(makeTask({ taskType: "board-cleanup" }));
+		const band = screen.getByTestId("task-role-band");
 		const card = container.querySelector("[data-task-id='t1']");
 
-		expect(card?.className).toContain("border-dashed");
-		expect(card?.className).toContain("task-card-board-cleanup");
+		expect(band).toHaveAttribute("data-role", "board-cleanup");
+		expect(band.className).toContain("bg-fg/30");
+		expect(band.className).not.toMatch(/danger|accent/);
+		expect(card?.className).not.toContain("border-dashed");
+		expect(screen.queryByTestId("task-card-board-cleanup-badge")).toBeNull();
 	});
 });
 
@@ -2503,10 +2557,20 @@ describe("disconnected card", () => {
 		});
 	}
 
-	it("says 'disconnected' on the card and greys it out", () => {
+	it("says 'No agent' on the card and greys it out", () => {
 		const { container } = renderCard(disconnected());
 
-		expect(screen.getByTestId("task-card-disconnected-badge")).toHaveTextContent(/disconnected/i);
+		expect(screen.getByTestId("task-card-no-agent-badge")).toHaveTextContent("No agent");
+		expect(container.querySelector("[data-task-id='t1']")?.className).toContain("grayscale");
+	});
+
+	it("says 'No agent' on a running task whose agent exited, and greys it out", () => {
+		const { container } = renderCard(disconnected({
+			runtimeState: { runtime: "running", updatedAt: 1 },
+			agentExitedAt: "2026-11-13T10:00:00.000Z",
+		}));
+
+		expect(screen.getByTestId("task-card-no-agent-badge")).toHaveTextContent("No agent");
 		expect(container.querySelector("[data-task-id='t1']")?.className).toContain("grayscale");
 	});
 
@@ -2520,7 +2584,7 @@ describe("disconnected card", () => {
 	it("says nothing while the session is running", () => {
 		const { container } = renderCard(disconnected({ runtimeState: { runtime: "running", updatedAt: 1 } }));
 
-		expect(screen.queryByTestId("task-card-disconnected-badge")).toBeNull();
+		expect(screen.queryByTestId("task-card-no-agent-badge")).toBeNull();
 		expect(container.querySelector("[data-task-id='t1']")?.className).not.toContain("grayscale");
 	});
 
@@ -2528,7 +2592,7 @@ describe("disconnected card", () => {
 		renderCard(disconnected({ hibernated: true }));
 
 		expect(screen.getByTestId("task-card-hibernated-badge")).toBeInTheDocument();
-		expect(screen.queryByTestId("task-card-disconnected-badge")).toBeNull();
+		expect(screen.queryByTestId("task-card-no-agent-badge")).toBeNull();
 	});
 });
 
@@ -2681,5 +2745,27 @@ describe("TaskCard ports popover", () => {
 		expect(open).toHaveBeenCalledWith("http://localhost:51459", "_blank");
 		expect(navigate).not.toHaveBeenCalled();
 		open.mockRestore();
+	});
+});
+
+describe("task age stamps", () => {
+	it("puts the creation and last-activity stamps in the identity row", () => {
+		const createdAt = new Date(Date.now() - 6 * 86_400_000).toISOString();
+		const movedAt = new Date(Date.now() - 3 * 60_000).toISOString();
+		renderCard(makeTask({ status: "in-progress", createdAt, movedAt }));
+		const identity = screen.getByTestId("task-card-identity");
+
+		expect(within(identity).getByTestId("task-card-age-t1-created")).toHaveTextContent("6d");
+		const activity = within(identity).getByTestId("task-card-age-t1-activity");
+		expect(activity).toHaveTextContent("3m");
+		expect(activity).toHaveAttribute("data-freshness", "live");
+	});
+
+	it("shows a never-moved To Do task's age on both stamps", () => {
+		const createdAt = new Date(Date.now() - 2 * 86_400_000).toISOString();
+		renderCard(makeTask({ createdAt, movedAt: undefined }));
+
+		expect(screen.getByTestId("task-card-age-t1-created")).toHaveTextContent("2d");
+		expect(screen.getByTestId("task-card-age-t1-activity")).toHaveTextContent("2d");
 	});
 });

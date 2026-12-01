@@ -4,7 +4,7 @@ import type { TaskStatus } from "../shared/types";
 /**
  * Single source of truth for every inline-help topic (bible §5.4).
  *
- * Like `keymap.ts` and `tips.ts`, this registry declares help content as data:
+ * Like `keymap.ts` and `tips/builtins.ts`, this registry declares help content as data:
  * the same topics feed the section-level `HelpSpot` (i) buttons, the
  * screen-wide help-mode overlay (`HelpOverlay`), and any future docs surface.
  * Help copy is NEVER hardcoded in components — components reference a topic id
@@ -107,6 +107,8 @@ export const HELP_TOPICS: HelpTopic[] = [
 	{ id: "inspector.runtime-bar", titleKey: "help.inspector.runtimeBar.title", bodyKey: "help.inspector.runtimeBar.body" },
 	{ id: "inspector.metadata", titleKey: "help.inspector.metadata.title", bodyKey: "help.inspector.metadata.body" },
 	{ id: "inspector.notes", titleKey: "help.inspector.notes.title", bodyKey: "help.inspector.notes.body" },
+	// Conditional: present only while a completion offer waits on the task, so not a REQUIRED_HELP_SURFACES entry.
+	{ id: "task.completion-strip", titleKey: "help.task.completionStrip.title", bodyKey: "help.task.completionStrip.body" },
 
 	// ── Diff viewer ──
 	{ id: "diff.modes", titleKey: "help.diff.modes.title", bodyKey: "help.diff.modes.body" },

@@ -9,26 +9,41 @@
  * Extensible for Gemini, Cursor, etc.
  */
 
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { excludeTaskAgyConfig, excludeTaskClaudeSettings, excludeTaskCodexHooks, isGitIndexed } from "./claude-config-git";
 import type { AgentFamily, PermissionMode, TaskStatus } from "../shared/types";
 import { createLogger } from "./logger";
 import { getAgentAdapter } from "../shared/agent-adapters/registry";
-import { writeAntigravityHooks, writeClaudeHooks, writeCodexHooks, writeCopilotHooks } from "../shared/agent-hooks";
+import {
+	isDev3OwnedFolder,
+	refreshClaudePreToolHooks,
+	writeClaudeFlagSettings,
+	agyHookDialect,
+	writeAgyHooks,
+	writeClaudeHooks,
+	writeCodexHooks,
+	writeCopilotHooks,
+} from "../shared/agent-hooks";
+import { resolveAccountHome } from "../shared/user-home";
+import { symlinkOnWritePath } from "../shared/symlink-write-guard";
+import { buildAgySkillContent } from "./agent-skills";
 import { quoteIfUnsafe } from "../shared/agent-adapters/shell";
 import { writeOmpStatusExtension } from "../shared/omp-status-extension";
 import { writePiStatusExtension } from "../shared/pi-status-extension";
 import { resolveCopilotHome } from "./copilot-config";
 import { writeCursorUsageHooks } from "./cursor-usage-hooks";
 import { CODEX_HOOK_TRUST_BYPASS_FLAG, detectCodexHookTrustBypass, resetCodexHelpProbe } from "./codex-config";
-import { join } from "node:path";
-import { resolveHookCliPath } from "../shared/dev3-cli-path";
 
 export {
+	buildAgyHooks,
 	buildClaudeHooks,
 	buildCodexHooks,
 	buildCopilotHooks,
+	mergeAgyHooks,
 	mergeClaudeHooks,
 	mergeCodexHooks,
-	writeAntigravityHooks,
+	writeAgyHooks,
 	writeClaudeHooks,
 	writeCodexHooks,
 	writeCopilotHooks,
@@ -50,13 +65,27 @@ export function __resetCodexHookTrustBypassCache(): void {
 }
 
 /**
+ * What a launch command needs after hook setup: `flag` is spliced in after the
+ * binary; `claudeSettingsFile` replaces the `--settings` file the command already
+ * passes. Null when the command stays as it is.
+ */
+export interface AgentHookLaunch {
+	flag?: string;
+	claudeSettingsFile?: string;
+}
+
+/**
  * Set up agent-native hooks in the worktree, driven by the agent adapter's
  * declarative hooksSpec (decision 124). The adapter decides *which* hooks (data);
- * this executor performs the I/O. Returns an extra launch flag to splice into the
- * command, or null when there is nothing to add.
+ * this executor performs the I/O.
+ *
+ * In a folder dev3 does not own (a project with its git workflow off), Claude's
+ * hooks travel in a `--settings` file built from `options.claudeSettingsFile`,
+ * the managed file the command passes, so nothing is written into the folder.
+ * Codex's hooks already come from `config.toml`, so its folder file is skipped.
  *
  * `options.family` is which CLI this command actually is, which beats the
- * command-name guess — without it a wrapper script silently got no hooks.
+ * command-name guess - without it a wrapper script silently got no hooks.
  */
 export async function setupAgentHooks(
 	worktreePath: string,
@@ -65,8 +94,9 @@ export async function setupAgentHooks(
 		stopTarget?: TaskStatus;
 		permissionMode?: PermissionMode;
 		family?: AgentFamily;
+		claudeSettingsFile?: string;
 	},
-): Promise<string | null> {
+): Promise<AgentHookLaunch | null> {
 	const spec = getAgentAdapter(baseCommand, options?.family).hooksSpec(options);
 	if (!spec) {
 		// The one silent failure class worth a log line: no hooks means the task
@@ -80,10 +110,19 @@ export async function setupAgentHooks(
 	}
 
 	if (spec.kind === "claude") {
+		if (options?.claudeSettingsFile && !isDev3OwnedFolder(worktreePath)) {
+			const claudeSettingsFile = writeClaudeFlagSettings(options.claudeSettingsFile, {
+				stopTarget: spec.stopTarget,
+				permissionMode: spec.permissionMode,
+			});
+			log.info("Claude hooks passed with --settings; nothing written to the folder", { worktreePath, claudeSettingsFile });
+			return { claudeSettingsFile };
+		}
 		const { skippedSymlink } = writeClaudeHooks(worktreePath, {
 			stopTarget: spec.stopTarget,
 			permissionMode: spec.permissionMode,
 		});
+		excludeTaskClaudeSettings(worktreePath);
 		if (skippedSymlink) {
 			// The board stops following this task, so say why.
 			log.warn("Claude hooks not written: settings path is a symlink", { worktreePath, symlink: skippedSymlink });
@@ -97,6 +136,8 @@ export async function setupAgentHooks(
 	}
 
 	if (spec.kind === "cursor") {
+		const inherited = refreshClaudePreToolHooks(worktreePath);
+		if (inherited.skippedSymlink) log.warn("Inherited Claude pre-tool hook not refreshed: settings path crosses a symlink", { worktreePath, symlink: inherited.skippedSymlink });
 		try {
 			const result = await writeCursorUsageHooks(undefined, undefined, { create: true });
 			if (result.status === "skipped") log.warn("Cursor usage hooks not installed", { ...result });
@@ -127,21 +168,7 @@ export async function setupAgentHooks(
 		// which launches without the flag and logs it.
 		const path = writeOmpStatusExtension();
 		log.info("omp status extension active", { worktreePath, path });
-		return `--hook ${quoteIfUnsafe(path)}`;
-	}
-	if (spec.kind === "antigravity") {
-		const cliPath = resolveHookCliPath({
-			sourceCliPath: join(import.meta.dir, "..", "cli", process.platform === "win32" ? "dev3.exe" : "dev3"),
-		});
-		try {
-			writeAntigravityHooks(worktreePath, { cliPath });
-			log.info("Antigravity lifecycle hooks installed", { worktreePath });
-		} catch (err) {
-			// Malformed hand-edited hooks.json must not block the launch — same
-			// non-fatal posture as every trust routine below.
-			log.warn("Failed to install Antigravity hooks (non-fatal)", { worktreePath, error: String(err) });
-		}
-		return Promise.resolve(null);
+		return { flag: `--hook ${quoteIfUnsafe(path)}` };
 	}
 	if (spec.kind === "pi") {
 		// Same shape as omp's, under pi's own flag: an explicit `--extension` path
@@ -150,11 +177,19 @@ export async function setupAgentHooks(
 		// without the flag and logs it.
 		const path = writePiStatusExtension();
 		log.info("pi status extension active", { worktreePath, path });
-		return `--extension ${quoteIfUnsafe(path)}`;
+		return { flag: `--extension ${quoteIfUnsafe(path)}` };
 	}
 
-	// spec.kind === "codex"
-	const codexSymlink = writeCodexHooks(worktreePath);
+	if (spec.kind === "agy") {
+		setupAgyWorktreeConfig(worktreePath);
+		return null;
+	}
+
+	// spec.kind === "codex". The live hooks come from config.toml; in a folder dev3
+	// does not own this file would only outlive the task as unguarded project hooks.
+	const dev3Owned = isDev3OwnedFolder(worktreePath);
+	const codexSymlink = dev3Owned ? writeCodexHooks(worktreePath) : null;
+	if (dev3Owned && !codexSymlink) excludeTaskCodexHooks(worktreePath);
 	if (codexSymlink) {
 		// No trust bypass either: whatever hooks sit behind the link are not dev3's.
 		log.warn("Codex hooks not written: hooks path is a symlink", { worktreePath, symlink: codexSymlink });
@@ -168,5 +203,48 @@ export async function setupAgentHooks(
 		return null;
 	}
 	log.info("Codex hook files prepared; a fresh Codex process is required to load changes", { worktreePath });
-	return CODEX_HOOK_TRUST_BYPASS_FLAG;
+	return { flag: CODEX_HOOK_TRUST_BYPASS_FLAG };
+}
+
+/** Write the dev3 skill into the worktree's `.agents/skills/dev3/`. Returns the symlink that blocked it, or null. */
+function writeAgySkill(worktreePath: string): string | null {
+	const skillFile = join(worktreePath, ".agents", "skills", "dev3", "SKILL.md");
+	const skippedSymlink = symlinkOnWritePath(worktreePath, skillFile);
+	if (skippedSymlink) return skippedSymlink;
+	const content = buildAgySkillContent();
+	if (existsSync(skillFile) && readFileSync(skillFile, "utf-8") === content) return null;
+	mkdirSync(join(worktreePath, ".agents", "skills", "dev3"), { recursive: true });
+	writeFileSync(skillFile, content, "utf-8");
+	return null;
+}
+
+/**
+ * agy reads hooks and skills from `<worktree>/.agents/`, which is the one source a
+ * launch under an overridden HOME still sees. In a folder dev3 does not own the
+ * files would outlive the task as project config, so nothing is written there.
+ */
+function setupAgyWorktreeConfig(worktreePath: string): void {
+	if (!isDev3OwnedFolder(worktreePath)) {
+		log.warn("agy hooks and skill not written: the folder is not owned by dev3", { worktreePath });
+		return;
+	}
+	// A file the repo tracks is the team's: merging into it would show up as a change to commit.
+	// Judged by the index, so a tracked file the user deleted is not brought back either.
+	const hooksTracked = isGitIndexed(join(worktreePath, ".agents", "hooks.json"));
+	const skillTracked = isGitIndexed(join(worktreePath, ".agents", "skills", "dev3", "SKILL.md"));
+	if (hooksTracked) log.warn("agy hooks not written: .agents/hooks.json is tracked by git, so this task gets no agy status hooks", { worktreePath });
+	if (skillTracked) log.warn("agy skill not written: .agents/skills/dev3/SKILL.md is tracked by git", { worktreePath });
+	const hooks = hooksTracked
+		? { skippedSymlink: null, skippedUnreadable: false }
+		: writeAgyHooks(worktreePath, { dialect: agyHookDialect(resolveAccountHome()) });
+	if (hooks.skippedSymlink) log.warn("agy hooks not written: hooks path is a symlink", { worktreePath, symlink: hooks.skippedSymlink });
+	if (hooks.skippedUnreadable) log.warn("agy hooks not written: .agents/hooks.json is not a JSON object", { worktreePath });
+	const skillSymlink = skillTracked ? null : writeAgySkill(worktreePath);
+	if (skillSymlink) log.warn("agy skill not written: skill path is a symlink", { worktreePath, symlink: skillSymlink });
+	const written = {
+		hooks: !hooksTracked && !hooks.skippedSymlink && !hooks.skippedUnreadable,
+		skill: !skillTracked && !skillSymlink,
+	};
+	if (written.hooks || written.skill) excludeTaskAgyConfig(worktreePath, written);
+	if (written.hooks) log.info("agy hooks and skill installed", { worktreePath });
 }

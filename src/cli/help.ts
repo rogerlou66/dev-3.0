@@ -9,6 +9,9 @@
 
 import { AGENT_MESSAGE_SPILL_THRESHOLD_BYTES, MAX_SCHEDULED_MESSAGE_LENGTH, MAX_SHARED_MEDIA_BYTES, formatMediaCap } from "../shared/types";
 import { MAX_MESSAGE_SUBJECT_LENGTH, MESSAGE_SUBJECT_WORD_GUIDANCE } from "../shared/agent-message-subject";
+import type { CliCommandSpec } from "../shared/codex-exec-policy";
+import { PANE_RUN_VERB } from "../bun/pane-run-store";
+import { DEV_SERVER_LOG_SINK_VERB } from "../shared/dev-server-log";
 import { CLI_EXIT_CODE_HIBERNATE_DECLINED, CLI_EXIT_CODE_HIBERNATE_NOTHING_TO_FREE, CLI_EXIT_CODE_LAUNCH_DECLINED, CLI_EXIT_CODE_PANE_NO_ROOM, CLI_EXIT_CODE_RESUME_ALREADY_RUNNING, CLI_EXIT_CODE_RESUME_UNAVAILABLE, CLI_EXIT_CODE_TASK_NOT_HIBERNATED } from "../shared/cli-exit-codes";
 
 /** One subcommand of a command group (e.g. `task create`). */
@@ -41,7 +44,8 @@ const GLOBAL_OPTIONS = [
 	"--project <id>            Override project auto-detection",
 	"--task <id> / --task-id   Override the target task (else auto-detected from the worktree);",
 	"                          accepts a full id, an id prefix (≥8 chars), or seq:<N> (the stable",
-	"                          per-project number printed by `task create` and shown on cards)",
+	"                          per-project number printed by `task create` and shown on cards);",
+	"                          seq:<project>/<N> names a task on another board",
 	"--instance <sel>          Which running dev3 instance to talk to: self | primary | task:<id> |",
 	"                          seq:<N>. Several instances share ~/.dev3.0 (the installed app plus a",
 	"                          dev build a task's devScript booted); discovery prefers the installed",
@@ -91,8 +95,21 @@ const COMMANDS: CommandHelp[] = [
 				details: ["Use these exact IDs with agent spawn; --json adds each preset's model and effort."],
 			},
 			{
+				name: "aws-profiles",
+				usage: "dev3 agent aws-profiles list [--agent <id>] [--json] | dev3 agent aws-profiles set --agent <id> (--profile <name>=<AWS_PROFILE>[,<AWS_REGION>]... | --clear) [--default <name> | --no-default] [--json]",
+				summary: "List or replace the AWS profiles a Bedrock agent offers in the launch dialog.",
+				details: [
+					"list            Every agent on an Amazon Bedrock backend, or just --agent; * marks the default.",
+					"set             Replaces the whole list; repeat --profile once per entry, or pass --clear.",
+					"--profile       <name>=<AWS_PROFILE>[,<AWS_REGION>], e.g. dev=my-bedrock-profile,us-west-2.",
+					"--default       Entry a launch uses when nobody picks one; omitted keeps the current default if still listed.",
+					"--no-default    Drop the default: an unpicked launch uses None (the project env decides).",
+					"The picked entry sets AWS_PROFILE/AWS_REGION over the project env and the preset envVars.",
+				],
+			},
+			{
 				name: "spawn",
-				usage: "dev3 agent spawn [--task <id>] [--project <id>] [--agent <id>] [--config <id>] [--prompt <text>|-] [--handoff] [--json]",
+				usage: "dev3 agent spawn [--task <id>] [--project <id>] [--agent <id>] [--config <id>] [--prompt <text>|-] [--handoff] [--reason <text>] [--json]",
 				summary: "Add one agent pane to a running task, sharing its existing worktree.",
 				details: [
 					"--task <id>     Target task, or the current worktree's task. Supports seq:<N>.",
@@ -103,6 +120,7 @@ const COMMANDS: CommandHelp[] = [
 					"--prompt <text> Initial instructions; - reads stdin, @file reads a file.",
 					"--handoff       Also retell the target task's latest conversation.",
 					"--json          Print pane ID, backend, agent/config IDs and handoff result.",
+					"--reason <text> Why you ask, shown in the approval dialog (plain text, max 500 chars).",
 					"From a task worktree, asks the user to approve and pick the agent in the app.",
 					"The configured launch auto-approval policy applies; decline exits 10.",
 					"Outside a task worktree, runs directly as a user-initiated launch.",
@@ -112,7 +130,7 @@ const COMMANDS: CommandHelp[] = [
 			},
 			{
 				name: "resume",
-				usage: "dev3 agent resume [--task <id>] [--project <id>] [--allow-agent-latest] [--as-sender <id>] [--json]",
+				usage: "dev3 agent resume [--task <id>] [--project <id>] [--allow-agent-latest] [--account <id|system>] [--as-sender <id>] [--reason <text>] [--json]",
 				summary: "Resume a task's saved agent session when its terminal is gone — the app's Resume Session.",
 				details: [
 					"Same path as the Resume Session button: same worktree, branch, files and conversations,",
@@ -126,7 +144,11 @@ const COMMANDS: CommandHelp[] = [
 					"A hibernated task is woken, same as Wake & resume.",
 					`--allow-agent-latest  Resume a pane with no saved conversation id anyway: its harness picks`,
 					`                      its own latest and may start a new conversation. Otherwise exits ${CLI_EXIT_CODE_RESUME_UNAVAILABLE}.`,
+					"--account <id|system> Resume every Claude pane on this account (system = ~/.claude) instead of",
+					"                      its saved one; Codex panes keep theirs. The approval dialog preselects it.",
+					`                      An account that cannot see the conversation exits ${CLI_EXIT_CODE_RESUME_UNAVAILABLE}; nothing launches.`,
 					"--as-sender <id>      From OUTSIDE dev3: ask as a registered external sender; the user approves it in the app.",
+					"--reason <text>       Why you ask, shown in the approval dialog (plain text, max 500 chars).",
 					"--json          Print the outcome: backend, tmux session, and per pane its ids and status.",
 					`Already running exits ${CLI_EXIT_CODE_RESUME_ALREADY_RUNNING} and touches nothing; nothing to resume exits ${CLI_EXIT_CODE_RESUME_UNAVAILABLE}.`,
 					`From another task's worktree, asks the user to approve in the app; decline exits ${CLI_EXIT_CODE_LAUNCH_DECLINED}.`,
@@ -165,10 +187,12 @@ const COMMANDS: CommandHelp[] = [
 			},
 			{
 				name: "create",
-				usage: 'dev3 task create --title "..." [--description "..." | --description -] [--pr <n> | --branch <ref>] [--type coordinator|pr-review|board-cleanup|standard] [--epic <name|id> | --no-epic] | dev3 task create --scratch --run [--agent <id> [--config <id>]]',
+				usage: 'dev3 task create --title "..." [--description "..." | --description -] [--pr <n> | --branch <ref>] [--worktree] [--self-completion on] [--type coordinator|pr-review|board-cleanup|standard] [--epic <name|id> | --no-epic] [--depends-on <id>[,<id>...]] [--start-after <id> [--until completed|merged] [--agent <id> [--config <id>]]] | dev3 task create --scratch --run [--agent <id> [--config <id>]]',
 				summary: "Create a task in To Do, or ask the user to start a scratch peer agent.",
 				details: [
 					"--title <text>        Task title (required).",
+					"--self-completion on  Opt the new task in to completing itself without the approval",
+					"                      dialog (`task move --status completed --force`). Off unless given.",
 					"--description <text>  Longer description (optional); use - to read it from stdin.",
 					"Positional content (or @file) becomes the description; its first line",
 					"is used as the title when --title is omitted.",
@@ -179,6 +203,9 @@ const COMMANDS: CommandHelp[] = [
 					"--branch <ref>        Start on a ref that is not a pull request: `origin/feat/x`,",
 					"                      a fork remote's `owner/feat/x`, or a local branch. Must",
 					"                      already exist locally — --pr fetches, --branch does not.",
+					"--worktree            Git workflow off: give this task its own worktree and",
+					"                      branch instead of the shared project folder. Combine with",
+					"                      --branch to start on an existing branch.",
 					"--type coordinator|pr-review|board-cleanup|standard  Create the task with its type already set",
 					"                      (standard = no type, the default). The role preamble goes",
 					"                      into the description now, so a task launched straight away",
@@ -197,18 +224,32 @@ const COMMANDS: CommandHelp[] = [
 					"                      no prompt. Blocks up to 10 min on their approval in the",
 					"                      app; exit 10 if declined, 46 if it failed to prepare.",
 					"                      Drive it with `dev3 message`.",
+					"--reason <text>       With --scratch --run: why you ask, shown in the approval",
+					"                      dialog (plain text, max 500 chars).",
 					"--handoff-file <path> Append this file's text to the handoff note the new agent",
 					"                      receives, for standing instructions you would otherwise",
 					"                      message by hand. Launches only; unreadable/empty exits 3.",
 					"--agent <id> [--config <id>]  With --scratch --run: preselect this agent/preset in",
 					"                      the approval dialog (ids from `dev3 agent list`). The user",
 					"                      can still pick another; unknown/mismatched ids fail.",
+					"                      With --start-after: the agent the delayed launch uses.",
+					"--depends-on <id>[,<id>...]  Tasks on the same board this one depends on (seq:3,seq:5).",
+					"                      It only orders and warns: the card shows \"Blocked by\" until all",
+					"                      are done, and `tasks list` says blocked or ready. Nothing starts by itself,",
+					"                      and starting a blocked task warns but is allowed. A cycle is refused.",
+					"--start-after <id>    Keep the task in To Do and start it by itself once that task",
+					"                      (same board, e.g. seq:12) finishes. Checked every 30 s.",
+					"--until completed|merged  What counts as finished: the task reaches Completed",
+					"                      (default), or its pull request merges. A cancelled or",
+					"                      deleted prerequisite starts nothing and flags the card.",
+					"                      Run inside a task, the start asks the user first, like",
+					"                      `task move --status in-progress` does; outside one it starts directly.",
 				],
 			},
 			{
 				name: "update",
-				usage: 'dev3 task update [<id>] [--title "..."] [--description "..." | --description -] [--priority P0..P4] [--manual-completion on|off] [--type coordinator|pr-review|board-cleanup|standard] [--epic <name|id> | --no-epic]',
-				summary: "Update a task's title, description, priority, completion policy, type, or epic.",
+				usage: 'dev3 task update [<id>] [--title "..."] [--description "..." | --description -] [--priority P0..P4] [--manual-completion on|off] [--self-completion on|off] [--type coordinator|pr-review|board-cleanup|standard] [--epic <name|id> | --no-epic] [--depends-on <id>[,<id>...]] [--no-depends-on [<id>[,<id>...]]] [--start-after <id> [--until completed|merged] [--agent <id> [--config <id>]] | --no-start-after]',
+				summary: "Update a task's title, description, priority, completion policy, type, epic, dependencies, or start-after condition.",
 				details: [
 					"--title <text>        New title (cannot be empty).",
 					'--description <text>  New description ("" clears it); use - to read it from stdin.',
@@ -217,6 +258,9 @@ const COMMANDS: CommandHelp[] = [
 					"--priority <P0..P4>   Set importance (P0 highest … P4 lowest) of this task only; its variants keep theirs.",
 					"                      Only set priority when the user asks — never on your own initiative.",
 					"--manual-completion on|off  Control whether merge detection suggests completing this task.",
+					"--self-completion on|off    Opt the task in to `task move --status completed --force`, which",
+					"                      completes it without asking the user. Granted by the user or by the",
+					"                      task that created this one; a task cannot opt ITSELF in.",
 					"--type coordinator|pr-review|board-cleanup|standard  Set the task's type, or clear it with standard.",
 					"                      Rewrites the description's role preamble and tells a running agent,",
 					"                      so the badge never claims a role the agent was not given.",
@@ -226,12 +270,21 @@ const COMMANDS: CommandHelp[] = [
 					"                      repeat that changes nothing. This is what /dev3-coordinator runs.",
 					"--epic <name|id>      Move this task into an existing epic (exit 44 if it names none or an archived one).",
 					"--no-epic             Take this task out of its epic. Neither flag touches its children.",
+					"--depends-on <id>[,<id>...]  Add tasks this one depends on (same board). Orders and",
+					"                      warns only; see `task create --depends-on`. A cycle is refused.",
+					"--no-depends-on [<id>[,<id>...]]  Remove those dependencies, or all of them when no id is given.",
+					"                      `task show` lists what a task depends on and what it blocks.",
+					"--start-after <id> [--until completed|merged]  Make this To Do task start by itself once",
+					"                      that task finishes; replaces an earlier condition. Same rules",
+					"                      as `task create --start-after`, --agent/--config included.",
+					"                      The awaited task also counts as a dependency while the condition is set.",
+					"--no-start-after      Drop the condition; the task waits for a manual start again.",
 					"--force               Overwrite a user-edited title (diagnostics only — avoid).",
 				],
 			},
 			{
 				name: "move",
-				usage: "dev3 task move [<id>] --status <status> [--agent <id> [--config <id>]] [--as-sender <id>]",
+				usage: "dev3 task move [<id>] --status <status> [--force] [--agent <id> [--config <id>]] [--as-sender <id>] [--reason <text>]",
 				summary: "Change a task's status / column.",
 				details: [
 					"--status <status>        Target status or custom column id (required).",
@@ -241,6 +294,10 @@ const COMMANDS: CommandHelp[] = [
 					"                         running, instead of exit 2. For generated hooks.",
 					"Built-in: todo, in-progress, user-questions, review-by-ai, review-by-user.",
 					'"completed" and "cancelled" ask the user for approval (exit 6 / 22 if declined).',
+					"--force                  With --status completed only: complete NOW, asking nobody.",
+					"                         Refused unless the user, the task's automation or the task that",
+					"                         created it granted self-completion. Without the grant, drop",
+					"                         --force and ask. The worktree goes at once, unsaved work included.",
 					'"todo" on a running task (or one still owning a worktree) is a RESET: the agent',
 					"is stopped and the worktree and its dev3 branch deleted, only after the user",
 					"approves it in the app (exit 27 if not). On a clean task it is a plain move.",
@@ -258,6 +315,9 @@ const COMMANDS: CommandHelp[] = [
 					"                         user keeps the final pick; an unattended auto-approval",
 					"                         launches the suggestion. Unknown or mismatched ids fail",
 					"                         instead of falling back to the default. Launches only.",
+					"--reason <text>          Why you ask, shown in any approval dialog this move opens",
+					"                         (complete, cancel, reset, start). Plain text, max 500 chars.",
+					"                         Pass it whenever you act on another task.",
 				],
 			},
 			{
@@ -272,7 +332,7 @@ const COMMANDS: CommandHelp[] = [
 			},
 			{
 				name: "hibernate",
-				usage: "dev3 task hibernate [<id>] [--task <id>] [--json]",
+				usage: "dev3 task hibernate [<id>] [--task <id>] [--reason <text>] [--json]",
 				summary: "Park a task to free memory — the session bar's Hibernate button.",
 				details: [
 					"Stops the agent, the terminal and the dev server and releases the ports. Keeps the",
@@ -283,20 +343,23 @@ const COMMANDS: CommandHelp[] = [
 					"Hibernating your own task ends this session once approved.",
 					"Outside a task worktree, hibernates directly, as if the user had clicked the button.",
 					`Already hibernated, a draft, not active, or no live terminal exits ${CLI_EXIT_CODE_HIBERNATE_NOTHING_TO_FREE}.`,
+					"--reason <text> Why you ask, shown in the approval dialog (plain text, max 500 chars).",
 					"--json          Print the outcome; a refusal carries a `reason`.",
 				],
 			},
 			{
 				name: "wake",
-				usage: "dev3 task wake [<id>] [--task <id>] --resume [--allow-agent-latest] | --shell [--json]",
+				usage: "dev3 task wake [<id>] [--task <id>] --resume [--allow-agent-latest] [--account <id|system>] | --shell [--reason <text>] [--json]",
 				summary: "Wake a hibernated task — the wake screen's two buttons.",
 				details: [
 					"--resume        Wake and resume the agent's saved conversation; same outcome, output",
 					`                and exit codes as dev3 agent resume (${CLI_EXIT_CODE_RESUME_ALREADY_RUNNING} / ${CLI_EXIT_CODE_RESUME_UNAVAILABLE}).`,
+					"--account       With --resume: run Claude panes on another account, as in dev3 agent resume.",
 					"--shell         Wake with a plain shell: no agent starts, and the saved conversation",
 					"                stays for a later Resume Session / dev3 agent resume.",
 					"The dev server stays down either way; start it with dev3 dev-server start.",
 					`From another task's worktree, asks the user to approve in the app; decline exits ${CLI_EXIT_CODE_LAUNCH_DECLINED}.`,
+					"--reason <text> Why you ask, shown in the approval dialog (plain text, max 500 chars).",
 					`A task that is not hibernated exits ${CLI_EXIT_CODE_TASK_NOT_HIBERNATED}; nothing is launched.`,
 				],
 			},
@@ -415,7 +478,7 @@ const COMMANDS: CommandHelp[] = [
 			"With no --from it shows the last 24 hours and says, as a number, how many events are OLDER than that window.",
 			"The cursor is never guessed: an unparseable --from exits 19 and reads nothing, rather than falling back to a window.",
 			"Cursor precision is milliseconds on purpose — 73 individual seconds on this board carry more than one note, so a second-precision cursor would skip or repeat them.",
-			"One line per event — `dev3 note show <id> --task <seq>` prints the full body.",
+			"One line per event — `dev3 note show <id> --task seq:<N>` prints the full body.",
 		],
 	},
 	{
@@ -574,10 +637,11 @@ const COMMANDS: CommandHelp[] = [
 			{
 				name: "set",
 				usage: "dev3 label set <id> [<id>...] [--task <id>]",
-				summary: "REPLACE the task's whole label set with exactly these labels.",
+				summary: "REPLACE the task's labels with these, keeping the ones the user set in the app.",
 				details: [
-					"Labels not listed are removed. Use `label add` to keep the existing ones.",
-					"--clear    Remove all labels from the task (dev3 label set --clear).",
+					"Labels not listed are removed, except those the user set in the app:",
+					"only `label remove <id>` naming one takes it off. Prefer `label add`.",
+					"--clear    Remove every label the user did not set (dev3 label set --clear).",
 				],
 			},
 			{
@@ -615,6 +679,8 @@ const COMMANDS: CommandHelp[] = [
 					"--timezone     IANA name (default: this machine's timezone).",
 					"--agent <id>   Agent to launch (default: project default agent).",
 					"--catch-up     skip | runOnce — what to do with runs missed while the app was offline (default skip).",
+					"--self-completion on|off  Let each task it creates complete itself with",
+					"               `dev3 task move --status completed --force`, no approval dialog (default off).",
 					"--template     Pre-fill from a built-in template (see: dev3 automations templates).",
 					"--disabled     Create paused.",
 					"--prompt <text>  Use @file for a file or - to read the prompt from stdin.",
@@ -622,7 +688,7 @@ const COMMANDS: CommandHelp[] = [
 			},
 			{
 				name: "update",
-				usage: "dev3 automations update <id> [--name ...] [--prompt ... | --prompt -] [--rrule ...] [--timezone ...] [--enable|--disable]",
+				usage: "dev3 automations update <id> [--name ...] [--prompt ... | --prompt -] [--rrule ...] [--timezone ...] [--enable|--disable] [--self-completion on|off]",
 				summary: "Update fields / pause / resume.",
 				details: ["--prompt <text>  Use @file for a file or - to read the prompt from stdin."],
 			},
@@ -743,10 +809,11 @@ const COMMANDS: CommandHelp[] = [
 					+ " the default server (the project's devScript), or the only declared server when there is no default."
 					+ " --wait blocks until it is listening on a port assigned to it (default timeout 120s)."
 					+ " --env passes extra variables to the script (repeatable); it overrides the project's own env but never"
-					+ " DEV3_TASK_ID, DEV3_WORKTREE_ROOT or DEV3_PORT*."
+					+ " PATH, HOME, SHELL, DEV3_TASK_ID, DEV3_WORKTREE_ROOT or DEV3_PORT*; `status` lists its names, never its values."
+					+ " A containerised script must pass them on itself (`docker run -e KEY`, compose `environment:`)."
 					+ " Arguments after -- are appended to the script's last line (ahead of a trailing # comment), each shell-quoted;"
 					+ " a last line ending in &, |, ; or a block keyword is refused. Name one server (not --all)."
-					+ " `status` shows them in full, so pass secrets with --env.",
+					+ " `status` shows script args in full, so pass secrets with --env.",
 			},
 			{
 				name: "stop",
@@ -755,10 +822,10 @@ const COMMANDS: CommandHelp[] = [
 			},
 			{
 				name: "restart",
-				usage: "dev3 dev-server restart [task-id | --task <id>] [server] [--all] [--wait] [--timeout <sec>] [--env KEY=VALUE ...] [-- <script args>...]",
+				usage: "dev3 dev-server restart [task-id | --task <id>] [server] [--all] [--wait] [--timeout <sec>] [--env KEY=VALUE ... | --clear-env] [-- <script args>...]",
 				summary:
 					"Restart one dev server, or --all of them. --wait blocks until the NEW server is listening on a port assigned to it."
-					+ " Without --env it reuses the env of the last start; with --env it replaces it. A stop clears it."
+					+ " Without --env it reuses the env of the last start; with --env it replaces it; --clear-env runs with none. A stop clears it."
 					+ " Script arguments after -- work like on start: omitted reuses the last ones, `restart --` with nothing after it clears them.",
 			},
 			{
@@ -778,12 +845,58 @@ const COMMANDS: CommandHelp[] = [
 	},
 	{
 		name: "config",
-		summary: "Inspect and export effective project settings.",
+		summary: "Read, set and validate project settings (.dev3/config.json, .dev3/config.local.json).",
 		subcommands: [
 			{
 				name: "show",
-				usage: "dev3 config show",
-				summary: "Show effective (merged) project settings (default subcommand).",
+				usage: "dev3 config show [--effective] [--json] [--project <id>]",
+				summary: "Effective settings with the layer each value came from (default subcommand).",
+				details: [
+					"Sources: local / repo = this checkout's config.local.json / config.json;",
+					"main-local / main-repo = the project root's files, seen from a task worktree;",
+					"project = Project Settings; default = built-in; unset = nothing sets it.",
+					"--effective is the default view and is accepted for clarity.",
+					"--json adds the per-variable env sources and the layer file paths.",
+				],
+			},
+			{
+				name: "get",
+				usage: "dev3 config get <key>[.<name>] [--json]",
+				summary: "Print one effective value (strings raw, others as JSON); exits 1 when unset.",
+			},
+			{
+				name: "set",
+				usage: "dev3 config set <key>[.<name>] <value> [--local] [--main] [--json]",
+				summary: "Validate and write one key, keeping the file's formatting.",
+				details: [
+					"Writes .dev3/config.json, or .dev3/config.local.json with --local, in this",
+					"checkout: the task worktree inside a task, else the project root. --main",
+					"targets the project root from a worktree. <name> addresses one entry of a",
+					"map field: `dev3 config set env.NODE_ENV development`.",
+					"Values: strings verbatim; booleans true/false; lists as JSON or a,b,c;",
+					"maps as JSON. `-` reads the value from stdin. A rejected value exits 47.",
+					"Says so when a higher layer still decides the effective value.",
+				],
+			},
+			{
+				name: "unset",
+				usage: "dev3 config unset <key>[.<name>] [--local] [--main]",
+				summary: "Remove one key (or one map entry) from that file; lower layers apply again.",
+			},
+			{
+				name: "validate",
+				usage: "dev3 config validate [--file <path>] [--json]",
+				summary: "Check every .dev3 config file of this checkout (and the project root) against the schema.",
+				details: [
+					"Works without the app, so CI can run it. Wrong types and invalid JSON are",
+					"errors (exit 47); unknown keys are warnings (exit 0).",
+				],
+			},
+			{
+				name: "schema",
+				usage: "dev3 config schema [<key>] [--json]",
+				summary: "Every configurable field with type, default and description; <key> adds details and an example.",
+				details: ["Works without the app. --json prints a JSON Schema (draft 2020-12)."],
 			},
 			{
 				name: "export",
@@ -810,8 +923,9 @@ const COMMANDS: CommandHelp[] = [
 			"             Use it when a process viewer shows only the executable",
 			"             name (macOS Activity Monitor, Windows image-name column).",
 			"             An inventory, not a check — it always exits 0.",
-			"--worktrees  Disk footprint of ~/.dev3.0/worktrees per project and how",
-			"             much of it is reclaimable: orphaned directories with no",
+			"--worktrees  Disk footprint of ~/.dev3.0/worktrees and any",
+			"             <project>/.dev3/worktrees per project and how much of",
+			"             it is reclaimable: orphaned directories with no",
 			"             task record, worktrees whose teardown never finished, and",
 			"             old diffs/logs of finished tasks. Report-only by default.",
 			"  --prune-orphans       Delete orphaned directories and finish the",
@@ -826,6 +940,15 @@ const COMMANDS: CommandHelp[] = [
 			"                        NOT merged into the base branch (and the branch),",
 			"                        at the --prune-older-than age given; without it",
 			"                        --prune-orphans reports and skips them.",
+			"  --prune-media-older-than D",
+			"                        Delete images and videos of 5 MB or more in",
+			"                        shared-images/, shared-artifacts/ and uploads/",
+			"                        written over D ago, unless an open task still",
+			"                        shows them. dev3 runs it with 60d daily.",
+			"  --prune-bundles-older-than D",
+			"                        Same for stored artifact download ZIPs (older",
+			"                        versions wrote them; downloads now build the ZIP",
+			"                        on demand). dev3 runs it with 30d daily.",
 			"  --gzip-diffs          Gzip the plain .patch diff snapshots of every",
 			"                        task in place (verified before the original",
 			"                        is deleted). Without it the report only",
@@ -837,7 +960,7 @@ const COMMANDS: CommandHelp[] = [
 	},
 	{
 		name: "projects",
-		summary: "List, add and clone projects — the CLI side of the app's Add Project dialog.",
+		summary: "List, add and clone projects, and change their machine-local Project Settings switches.",
 		subcommands: [
 			{
 				name: "list",
@@ -878,6 +1001,37 @@ const COMMANDS: CommandHelp[] = [
 					"                       name only — a URL or a path here is refused.",
 					"Space flags, --json and exit codes 33 / 34 work exactly as for `projects add`.",
 					"An existing git repo already at <parent>/<name> is registered without cloning.",
+				],
+			},
+			{
+				name: "get",
+				usage: "dev3 projects get [<key>] [--project <id>] [--json]",
+				summary: "Show the machine-local Project Settings switches, or one of them.",
+				details: [
+					"Keys: name, gitWorkflow, storageRoot, useRepoConfig, boardCopy, boardCopyMessages.",
+					"They live in the app's project registry, not in .dev3/config.json, so `dev3 config` cannot",
+					"reach them. Booleans print on/off; --json prints true/false.",
+					"The project is the one owning the current folder or task, or --project <id>.",
+				],
+			},
+			{
+				name: "set",
+				usage: "dev3 projects set <key> <value> [--project <id>] [--json]",
+				summary: "Change one machine-local Project Settings switch, with the same checks as the app.",
+				details: [
+					"name <text>                 Display name. The folder and board data never move.",
+					"gitWorkflow on|off          off = every task runs in the project folder (no worktree, branch,",
+					"                            diff, PR or review columns). Refused while any task of the",
+					"                            project holds a folder or runs; on needs a git repository.",
+					"storageRoot home|project    Copy the board data to <folder>/.dev3/ or back to ~/.dev3.0.",
+					"                            Refused while a task of the project runs. Nothing is deleted.",
+					"useRepoConfig on|off        Read .dev3/config.json and .dev3/config.local.json.",
+					"boardCopy on|off            Keep a copy of the board in <folder>/.dev3/board/. on is refused",
+					"                            on an operations board (exit 50).",
+					"boardCopyMessages on|off    Also copy agent messages. on is refused while boardCopy is off",
+					"                            (exit 50): turn boardCopy on first.",
+					"Only the user (outside any task) and coordinator tasks may set these: any other task",
+					"gets exit 49 and nothing changes.",
 				],
 			},
 		],
@@ -995,7 +1149,7 @@ const COMMANDS: CommandHelp[] = [
 		subcommands: [],
 		usage: 'dev3 attention "reason" | --clear [--task <id>]',
 		details: [
-			"Same visual surface as the terminal bell; the reason shows on hover.",
+			"The reason shows on hover.",
 			"Reasons accumulate (newest 5 kept) until the badge is cleared.",
 			"--clear      Lower the badge now and drop every accumulated reason.",
 			"The badge also clears when the user opens the task.",
@@ -1014,8 +1168,8 @@ const COMMANDS: CommandHelp[] = [
 			"                  subject is rejected, never shortened for you). It is stored with",
 			"                  the message and it is the line the agent-traffic view shows, so",
 			"                  do NOT repeat who is talking — that view already shows the pair.",
-			'                    good:  --subject "PR 1577 merged, main green"',
-			'                    bad:   --subject "Seq 1722 -> Coordinator: PR 1577 merged"',
+			'                    good:  --subject "<pr:1577> merged, main green"',
+			'                    bad:   --subject "<seq:1722> -> Coordinator: <pr:1577> merged"',
 			"                  Omitting it exits 17 with the corrected command.",
 			"Bare form delivers the text into the live agent immediately (types it + Enter).",
 			"--in <dur>    Schedule after a delay, e.g. 30m, 2h, 1h30m (Send later).",
@@ -1025,7 +1179,7 @@ const COMMANDS: CommandHelp[] = [
 			"--list        Pending scheduled messages on the target task (id, due time, sender); --json.",
 			"--cancel <id> Drop one pending message (8-char prefix works). One already firing cannot be recalled.",
 			"--variant <i> Pick one member of a variant group; needs --task seq:<N>, since a group",
-			"              shares its seq. The index is the card's <seq>-<i> suffix.",
+			"              shares its seq. The index is the card's N-i suffix.",
 			"--agent <h>   One agent of the target task, by the handle `dev3 pane list --task <id>` prints.",
 			"              Refused if that agent has exited or been replaced, never sent to another one.",
 			"Without --agent it goes to the task's main agent, whichever pane is focused.",
@@ -1240,7 +1394,7 @@ const COMMANDS: CommandHelp[] = [
 		subcommands: [
 			{
 				name: "create",
-				usage: 'dev3 pr create --title "..." [--description "..."] [--base <branch>] [--draft] [--auto-merge[=squash|merge|rebase]]',
+				usage: 'dev3 pr create --title "..." [--description "..."] [--base <branch>] [--draft] [--assignee <login>] [--auto-merge[=squash|merge|rebase]]',
 				summary: "Push the current branch and open a pull request for it in one step.",
 				details: [
 					"--title <text>        Pull request title (required).",
@@ -1249,6 +1403,8 @@ const COMMANDS: CommandHelp[] = [
 					"                      from, so a project whose base is not the repo default still gets",
 					"                      the right target; outside a task worktree gh's default is used.",
 					"--draft               Open it as a draft.",
+					"--assignee <login>    Assign the pull request (optional; repeat it or comma-separate",
+					"                      logins, as with gh). Without it nobody is ever assigned.",
 					"--auto-merge[=<m>]    Enable auto-merge after creating it: squash (default), merge, rebase.",
 					"                      A repo with that strategy disabled exits 1 — the pull request is",
 					"                      still open, only auto-merge was not enabled.",
@@ -1256,6 +1412,7 @@ const COMMANDS: CommandHelp[] = [
 					"verify GitHub's TLS certificate (an agent sandbox: x509 OSStatus -26276) exits 28.",
 					"Takes no --task: the pull request is for the branch checked out here, so naming",
 					"another task would push one branch and describe another.",
+					"Pushes only to origin. PR merge watches are opt-in: use `dev3 pr watch --until merged`.",
 					"Needs no running app — it is git and gh against the current branch.",
 				],
 			},
@@ -1329,6 +1486,25 @@ const COMMAND_INDEX: Map<string, CommandHelp> = new Map(COMMANDS.map((c) => [c.n
 // its help must resolve too — otherwise the hint and the command disagree.
 COMMAND_INDEX.set("project", COMMAND_INDEX.get("projects") as CommandHelp);
 COMMAND_INDEX.set("space", COMMAND_INDEX.get("spaces") as CommandHelp);
+
+/**
+ * Top-level words main.ts dispatches that have no help entry: internal runners,
+ * hook entry points, the `local` alias and the commands that own their help.
+ * `cli-command-specs.test.ts` fails when main.ts grows a command missing from both.
+ */
+const UNLISTED_COMMANDS = [
+	"live", "show-image", "epics", "hook", "statusline", "local", "remote", "gui",
+	PANE_RUN_VERB, DEV_SERVER_LOG_SINK_VERB,
+];
+
+/** Every top-level command with its subcommands, aliases included. */
+export function cliCommandSpecs(): CliCommandSpec[] {
+	const specs: CliCommandSpec[] = [...COMMAND_INDEX].map(([name, cmd]) => ({ name, subcommands: cmd.subcommands.map((s) => s.name) }));
+	for (const name of UNLISTED_COMMANDS) {
+		if (!COMMAND_INDEX.has(name)) specs.push({ name, subcommands: [] });
+	}
+	return specs;
+}
 
 /** Whether the registry knows how to render help for this command. */
 export function hasCommandHelp(command: string): boolean {

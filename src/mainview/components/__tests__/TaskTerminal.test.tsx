@@ -27,12 +27,19 @@ vi.mock("../../rpc", () => ({
 	isElectrobun: false,
 }));
 
+vi.mock("../../utils/confirmTaskCompletion", async (importOriginal) => ({
+	...(await importOriginal<typeof import("../../utils/confirmTaskCompletion")>()),
+	confirmTaskCompletion: vi.fn(async () => true),
+}));
+
 const terminalViewMockHandle = { sendInput: vi.fn(), paste: vi.fn(), submit: vi.fn(), focus: vi.fn(), blur: vi.fn(), claimWriter: vi.fn(), scrollToBottom: vi.fn() };
 let terminalViewOnScrolledIntoHistory: ((scrolledUp: boolean) => void) | undefined;
+let terminalViewOnSessionUnknown: (() => Promise<boolean>) | undefined;
 
 vi.mock("../../TerminalView", () => ({
-	default: ({ ptyUrl, onReady, onScrolledIntoHistory }: { ptyUrl: string; onReady?: (h: unknown) => void; onScrolledIntoHistory?: (v: boolean) => void }) => {
+	default: ({ ptyUrl, onReady, onScrolledIntoHistory, onSessionUnknown }: { ptyUrl: string; onReady?: (h: unknown) => void; onScrolledIntoHistory?: (v: boolean) => void; onSessionUnknown?: () => Promise<boolean> }) => {
 		terminalViewOnScrolledIntoHistory = onScrolledIntoHistory;
+		terminalViewOnSessionUnknown = onSessionUnknown;
 		if (onReady) {
 			setTimeout(() => onReady(terminalViewMockHandle), 0);
 		}
@@ -40,12 +47,25 @@ vi.mock("../../TerminalView", () => ({
 	},
 }));
 
-vi.mock("../TaskInfoPanel", () => ({
+vi.mock("../TaskHeader", () => ({
 	default: () => <div data-testid="task-info-panel" />,
 }));
 
 vi.mock("../ExtraKeyBar", () => ({
 	default: () => <div data-testid="extra-key-bar" />,
+}));
+
+vi.mock("../../hooks/useAgents", () => ({
+	useAgents: () => [{ id: "builtin-claude", baseCommand: "claude", configurations: [] }],
+}));
+
+// The account pill has its own suite; this stub shows the value and offers one pick.
+vi.mock("../AgentAccountIndicator", () => ({
+	default: ({ value, onSelect }: { value?: string | null; onSelect?: (id: string | null) => void }) => (
+		<button type="button" data-testid="account-pill" onClick={() => onSelect?.("acct-2")}>
+			{value === undefined ? "default" : value === null ? "system" : value}
+		</button>
+	),
 }));
 
 // Mock navigator.maxTouchPoints for ExtraKeyBar visibility tests
@@ -76,6 +96,7 @@ function setCoarsePointer(coarse: boolean) {
 
 import { api } from "../../rpc";
 import { toast } from "../../toast";
+import { confirmTaskCompletion } from "../../utils/confirmTaskCompletion";
 
 const mockedApi = vi.mocked(api, true);
 
@@ -116,6 +137,7 @@ function makeTask(overrides?: Partial<Task>): Task {
 function renderTerminal(
 	opts?: {
 		tasks?: Task[];
+		projects?: Project[];
 		dispatch?: React.Dispatch<AppAction>;
 		navigate?: (route: Route) => void;
 	},
@@ -129,7 +151,7 @@ function renderTerminal(
 				projectId="p1"
 				taskId="t1"
 				tasks={tasks}
-				projects={[project]}
+				projects={opts?.projects ?? [project]}
 				navigate={navigate}
 				dispatch={dispatch}
 			/>
@@ -187,6 +209,93 @@ describe("TaskTerminal", () => {
 			expect(screen.getByText("This task is cancelled")).toBeInTheDocument();
 		});
 
+		it.each(["completed", "cancelled"] as const)("reopens a %s task to Agent is Working from the closed screen", async (status) => {
+			const dispatch = vi.fn();
+			const navigate = vi.fn();
+			const user = userEvent.setup();
+			mockedApi.request.moveTask.mockResolvedValue(makeTask({ status: "in-progress" }));
+
+			await act(async () => {
+				renderTerminal({ tasks: [makeTask({ status, worktreePath: null, branchName: null })], dispatch, navigate });
+			});
+			await user.click(screen.getByTestId("terminal-task-reopen"));
+
+			await waitFor(() => expect(mockedApi.request.moveTask).toHaveBeenCalledWith(
+				expect.objectContaining({ taskId: "t1", projectId: "p1", newStatus: "in-progress" }),
+			));
+			expect(dispatch).toHaveBeenCalledWith(expect.objectContaining({
+				type: "updateTask",
+				task: expect.objectContaining({ id: "t1", status: "in-progress" }),
+			}));
+			// The view stays on the task so the resumed session attaches here.
+			expect(navigate).not.toHaveBeenCalled();
+		});
+
+		// The optimistic in-progress snapshot has no workspace yet: a session read
+		// then would fail and offer Complete/Cancel on the task just reopened.
+		it("holds the closed screen until the reopen is prepared, then attaches", async () => {
+			const user = userEvent.setup();
+			let resolveMove: (task: Task) => void = () => {};
+			mockedApi.request.moveTask.mockImplementation(() => new Promise((resolve) => { resolveMove = resolve; }));
+			mockedApi.request.getPtyUrl.mockRejectedValue(new Error("no session yet"));
+			const closed = makeTask({ status: "completed", worktreePath: null, branchName: null });
+			const renderWith = (task: Task) => (
+				<I18nProvider>
+					<TaskTerminal projectId="p1" taskId="t1" tasks={[task]} projects={[project]} navigate={vi.fn()} dispatch={vi.fn()} />
+				</I18nProvider>
+			);
+			let view!: ReturnType<typeof render>;
+			await act(async () => {
+				view = render(renderWith(closed));
+			});
+
+			await user.click(screen.getByTestId("terminal-task-reopen"));
+			await act(async () => {
+				view.rerender(renderWith(makeTask({ status: "in-progress", worktreePath: null, branchName: null })));
+			});
+
+			expect(screen.getByTestId("terminal-task-closed-screen")).toBeInTheDocument();
+			expect(screen.getByText("This task is completed")).toBeInTheDocument();
+			expect(screen.getByTestId("terminal-task-reopen")).toBeDisabled();
+			expect(mockedApi.request.getPtyUrl).not.toHaveBeenCalled();
+			expect(screen.queryByText("Task environment error")).not.toBeInTheDocument();
+
+			// A second click while the move is in flight sends nothing.
+			await user.click(screen.getByTestId("terminal-task-reopen"));
+			expect(mockedApi.request.moveTask).toHaveBeenCalledTimes(1);
+
+			mockedApi.request.getPtyUrl.mockResolvedValue({ url: "ws://pty/1" });
+			const prepared = makeTask({ status: "in-progress" });
+			await act(async () => {
+				resolveMove(prepared);
+				view.rerender(renderWith(prepared));
+			});
+
+			await waitFor(() => expect(screen.getByTestId("terminal-view")).toBeInTheDocument());
+			expect(screen.queryByText("Task environment error")).not.toBeInTheDocument();
+		});
+
+		it("hands over to the preparing view once the server reports the preparation", async () => {
+			const user = userEvent.setup();
+			mockedApi.request.moveTask.mockImplementation(() => new Promise(() => {}));
+			const renderWith = (task: Task) => (
+				<I18nProvider>
+					<TaskTerminal projectId="p1" taskId="t1" tasks={[task]} projects={[project]} navigate={vi.fn()} dispatch={vi.fn()} />
+				</I18nProvider>
+			);
+			let view!: ReturnType<typeof render>;
+			await act(async () => {
+				view = render(renderWith(makeTask({ status: "cancelled", worktreePath: null, branchName: null })));
+			});
+
+			await user.click(screen.getByTestId("terminal-task-reopen"));
+			await act(async () => {
+				view.rerender(renderWith(makeTask({ status: "in-progress", worktreePath: null, branchName: null, preparing: true })));
+			});
+
+			expect(screen.queryByTestId("terminal-task-closed-screen")).not.toBeInTheDocument();
+		});
+
 		it("replaces a live terminal with the closed screen when the task completes under it", async () => {
 			mockedApi.request.getPtyUrl.mockResolvedValue({ url: "ws://pty/1" });
 			const { rerender } = render(
@@ -213,6 +322,93 @@ describe("TaskTerminal", () => {
 
 			expect(screen.getByTestId("terminal-task-closed-screen")).toBeInTheDocument();
 			expect(screen.queryByTestId("terminal-view")).not.toBeInTheDocument();
+		});
+
+		// The teardown push reverts the optimistic completion (old status, live
+		// worktree) while the PTY is being destroyed.
+		it("shows the shutdown state instead of reattaching while the task tears down", async () => {
+			const shuttingDown = makeTask({ status: "review-by-user", shuttingDown: true });
+
+			await act(async () => {
+				renderTerminal({ tasks: [shuttingDown] });
+			});
+			await act(async () => {
+				window.dispatchEvent(new CustomEvent("rpc:ptyDied", { detail: { taskId: "t1" } }));
+			});
+
+			expect(screen.getByTestId("terminal-task-shutting-down")).toBeInTheDocument();
+			expect(screen.queryByText("Terminal session ended")).not.toBeInTheDocument();
+			expect(mockedApi.request.getPtyUrl).not.toHaveBeenCalled();
+			expect(mockedApi.request.checkWorktreeState).not.toHaveBeenCalled();
+		});
+
+		it("keeps the shutdown state for a later teardown snapshot without the transient flag", async () => {
+			const tearingDown = makeTask({
+				status: "review-by-user",
+				runtimeState: { runtime: "tearing-down", stage: "completed", updatedAt: 1 },
+			});
+
+			await act(async () => {
+				renderTerminal({ tasks: [tearingDown] });
+			});
+
+			expect(screen.getByTestId("terminal-task-shutting-down")).toBeInTheDocument();
+			expect(mockedApi.request.getPtyUrl).not.toHaveBeenCalled();
+		});
+
+		it("keeps the task header above the shutdown state", async () => {
+			await act(async () => {
+				renderTerminal({ tasks: [makeTask({ shuttingDown: true })] });
+			});
+
+			expect(screen.getByTestId("task-info-panel")).toBeInTheDocument();
+			expect(screen.getByTestId("terminal-task-shutting-down")).toBeInTheDocument();
+		});
+
+		// A failed teardown keeps the tearing-down runtime for its retry, marked failed;
+		// the pane must come back instead of spinning forever.
+		it("reads the session again once the teardown fails", async () => {
+			mockedApi.request.getPtyUrl.mockResolvedValue({ url: "ws://pty/1" });
+			const tearingDown = { runtime: "tearing-down" as const, stage: "completed", runId: "r1", updatedAt: 1 };
+			const { rerender } = renderTerminal({ tasks: [makeTask({ shuttingDown: true, runtimeState: tearingDown })] });
+			await act(async () => {});
+			expect(mockedApi.request.getPtyUrl).not.toHaveBeenCalled();
+
+			await act(async () => {
+				rerender(
+					<I18nProvider>
+						<TaskTerminal
+							projectId="p1"
+							taskId="t1"
+							tasks={[makeTask({ runtimeState: { ...tearingDown, failed: true } })]}
+							projects={[project]}
+							navigate={vi.fn()}
+							dispatch={vi.fn()}
+						/>
+					</I18nProvider>,
+				);
+			});
+
+			await waitFor(() => expect(screen.getByTestId("terminal-view")).toBeInTheDocument());
+			expect(screen.queryByTestId("terminal-task-shutting-down")).not.toBeInTheDocument();
+		});
+	});
+
+	describe("worktree check after a lost session", () => {
+		it.each([
+			[true, true],
+			[false, false],
+		])("asks for .git when a gitless project's task has ownWorktree=%s: %s", async (ownWorktree, requireGit) => {
+			mockedApi.request.getPtyUrl.mockRejectedValue(new Error("no pty"));
+			mockedApi.request.checkWorktreeState.mockResolvedValue("present");
+
+			await act(async () => {
+				renderTerminal({ tasks: [makeTask({ ownWorktree })], projects: [{ ...project, gitWorkflow: false }] });
+			});
+
+			await waitFor(() => {
+				expect(mockedApi.request.checkWorktreeState).toHaveBeenCalledWith(expect.objectContaining({ requireGit }));
+			});
 		});
 	});
 
@@ -261,6 +457,38 @@ describe("TaskTerminal", () => {
 			expect(movedAtMs).toBeGreaterThan(Date.now() - 5000);
 
 			expect(navigate).toHaveBeenCalledWith({ screen: "project", projectId: "p1", taskView: true });
+		});
+
+		it("runs the unsaved-work dialog first when the attached repo lies in the task's own folder", async () => {
+			const user = userEvent.setup();
+			vi.mocked(confirmTaskCompletion).mockClear();
+			mockedApi.request.getPtyUrl.mockRejectedValue(new Error("no pty"));
+			mockedApi.request.checkWorktreeState.mockResolvedValue("present");
+			mockedApi.request.moveTask.mockResolvedValue({ ...makeTask(), status: "completed" });
+
+			await act(async () => {
+				renderTerminal({ tasks: [makeTask({ attachedRepo: "/tmp/wt/t1/wt" })] });
+			});
+			await waitFor(() => expect(screen.getByText(/Complete/i)).toBeInTheDocument());
+			await user.click(screen.getByText(/Complete/i));
+
+			expect(confirmTaskCompletion).toHaveBeenCalledWith(expect.objectContaining({ attachedRepo: "/tmp/wt/t1/wt" }), expect.anything(), "completed", expect.anything(), undefined, expect.anything());
+		});
+
+		it("does not ask again for any other task, where the buttons are the confirmation", async () => {
+			const user = userEvent.setup();
+			vi.mocked(confirmTaskCompletion).mockClear();
+			mockedApi.request.getPtyUrl.mockRejectedValue(new Error("no pty"));
+			mockedApi.request.checkWorktreeState.mockResolvedValue("present");
+			mockedApi.request.moveTask.mockResolvedValue({ ...makeTask(), status: "completed" });
+
+			await act(async () => {
+				renderTerminal({ tasks: [makeTask({ attachedRepo: "/repo" })] });
+			});
+			await waitFor(() => expect(screen.getByText(/Complete/i)).toBeInTheDocument());
+			await user.click(screen.getByText(/Complete/i));
+
+			expect(confirmTaskCompletion).not.toHaveBeenCalled();
 		});
 
 		it("sets movedAt when cancelling task from error screen", async () => {
@@ -414,6 +642,17 @@ describe("TaskTerminal", () => {
 			expect(mockedApi.request.resumeTask).not.toHaveBeenCalled();
 		});
 
+		it("replaces a visible terminal after a restart even when its URL stays the same", async () => {
+			mockedApi.request.getPtyUrl.mockResolvedValue({ url: "ws://localhost:9999?session=t1" });
+			await act(async () => { renderTerminal(); });
+			const before = await screen.findByTestId("terminal-view");
+			await act(async () => {
+				window.dispatchEvent(new CustomEvent("rpc:taskTerminalResumed", { detail: { taskId: "t1", projectId: "p1" } }));
+			});
+			await waitFor(() => expect(screen.getByTestId("terminal-view")).not.toBe(before));
+			expect(mockedApi.request.resumeTask).not.toHaveBeenCalled();
+		});
+
 		it("shows the exact resume failure instead of hiding it behind session-ended", async () => {
 			const user = userEvent.setup();
 			const message = "Codex conversation was not found in the available account stores.";
@@ -446,6 +685,62 @@ describe("TaskTerminal", () => {
 				expect(screen.getByText("Wake with a plain shell")).toBeInTheDocument();
 			});
 			expect(screen.queryByText("Previous agent session found")).toBeNull();
+		});
+
+		describe("resume account", () => {
+			const hibernatedClaude = (accountId?: string | null) => ({
+				recoverable: true as const,
+				hibernated: true as const,
+				sessionState: { panes: [{ agentCmd: "claude", sessionId: "sid-1", agentId: "builtin-claude", configId: "cfg-1", ...(accountId !== undefined ? { accountId } : {}) }] },
+			});
+
+			it("keeps the saved account unless another is picked", async () => {
+				const user = userEvent.setup();
+				mockedApi.request.getPtyUrl.mockResolvedValue(hibernatedClaude("acct-1"));
+				mockedApi.request.resumeTask.mockResolvedValue("ws://localhost:9999?session=t1");
+				await act(async () => { renderTerminal(); });
+				expect(await screen.findByTestId("account-pill")).toHaveTextContent("acct-1");
+				await act(async () => { await user.click(screen.getByText("Wake and resume agent")); });
+				expect(mockedApi.request.resumeTask).toHaveBeenCalledWith({ taskId: "t1" });
+			});
+
+			it("wakes on the picked account", async () => {
+				const user = userEvent.setup();
+				mockedApi.request.getPtyUrl.mockResolvedValue(hibernatedClaude("acct-1"));
+				mockedApi.request.resumeTask.mockResolvedValue("ws://localhost:9999?session=t1");
+				await act(async () => { renderTerminal(); });
+				await user.click(await screen.findByTestId("account-pill"));
+				expect(screen.getByTestId("account-pill")).toHaveTextContent("acct-2");
+				await act(async () => { await user.click(screen.getByText("Wake and resume agent")); });
+				expect(mockedApi.request.resumeTask).toHaveBeenCalledWith({ taskId: "t1", accountId: "acct-2" });
+			});
+
+			it("stays on the wake screen when the picked account is refused", async () => {
+				const user = userEvent.setup();
+				const errorToast = vi.spyOn(toast, "error").mockImplementation(() => "test-toast");
+				mockedApi.request.getPtyUrl.mockResolvedValue(hibernatedClaude("acct-1"));
+				mockedApi.request.resumeTask.mockRejectedValue(new Error("The chosen account cannot see conversation sid-1"));
+				try {
+					await act(async () => { renderTerminal(); });
+					await user.click(await screen.findByTestId("account-pill"));
+					await act(async () => { await user.click(screen.getByText("Wake and resume agent")); });
+					await waitFor(() => expect(errorToast).toHaveBeenCalledWith("The chosen account cannot see conversation sid-1"));
+					expect(screen.getByTestId("terminal-wake-screen")).toBeInTheDocument();
+					expect(screen.getByTestId("account-pill")).toHaveTextContent("acct-2");
+					expect(mockedApi.request.checkWorktreeState).not.toHaveBeenCalled();
+				} finally { errorToast.mockRestore(); }
+			});
+
+			it("offers no account when no saved pane runs Claude", async () => {
+				mockedApi.request.getPtyUrl.mockResolvedValue({
+					recoverable: true,
+					hibernated: true,
+					sessionState: { panes: [{ agentCmd: "codex", sessionId: "sid-1", agentId: "builtin-codex", configId: "cfg-1" }] },
+				});
+				await act(async () => { renderTerminal(); });
+				await screen.findByText("Wake and resume agent");
+				expect(screen.queryByTestId("account-pill")).toBeNull();
+			});
 		});
 
 		it("offers only the plain shell when a hibernated task has no stored panes", async () => {
@@ -562,6 +857,82 @@ describe("TaskTerminal", () => {
 				expect(screen.getByTestId("terminal-view")).toBeInTheDocument();
 			});
 		});
+
+		it("keeps the old terminal unmounted until the resumed session is registered", async () => {
+			const user = userEvent.setup();
+			const url = "ws://localhost:9999?session=t1";
+			mockedApi.request.getPtyUrl.mockResolvedValueOnce({ url });
+			mockedApi.request.checkWorktreeState.mockResolvedValue("present");
+			await act(async () => { renderTerminal(); });
+			await screen.findByTestId("terminal-view");
+
+			await act(async () => {
+				window.dispatchEvent(new CustomEvent("rpc:ptyDied", { detail: { taskId: "t1" } }));
+			});
+			mockedApi.request.getPtyUrl.mockResolvedValueOnce({
+				recoverable: true,
+				sessionState: { panes: [{ agentCmd: "claude", sessionId: "sid-1", agentId: "builtin-claude", configId: "cfg-1" }] },
+			});
+			await act(async () => { await user.click(await screen.findByText("Resume Session")); });
+			await screen.findByText("Previous agent session found");
+
+			let finishResume!: (value: string) => void;
+			mockedApi.request.resumeTask.mockReturnValue(new Promise<string>((resolve) => { finishResume = resolve; }));
+			await act(async () => { await user.click(screen.getByText("Resume Session")); });
+			expect(screen.queryByTestId("terminal-view")).toBeNull();
+
+			await act(async () => { finishResume(url); });
+			expect(await screen.findByTestId("terminal-view")).toBeInTheDocument();
+		});
+	});
+
+	// A restarted server forgets a session the open view was streaming; TerminalView
+	// asks the owner to register it again before reconnecting.
+	describe("Forgotten session after a server restart", () => {
+		const panes = [{ agentCmd: "claude", sessionId: "sid-1", agentId: "builtin-claude", configId: "cfg-1" }];
+
+		async function renderStreamingTerminal() {
+			mockedApi.request.getPtyUrl.mockResolvedValueOnce({ url: "ws://localhost:9999?session=t1" });
+			await act(async () => { renderTerminal(); });
+			await screen.findByTestId("terminal-view");
+			expect(terminalViewOnSessionUnknown).toBeDefined();
+		}
+
+		it("re-registers the session and keeps the terminal when it is still alive", async () => {
+			await renderStreamingTerminal();
+			mockedApi.request.getPtyUrl.mockResolvedValueOnce({ url: "ws://localhost:9999?session=t1" });
+
+			let reconnect: boolean | undefined;
+			await act(async () => { reconnect = await terminalViewOnSessionUnknown!(); });
+
+			expect(reconnect).toBe(true);
+			expect(mockedApi.request.getPtyUrl).toHaveBeenLastCalledWith({ taskId: "t1" });
+			expect(screen.getByTestId("terminal-view")).toBeInTheDocument();
+		});
+
+		it("drops to the recovery prompt when the session is gone", async () => {
+			await renderStreamingTerminal();
+			mockedApi.request.getPtyUrl.mockResolvedValueOnce({ recoverable: true, sessionState: { panes } });
+
+			let reconnect: boolean | undefined;
+			await act(async () => { reconnect = await terminalViewOnSessionUnknown!(); });
+
+			expect(reconnect).toBe(false);
+			expect(screen.queryByTestId("terminal-view")).toBeNull();
+			expect(screen.getByText("Previous agent session found")).toBeInTheDocument();
+		});
+
+		it("drops to the wake screen when the task was hibernated meanwhile", async () => {
+			await renderStreamingTerminal();
+			mockedApi.request.getPtyUrl.mockResolvedValueOnce({ recoverable: true, hibernated: true, sessionState: { panes } });
+
+			let reconnect: boolean | undefined;
+			await act(async () => { reconnect = await terminalViewOnSessionUnknown!(); });
+
+			expect(reconnect).toBe(false);
+			expect(screen.queryByTestId("terminal-view")).toBeNull();
+			expect(screen.getByTestId("terminal-wake-screen")).toBeInTheDocument();
+		});
 	});
 
 	describe("Resume Session button", () => {
@@ -615,6 +986,163 @@ describe("TaskTerminal", () => {
 			});
 
 			expect(screen.queryByText("Resume Session")).not.toBeInTheDocument();
+		});
+	});
+
+	describe("Launch failure", () => {
+		const recoverable = {
+			recoverable: true as const,
+			sessionState: { panes: [{ agentCmd: "claude", sessionId: "sid-1", agentId: "builtin-claude", configId: "cfg-1" }] },
+		};
+		const failure = (overrides?: Partial<NonNullable<Task["launchFailure"]>>) => ({
+			exitCode: 2, at: "2026-11-19T10:00:00Z", output: "wrapper: cannot reach the login server", neverStarted: false, sessionId: "sid-1", ...overrides,
+		});
+
+		it("shows the captured output and the exit code on the recovery screen, keeping Resume for a crash", async () => {
+			mockedApi.request.getPtyUrl.mockResolvedValue(recoverable);
+			await act(async () => {
+				renderTerminal({ tasks: [makeTask({ launchFailure: failure() })] });
+			});
+			await waitFor(() => {
+				expect(screen.getByTestId("terminal-launch-failure")).toHaveTextContent("wrapper: cannot reach the login server");
+			});
+			expect(screen.getByText("The agent exited with code 2")).toBeInTheDocument();
+			expect(screen.getByText("Resume Session")).toBeInTheDocument();
+			expect(screen.getByText("Start Fresh")).toBeInTheDocument();
+		});
+
+		it("offers one Start again button for a conversation that never started, and it resumes through the backend", async () => {
+			const user = userEvent.setup();
+			mockedApi.request.getPtyUrl.mockResolvedValue(recoverable);
+			mockedApi.request.resumeTask.mockResolvedValue("ws://localhost:9999?session=t1");
+			await act(async () => {
+				renderTerminal({ tasks: [makeTask({ launchFailure: failure({ neverStarted: true }) })] });
+			});
+			await waitFor(() => {
+				expect(screen.getByText("The agent did not start (exit code 2)")).toBeInTheDocument();
+			});
+			expect(screen.queryByText("Resume Session")).not.toBeInTheDocument();
+			expect(screen.queryByText("Start Fresh")).not.toBeInTheDocument();
+			await act(async () => {
+				await user.click(screen.getByText("Start again"));
+			});
+			expect(mockedApi.request.resumeTask).toHaveBeenCalledWith({ taskId: "t1" });
+			expect(mockedApi.request.restartTask).not.toHaveBeenCalled();
+		});
+
+		it("says so when no output was captured", async () => {
+			mockedApi.request.getPtyUrl.mockResolvedValue(recoverable);
+			await act(async () => {
+				renderTerminal({ tasks: [makeTask({ launchFailure: failure({ output: null, exitCode: null }) })] });
+			});
+			await waitFor(() => {
+				expect(screen.getByTestId("terminal-launch-failure")).toHaveTextContent("The agent's output was not captured.");
+			});
+			expect(screen.getByText("The agent exited")).toBeInTheDocument();
+		});
+
+		it("shows the failure on the session-ended screen and replaces Resume with Start again, which resumes through the backend", async () => {
+			const user = userEvent.setup();
+			mockedApi.request.getPtyUrl.mockRejectedValue(new Error("no pty"));
+			mockedApi.request.checkWorktreeState.mockResolvedValue("present");
+			mockedApi.request.resumeTask.mockResolvedValue("ws://localhost:9999?session=t1");
+			await act(async () => {
+				renderTerminal({ tasks: [makeTask({ launchFailure: failure({ neverStarted: true }) })] });
+			});
+			await waitFor(() => {
+				expect(screen.getByTestId("terminal-launch-failure")).toBeInTheDocument();
+			});
+			expect(screen.getByText("The agent did not start (exit code 2)")).toBeInTheDocument();
+			expect(screen.queryByText("Resume Session")).not.toBeInTheDocument();
+			await act(async () => {
+				await user.click(screen.getByText("Start again"));
+			});
+			expect(mockedApi.request.resumeTask).toHaveBeenCalledWith({ taskId: "t1" });
+			expect(mockedApi.request.restartTask).not.toHaveBeenCalled();
+			await waitFor(() => {
+				expect(screen.queryByTestId("terminal-launch-failure")).not.toBeInTheDocument();
+			});
+		});
+
+		it("offers Start Fresh after a refused Start again, and it restarts without resuming", async () => {
+			const user = userEvent.setup();
+			const panes = [...recoverable.sessionState.panes, { agentCmd: "claude", sessionId: "extra-saved", agentId: "builtin-claude", configId: "cfg-1" }];
+			const errorToast = vi.spyOn(toast, "error").mockImplementation(() => "test-toast");
+			mockedApi.request.getPtyUrl.mockResolvedValue({ ...recoverable, sessionState: { panes } });
+			mockedApi.request.resumeTask.mockRejectedValue(new Error("Cannot read extra history. Restore access or choose Start fresh for a new conversation."));
+			mockedApi.request.restartTask.mockResolvedValue("ws://localhost:9999?session=t1");
+			await act(async () => {
+				renderTerminal({ tasks: [makeTask({ launchFailure: failure({ neverStarted: true }), sessionState: { panes } })] });
+			});
+			expect(screen.queryByRole("button", { name: "Start Fresh" })).not.toBeInTheDocument();
+			await act(async () => {
+				await user.click(await screen.findByRole("button", { name: "Start again" }));
+			});
+			await waitFor(() => expect(errorToast).toHaveBeenCalled());
+			await act(async () => {
+				await user.click(await screen.findByRole("button", { name: "Start Fresh" }));
+			});
+			expect(mockedApi.request.restartTask).toHaveBeenCalledWith({ taskId: "t1" });
+		});
+
+		it("puts the exit code in the recovery title once, and the block carries no second heading", async () => {
+			mockedApi.request.getPtyUrl.mockResolvedValue(recoverable);
+			await act(async () => {
+				renderTerminal({ tasks: [makeTask({ launchFailure: failure({ neverStarted: true }) })] });
+			});
+			await waitFor(() => {
+				expect(screen.getAllByText("The agent did not start (exit code 2)")).toHaveLength(1);
+			});
+			expect(screen.getByText("Its first launch failed before a conversation was created, so there is nothing to resume.")).toBeInTheDocument();
+			expect(screen.queryByText("Previous agent session found")).not.toBeInTheDocument();
+		});
+
+		it("keeps Resume when the main pane already carries another conversation", async () => {
+			mockedApi.request.getPtyUrl.mockResolvedValue(recoverable);
+			const sessionState = { panes: [{ agentCmd: "claude", sessionId: "later-session", agentId: "builtin-claude", configId: "cfg-1" }] };
+			await act(async () => {
+				renderTerminal({ tasks: [makeTask({ launchFailure: failure({ neverStarted: true }), sessionState })] });
+			});
+			await waitFor(() => {
+				expect(screen.getByTestId("terminal-launch-failure")).toBeInTheDocument();
+			});
+			expect(screen.getByText("Resume Session")).toBeInTheDocument();
+			expect(screen.getByText("Previous agent session found")).toBeInTheDocument();
+			expect(screen.queryByText("Start again")).not.toBeInTheDocument();
+		});
+
+		it("shows the failure block on the hibernated wake screen too, keeping its buttons", async () => {
+			mockedApi.request.getPtyUrl.mockResolvedValue({ ...recoverable, hibernated: true });
+			await act(async () => {
+				renderTerminal({ tasks: [makeTask({ launchFailure: failure({ neverStarted: true }) })] });
+			});
+			await waitFor(() => {
+				expect(screen.getByTestId("terminal-wake-screen")).toBeInTheDocument();
+			});
+			expect(screen.getByTestId("terminal-launch-failure")).toBeInTheDocument();
+			expect(screen.getByText("Wake and resume agent")).toBeInTheDocument();
+			expect(screen.getByText("Wake with a plain shell")).toBeInTheDocument();
+		});
+
+		it("stays on the recovery screen after a refused resume, with the reason in a toast and Start Fresh still offered", async () => {
+			const user = userEvent.setup();
+			const errorToast = vi.spyOn(toast, "error").mockImplementation(() => "test-toast");
+			mockedApi.request.getPtyUrl.mockResolvedValue(recoverable);
+			mockedApi.request.resumeTask.mockRejectedValue(new Error("Cannot read this task's conversation history (/x: EACCES)."));
+			await act(async () => {
+				renderTerminal();
+			});
+			await waitFor(() => {
+				expect(screen.getByText("Resume Session")).toBeInTheDocument();
+			});
+			await act(async () => {
+				await user.click(screen.getByText("Resume Session"));
+			});
+			await waitFor(() => {
+				expect(errorToast).toHaveBeenCalledWith("Cannot read this task's conversation history (/x: EACCES).");
+			});
+			expect(screen.getByTestId("terminal-recovery-screen")).toBeInTheDocument();
+			expect(screen.getByText("Start Fresh")).toBeInTheDocument();
 		});
 	});
 

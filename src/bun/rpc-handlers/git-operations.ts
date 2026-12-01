@@ -10,14 +10,23 @@ import {
 	type ScheduledMessageTarget,
 	type UnsavedWork,
 	getTaskTitle,
+	hasGitWorkflow,
+	LOCAL_MERGE_SHARED_FOLDER_ERROR,
+	isAttachedRepoInTaskFolder,
+	isOpsWorktreeTask,
+	taskUsesWorktree,
 	resolveTaskCompareBaseBranch,
 } from "../../shared/types";
+import { existsSync } from "node:fs";
 import * as data from "../data";
 import * as git from "../git";
 import * as github from "../github";
 import { loadSettings } from "../settings";
 import { DEFAULT_TMUX_SOCKET } from "../tmux";
 import { dev3TaskTempPath } from "../temp-paths";
+import { OPS_DIR } from "../paths";
+import { isInsideOpsDir, repoPathInOwnTaskFolder } from "../ops-worktree";
+import { folderWorkDir } from "../task-folder";
 import { deliverAgentPrompt } from "../agent-prompt-delivery";
 import type { AgentPromptDelivery } from "../../shared/agent-prompt-delivery";
 import { auxPaneAlive, auxPaneTitle, openAuxPane } from "../task-aux-panes";
@@ -25,11 +34,13 @@ import {
 	scheduleMessage as scheduleMessageCore,
 	cancelScheduledMessage as cancelScheduledMessageCore,
 	sendScheduledMessageNow as sendScheduledMessageNowCore,
+	saveMessageDraft as saveMessageDraftCore,
+	sendMessageDraft as sendMessageDraftCore,
 } from "../scheduled-message-scheduler";
 import { Semaphore } from "../concurrency";
 import { syncTaskBranchName } from "../task-branch-sync";
 import { resolvePolling } from "../../shared/polling-settings";
-import { getPushMessage, log } from "./shared";
+import { getPushMessage, isActive, log } from "./shared";
 import { generatedScriptLaunch, generatedScriptName, writeLaunchScript } from "./shared-pure";
 import {
 	buildGitOpScript,
@@ -45,6 +56,7 @@ import { lifecycleActorRuntime } from "../lifecycle/service";
 import {
 	PR_DETECTION_TIMEOUT_MS,
 	dismissMergeCompletionPrompt,
+	listPendingMergeOffers,
 	persistProjectPrIdentities,
 	persistTaskPrIdentity,
 	prepareMergeCompletionPrompt,
@@ -55,18 +67,52 @@ import { getMergeCompletionFingerprint } from "../lifecycle/merge-fingerprint";
 import { resolvePrUrl } from "../task-start-ref";
 
 /**
- * Reject git-only RPCs for virtual (Operations) tasks. They have a working dir
- * but no git repo, so any git command would fail with a cryptic "not a git
- * repository". The UI already hides these affordances for virtual tasks; this is
- * defense-in-depth for CLI/programmatic callers and yields a clear error.
+ * Reject git-only RPCs for tasks without the git workflow. An Operations task has
+ * no repo, and a task with the workflow off runs in the project folder itself, so
+ * a git command would either fail cryptically or act on the user's own checkout.
+ * The UI already hides these affordances; this is the backstop for CLI callers.
  */
 function assertGitTask(project: Project, task: Task): asserts task is Task & { worktreePath: string } {
 	if (project.kind === "virtual") {
 		throw new Error("Git operations are not available for Operations tasks");
 	}
+	if (!taskUsesWorktree(project, task)) {
+		throw new Error("Git operations are not available: this project's git workflow is off");
+	}
 	if (!task.worktreePath) {
 		throw new Error("Task has no worktree");
 	}
+}
+
+type GitReadContext = { worktree: string; repo: string; baseBranch: string; attached: boolean };
+
+/**
+ * Where READ operations (diff, branch status) look. A git task reads its own
+ * worktree; an Operations task reads the repository attached to it, if any — or,
+ * in worktree mode, its own worktree of that repository.
+ * Write operations never use this — they keep `assertGitTask`.
+ */
+async function resolveGitReadContext(project: Project, task: Task): Promise<GitReadContext | null> {
+	if (project.kind !== "virtual") {
+		if (!taskUsesWorktree(project, task) || !task.worktreePath) return null;
+		return { worktree: task.worktreePath, repo: project.path, baseBranch: resolveTaskCompareBaseBranch(task, project), attached: false };
+	}
+	const repo = task.attachedRepo;
+	if (!repo) return null;
+	if (!existsSync(repo) || !await git.isGitRepo(repo)) throw new Error(`Attached repository not found: ${repo}`);
+	if (isOpsWorktreeTask(task)) {
+		if (!task.worktreePath) return null;
+		if (!existsSync(task.worktreePath)) throw new Error(`Task worktree not found: ${task.worktreePath}`);
+		return { worktree: task.worktreePath, repo, baseBranch: task.baseBranch || await git.getDefaultBranch(repo, { local: true }), attached: true };
+	}
+	return { worktree: repo, repo, baseBranch: task.baseBranch || await git.getDefaultBranch(repo, { local: true }), attached: true };
+}
+
+async function requireGitReadContext(project: Project, task: Task): Promise<GitReadContext> {
+	const ctx = await resolveGitReadContext(project, task);
+	if (ctx) return ctx;
+	assertGitTask(project, task);
+	throw new Error("Task has no git context");
 }
 
 /**
@@ -238,18 +284,51 @@ export function _resetPollingFetchThrottles(): void {
 	behindFetchLastAttempt.clear();
 }
 
+function inertBranchStatus(): BranchStatus {
+	return { ahead: 0, behind: 0, baseUnreachable: false, canRebase: false, insertions: 0, deletions: 0, unpushed: 0, preservedOutsideBranch: false, mergedByContent: false, diffFiles: 0, diffInsertions: 0, diffDeletions: 0, diffFileStats: [], prNumber: null, prUrl: null, prState: null, mergeCompletionFingerprint: null, hasRemote: false, remoteIsGitHub: false, remoteAhead: 0 };
+}
+
+/** Local facts only: no fetch, no `gh`, no lifecycle side effects. A missing attached-only repo stays inert so the poll never throws. */
+async function getAttachedRepoStatus(project: Project, task: Task, compareRef?: string): Promise<BranchStatus> {
+	const inert = inertBranchStatus();
+	try {
+		const ctx = await resolveGitReadContext(project, task);
+		if (!ctx) return inert;
+		const ref = await git.resolveReadOnlyCompareRef(ctx.repo, ctx.baseBranch, compareRef);
+		// Only a worktree-mode task owns a branch whose unpushed commits the completion dialog must report.
+		const worktreeMode = isOpsWorktreeTask(task);
+		const branchForPush = worktreeMode ? (await git.getCurrentBranch(ctx.worktree)) ?? task.branchName ?? "" : "";
+		const [status, uncommitted, branchDiff, hasRemote, unpushed, preservedOutsideBranch] = await Promise.all([
+			git.getBranchStatus(ctx.worktree, ref),
+			git.getUncommittedChanges(ctx.worktree),
+			git.getBranchDiffStats(ctx.worktree, ref),
+			git.hasOriginRemote(ctx.repo),
+			worktreeMode ? git.getUnpreservedCount(ctx.worktree, branchForPush) : Promise.resolve(0),
+			worktreeMode ? git.isPreservedOutsideBranch(ctx.worktree, branchForPush) : Promise.resolve(false),
+		]);
+		return {
+			...inert, ...status, ...uncommitted, hasRemote, unpushed, preservedOutsideBranch,
+			diffFiles: branchDiff.files, diffInsertions: branchDiff.insertions, diffDeletions: branchDiff.deletions, diffFileStats: branchDiff.fileStats,
+		};
+	} catch (err) {
+		// A worktree-mode task guards work that completion deletes, so its failure must not read as clean.
+		if (isOpsWorktreeTask(task)) throw err;
+		log.debug("getBranchStatus: attached repo unavailable", { taskId: task.id, error: String(err) });
+		return inert;
+	}
+}
+
 type BranchStatusParams = AppRPCSchema["bun"]["requests"]["getBranchStatus"]["params"];
 
 async function getBranchStatusImpl(params: BranchStatusParams): Promise<BranchStatus> {
 	const project = await data.getProject(params.projectId);
 	const task = await data.getTask(project, params.taskId);
 
-	// Virtual (Operations) tasks have a working dir but no git repo. The renderer
-	// polls this (every 15 s by default) for any active task with a worktreePath, so return an
-	// inert status instead of spawning a doomed `git` in a non-repo directory.
-	if (project.kind === "virtual" || !task.worktreePath) {
-		return { ahead: 0, behind: 0, baseUnreachable: false, canRebase: false, insertions: 0, deletions: 0, unpushed: 0, preservedOutsideBranch: false, mergedByContent: false, diffFiles: 0, diffInsertions: 0, diffDeletions: 0, diffFileStats: [], prNumber: null, prUrl: null, prState: null, mergeCompletionFingerprint: null, hasRemote: false, remoteIsGitHub: false, remoteAhead: 0 };
-	}
+	// Tasks without the git workflow have a working dir but no worktree. The renderer
+	// polls this every 15s for any active task with a worktreePath, so return an
+	// inert status instead of spawning `git` in a folder that is not the task's own.
+	if (project.kind === "virtual") return getAttachedRepoStatus(project, task, params.compareRef);
+	if (!taskUsesWorktree(project, task) || !task.worktreePath) return inertBranchStatus();
 
 	const resolvedBase = resolveTaskCompareBaseBranch(task, project);
 	const liveBranch = await git.getCurrentBranch(task.worktreePath);
@@ -401,21 +480,43 @@ async function getBranchStatusImpl(params: BranchStatusParams): Promise<BranchSt
  * semaphore, so it answers in milliseconds and can be awaited in front of the
  * user. Use `getBranchStatus` when remote truth actually matters.
  */
-async function getUnsavedWork(params: { taskId: string; projectId: string }): Promise<UnsavedWork> {
+async function getUnsavedWork(params: { taskId: string; projectId: string; expectedAttachedRepo?: string | null }): Promise<UnsavedWork> {
 	const project = await data.getProject(params.projectId);
 	const task = await data.getTask(project, params.taskId);
-	if (project.kind === "virtual" || !task.worktreePath) {
-		return { insertions: 0, deletions: 0, unpushed: 0, preservedOutsideBranch: false, ahead: 0, baseUnreachable: false };
+	// The caller will approve exactly this repo for removal: a task attached to another one was not checked.
+	if (params.expectedAttachedRepo !== undefined && (task.attachedRepo ?? null) !== params.expectedAttachedRepo) {
+		throw new Error("The attached repository changed since this dialog opened");
 	}
+	const nothingUnsaved = { insertions: 0, deletions: 0, unpushed: 0, preservedOutsideBranch: false, ahead: 0, baseUnreachable: false };
+	// A plain attached repo or clone is never deleted; a worktree-mode task and a linked worktree in its own folder are.
+	if (project.kind === "virtual") {
+		let removedWithTask = isOpsWorktreeTask(task);
+		// A vanished attached repo has nothing left to lose.
+		if (!removedWithTask && isAttachedRepoInTaskFolder(task) && existsSync(task.attachedRepo!)) {
+			// A path the removal would refuse is a failed check, never a clean one: the dialog must not approve it.
+			const real = git.resolvePathInsideOpsTaskFolder(task.attachedRepo!, task.worktreePath!, OPS_DIR, "the attached repo out of the unsaved-work report");
+			if (!real) throw new Error("Cannot check the attached repository: its path is not safely inside the task folder");
+			const probe = await git.classifyLinkedWorktree(real);
+			// Unknown is an error, as for a git task: the dialog says "unknown", never "clean".
+			if (probe.kind === "unknown") throw new Error(`Cannot tell whether the attached repository is a worktree: ${probe.error}`);
+			removedWithTask = probe.kind === "linked";
+		}
+		if (!removedWithTask) return nothingUnsaved;
+	} else if (!taskUsesWorktree(project, task) || !task.worktreePath) return nothingUnsaved;
+	// An error propagates, as it does for a git task: the dialog then says "unknown", never "clean".
+	const ctx = await resolveGitReadContext(project, task);
+	if (!ctx) return nothingUnsaved;
 
-	const liveBranch = await git.getCurrentBranch(task.worktreePath);
+	const liveBranch = await git.getCurrentBranch(ctx.worktree);
 	const branchForPush = liveBranch ?? task.branchName ?? "";
-	const ref = await resolveCompareRef(project, resolveTaskCompareBaseBranch(task, project));
+	const ref = ctx.attached
+		? await git.resolveReadOnlyCompareRef(ctx.repo, ctx.baseBranch)
+		: await resolveCompareRef(project, ctx.baseBranch);
 	const [uncommitted, unpushed, preservedOutsideBranch, counts] = await Promise.all([
-		git.getUncommittedChanges(task.worktreePath),
-		git.getUnpreservedCount(task.worktreePath, branchForPush),
-		git.isPreservedOutsideBranch(task.worktreePath, branchForPush),
-		git.getBranchStatus(task.worktreePath, ref),
+		git.getUncommittedChanges(ctx.worktree),
+		git.getUnpreservedCount(ctx.worktree, branchForPush),
+		git.isPreservedOutsideBranch(ctx.worktree, branchForPush),
+		git.getBranchStatus(ctx.worktree, ref),
 	]);
 	return { ...uncommitted, unpushed, preservedOutsideBranch, ahead: counts.ahead, baseUnreachable: counts.baseUnreachable };
 }
@@ -455,17 +556,16 @@ async function getTaskDiff(params: {
 	const project = await data.getProject(params.projectId);
 	const task = await data.getTask(project, params.taskId);
 
-	assertGitTask(project, task);
+	const { worktree, repo, baseBranch, attached } = await requireGitReadContext(project, task);
 
-	const baseBranch = resolveTaskCompareBaseBranch(task, project);
 	// `uncommitted` needs no remote ref; `recent` is purely local — it diffs
 	// `HEAD~N..HEAD` and clamps against the already on-disk `origin/<base>`
-	// merge-base — so neither pays for a network fetch.
-	if (params.mode !== "uncommitted" && params.mode !== "recent" && await git.hasOriginRemote(project.path)) {
-		await git.fetchCompareRef(project.path, baseBranch, undefined, { priority: true });
+	// merge-base — so neither pays for a network fetch. An attached repo is never fetched.
+	if (!attached && params.mode !== "uncommitted" && params.mode !== "recent" && await git.hasOriginRemote(repo)) {
+		await git.fetchCompareRef(repo, baseBranch, undefined, { priority: true });
 		const compareRefBranch = params.compareRef?.startsWith("origin/") ? params.compareRef.slice("origin/".length) : null;
 		if (compareRefBranch && compareRefBranch !== baseBranch) {
-			await git.fetchCompareRef(project.path, compareRefBranch, undefined, { priority: true });
+			await git.fetchCompareRef(repo, compareRefBranch, undefined, { priority: true });
 		}
 	}
 
@@ -473,12 +573,15 @@ async function getTaskDiff(params: {
 	// it, so neither pays for resolving one.
 	const compareRef = params.mode === "uncommitted" || params.mode === "recent"
 		? params.compareRef
-		: await resolveCompareRef(project, baseBranch, params.compareRef);
+		: attached
+			? await git.resolveReadOnlyCompareRef(repo, baseBranch, params.compareRef)
+			: await resolveCompareRef(project, baseBranch, params.compareRef);
 
-	const result = await git.getTaskDiff(task.worktreePath, params.mode, {
+	const result = await git.getTaskDiff(worktree, params.mode, {
 		baseBranch,
 		compareRef,
-		compareLabel: params.compareLabel,
+		// The renderer labels the default ref from the project's base; an attached repo has its own.
+		compareLabel: attached && !params.compareRef ? undefined : params.compareLabel,
 		count: params.count,
 	});
 	const skippedBinary = result.skippedFiles.filter((f) => f.reason === "binary").length;
@@ -624,6 +727,12 @@ async function mergeTask(params: { taskId: string; projectId: string; expectRout
 	if (openPr) {
 		await mergeViaPullRequest(project, task, openPr.number, baseBranch);
 		return;
+	}
+
+	// The local squash checks out and commits in the project folder, which other
+	// tasks of a gitless project are editing.
+	if (!hasGitWorkflow(project)) {
+		throw new Error(LOCAL_MERGE_SHARED_FOLDER_ERROR);
 	}
 
 	if (await git.hasOriginRemote(project.path)) await git.fetchOrigin(project.path, baseBranch);
@@ -874,6 +983,58 @@ async function openPullRequest(params: { taskId: string; projectId: string }): P
 	log.info("← openPullRequest (pane opened)", { paneId });
 }
 
+/** What the New Task modal needs to know about a picked folder: is it in a git repo, and which branch would a worktree start from. */
+async function inspectOpsFolder(params: { path: string }): Promise<{ repoRoot: string | null; defaultBranch: string | null }> {
+	const found = await git.getRepoTopLevel(params.path);
+	const repoRoot = found && !isInsideOpsDir(found) ? found : null;
+	const defaultBranch = repoRoot ? await git.getDefaultBranch(repoRoot, { local: true }).catch(() => null) : null;
+	return { repoRoot, defaultBranch };
+}
+
+const TEARING_DOWN_ATTACH_ERROR = "The task is being closed; its repository cannot be changed now";
+
+/**
+ * Attach (or detach, with `path: null`) a local git repo to an Operations task so
+ * its diff can be read and reviewed. Attaching a subfolder stores the repo root.
+ */
+async function setTaskAttachedRepo(params: { taskId: string; projectId: string; path: string | null }): Promise<Task> {
+	log.info("→ setTaskAttachedRepo", params);
+	const project = await data.getProject(params.projectId);
+	const task = await data.getTask(project, params.taskId);
+	if (project.kind !== "virtual") throw new Error("A repository can only be attached to an Operations task");
+	if (isOpsWorktreeTask(task)) throw new Error("The repository of a worktree task cannot be changed");
+	// A close in flight removes only the repo its dialog approved; swapping it mid-teardown is refused.
+	if (task.runtimeState?.runtime === "tearing-down") throw new Error(TEARING_DOWN_ATTACH_ERROR);
+
+	let root: string | null = null;
+	if (params.path !== null) {
+		root = await git.getRepoTopLevel(params.path);
+		if (!root) throw new Error(`Not a git repository: ${params.path}`);
+		if (isInsideOpsDir(root)) {
+			const own = task.opsWorkDir ? null : repoPathInOwnTaskFolder(root, task.worktreePath || folderWorkDir(project, task));
+			if (!own) throw new Error(`A repository inside another Operations task's folder cannot be attached: ${root}`);
+			root = own;
+		}
+	}
+	// Detected once here, not on every status poll: a repo without origin/HEAD makes detection hit the network.
+	const defaultBranch = root ? await git.getDefaultBranch(root, { local: true }).catch(() => null) : null;
+	// Rechecked under the tasks lock: a close that started during the awaits above must not have its repo swapped.
+	const { task: updated } = await data.updateTaskWith(project, task.id, (current) => {
+		if (current.runtimeState?.runtime === "tearing-down") throw new Error(TEARING_DOWN_ATTACH_ERROR);
+		return { updates: { attachedRepo: root, ...(defaultBranch ? { baseBranch: defaultBranch } : {}) }, result: null };
+	});
+	getPushMessage()?.("taskUpdated", { projectId: project.id, task: updated });
+
+	if (root && isActive(updated.status)) {
+		try {
+			await deliverAgentPrompt(updated, `A git repository is attached to this task: ${root}. The user reviews its changes (diff) in dev3. Do your git work there.`);
+		} catch (err) {
+			log.warn("setTaskAttachedRepo: agent prompt not delivered (non-fatal)", { taskId: task.id.slice(0, 8), error: String(err) });
+		}
+	}
+	return updated;
+}
+
 async function listBranches(params: { projectId: string }): Promise<Array<{ name: string; isRemote: boolean }>> {
 	const project = await data.getProject(params.projectId);
 	return git.listBranches(project.path);
@@ -918,8 +1079,23 @@ async function maybeRefreshOriginRef(projectPath: string, branch: string): Promi
 	});
 }
 
-async function getProjectCurrentBranch(params: { projectId: string }): Promise<{ branch: string | null; isBaseBranch: boolean; isDirty: boolean; behindOrigin: number }> {
-	const project = await data.getProject(params.projectId);
+type ProjectCurrentBranch = { branch: string | null; isBaseBranch: boolean; isDirty: boolean; behindOrigin: number };
+
+// Every open window and remote browser polls this per project; concurrent calls
+// share one run so a slow repo cannot accumulate git processes (#2153).
+const projectBranchInFlight = new Map<string, Promise<ProjectCurrentBranch>>();
+
+function getProjectCurrentBranch(params: { projectId: string }): Promise<ProjectCurrentBranch> {
+	const existing = projectBranchInFlight.get(params.projectId);
+	if (existing) return existing;
+	const promise = readProjectCurrentBranch(params.projectId)
+		.finally(() => projectBranchInFlight.delete(params.projectId));
+	projectBranchInFlight.set(params.projectId, promise);
+	return promise;
+}
+
+async function readProjectCurrentBranch(projectId: string): Promise<ProjectCurrentBranch> {
+	const project = await data.getProject(projectId);
 	const [branch, isDirty] = await Promise.all([
 		git.getCurrentBranch(project.path),
 		git.isWorktreeDirty(project.path),
@@ -1011,6 +1187,18 @@ async function sendScheduledMessageNow(params: { taskId: string; projectId: stri
 	return sendScheduledMessageNowCore(project, params.taskId, params.messageId);
 }
 
+/** Save or clear the task's message draft (Send later modal autosave). */
+async function saveMessageDraft(params: { taskId: string; projectId: string; text: string; sendOnStop?: boolean; expectedUpdatedAt?: string | null; strict?: boolean }): Promise<Task> {
+	const project = await data.getProject(params.projectId);
+	return saveMessageDraftCore(project, params.taskId, { text: params.text, sendOnStop: params.sendOnStop, expectedUpdatedAt: params.expectedUpdatedAt, strict: params.strict });
+}
+
+/** Send the saved message draft now (modal "Send" / chip "Send now"). */
+async function sendMessageDraft(params: { taskId: string; projectId: string }): Promise<Task> {
+	const project = await data.getProject(params.projectId);
+	return sendMessageDraftCore(project, params.taskId);
+}
+
 export const gitOperationHandlers = {
 	getBranchStatus,
 	getUnsavedWork,
@@ -1018,6 +1206,7 @@ export const gitOperationHandlers = {
 	getTaskDiff,
 	prepareMergeCompletionPrompt,
 	dismissMergeCompletionPrompt,
+	listPendingMergeOffers,
 	rebaseTask,
 	rebaseTaskViaAgent,
 	commitTaskViaAgent,
@@ -1025,6 +1214,8 @@ export const gitOperationHandlers = {
 	pushTask,
 	createPullRequest,
 	openPullRequest,
+	setTaskAttachedRepo,
+	inspectOpsFolder,
 	listBranches,
 	fetchBranches,
 	resolvePrUrl,
@@ -1034,4 +1225,6 @@ export const gitOperationHandlers = {
 	scheduleMessage,
 	cancelScheduledMessage,
 	sendScheduledMessageNow,
+	saveMessageDraft,
+	sendMessageDraft,
 };

@@ -51,7 +51,7 @@ export interface TaskQueryContext {
 	isBlocked?: boolean;
 	/** True when the task is hidden from the Active Tasks sidebar (`is:hidden`). */
 	isHidden: boolean;
-	/** True while the task is hibernated or disconnected (`is:hibernated`). */
+	/** True while the task is hibernated or has no agent (`is:hibernated`). */
 	isHibernated: boolean;
 	/** True when the task is kept alive / auto-revived (`is:keepalive`). */
 	isKeptAlive: boolean;
@@ -349,6 +349,21 @@ function escapeRegExp(s: string): string {
 export function facetToken(facet: FacetKey, value: string): string {
 	const quoted = /[\s"\\]/.test(value);
 	return `${facet}:${quoted ? `"${escapeDslValue(value)}"` : value}`;
+}
+
+/** The raw `status:` values of a query, case preserved (`parseTaskQuery` lowercases them). */
+export function statusFilterValues(query: string): string[] {
+	const values: string[] = [];
+	TOKEN_RE.lastIndex = 0;
+	let m: RegExpExecArray | null;
+	while ((m = TOKEN_RE.exec(query)) !== null) {
+		const quoted = m[1] !== undefined;
+		const key = quoted ? m[1] : m[4];
+		if (key?.toLowerCase() !== "status") continue;
+		const value = (quoted ? unescapeDslValue(m[2]) + (m[3] ?? "") : m[5]).trim();
+		if (value) values.push(value);
+	}
+	return values;
 }
 
 /**

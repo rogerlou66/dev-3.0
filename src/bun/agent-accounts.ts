@@ -7,7 +7,7 @@
  *       .claude.json                               — per-account identity/trust/onboarding
  *       .credentials.json                          — per-account OAuth token (0600)
  *       everything else                            — symlinks into ~/.claude,
- *                                                    minus CLAUDE_PRIVATE_ENTRIES
+ *                                                    minus private entries (isPrivateClaudeEntry)
  *       a symlink instead of a dir                 — a slot the user's own tool linked to its
  *                                                    folder: never scaffolded into, never removed
  *                                                    through (see isLinkedClaudeSlot)
@@ -40,8 +40,10 @@ import {
 	mkdirSync,
 	readdirSync,
 	readFileSync,
+	readlinkSync,
 	realpathSync,
 	renameSync,
+	rmdirSync,
 	rmSync,
 	statSync,
 	symlinkSync,
@@ -66,7 +68,6 @@ import type {
 import {
 	ACCOUNT_LOGIN_ENDED_MESSAGE,
 	CLAUDE_MODEL_SLOTS,
-	DEV3_AGENT_ACCOUNT_ID_ENV,
 	ENV_UNSET,
 	claudeApiProfileEnvKeys,
 	defaultAccountLabel,
@@ -74,6 +75,7 @@ import {
 	AGENT_DIR_ACCOUNT_KINDS,
 	isAgentDirAccountKind,
 	parseClaudeIdentity,
+	sameClaudeLogin,
 	parseCodexIdentity,
 	parseOmpAccounts,
 	parsePiAuthLogins,
@@ -81,6 +83,7 @@ import {
 	shortCodexWorkspaceId,
 } from "../shared/agent-accounts";
 import { writePiLoginExtension } from "../shared/pi-login-extension";
+import { ensureCodexDev3Rules } from "./codex-rules";
 import { createLogger } from "./logger";
 import { DEV3_HOME } from "./paths";
 import { spawn } from "./spawn";
@@ -121,14 +124,29 @@ export function defaultAccountPaths(): AccountPaths {
  *  race against Claude Code releases — it silently missed `output-styles`, and
  *  `workflows`/`routines` were next (cli.js resolves six resource types by name
  *  out of its config dir). Only what makes an account BE an account stays
- *  private: its login, its identity, its usage and its org policy. */
+ *  private: its login, identity (and identity backups), usage, org policy and
+ *  managed settings, telemetry queued with account ids, the per-login background
+ *  daemon with its locks, and per-login MCP connector auth. */
 export const CLAUDE_PRIVATE_ENTRIES = [
 	".credentials.json",
 	".claude.json",
 	"stats-cache.json",
 	"policy-limits.json",
 	"statsig",
+	"backups",
+	"telemetry",
+	"state",
+	".config.json",
+	"hfi-auth.json",
+	"mcp-needs-auth-cache.json",
+	"mcp-discovery-cache",
+	"remote-control",
+	"ccr",
 ];
+
+/** Families of per-login files: the daemon's logs/locks/status and the signature
+ *  and stamp siblings of the org policy files. */
+const CLAUDE_PRIVATE_PREFIXES = ["daemon", "policy-limits.json", "remote-settings.json"];
 
 /** Safety net for files Claude Code has not shipped yet: never share anything
  *  credential-shaped, even when CLAUDE_PRIVATE_ENTRIES forgets to name it. */
@@ -139,6 +157,7 @@ const CLAUDE_IGNORED_ENTRIES = [".DS_Store", ".localized"];
 
 export function isPrivateClaudeEntry(entry: string): boolean {
 	if (CLAUDE_PRIVATE_ENTRIES.includes(entry)) return true;
+	if (CLAUDE_PRIVATE_PREFIXES.some((prefix) => entry.startsWith(prefix))) return true;
 	return CLAUDE_PRIVATE_PATTERNS.some((pattern) => pattern.test(entry));
 }
 
@@ -279,8 +298,20 @@ function removeAccountSlot(slot: string): void {
 	} catch {
 		return; // nothing there
 	}
-	if (isLinkedClaudeSlot(slot)) unlinkSync(slot);
+	if (isLinkedClaudeSlot(slot)) unlinkLinkedSlot(slot);
 	else rmSync(slot, { recursive: true, force: true });
+}
+
+/** Remove the link itself, never its target. Windows refuses `unlink` on a directory
+ *  symlink or junction (EPERM/EISDIR); a non-recursive `rmdir` removes just the link there. */
+export function unlinkLinkedSlot(slot: string, fs: { unlinkSync: (p: string) => void; rmdirSync: (p: string) => void } = { unlinkSync, rmdirSync }): void {
+	try {
+		fs.unlinkSync(slot);
+	} catch (err) {
+		const code = (err as NodeJS.ErrnoException).code;
+		if (code !== "EPERM" && code !== "EISDIR") throw err;
+		fs.rmdirSync(slot);
+	}
 }
 
 export function codexAccountDir(id: string, paths: AccountPaths = defaultAccountPaths()): string {
@@ -467,6 +498,9 @@ function ensureCodexAccountHome(id: string, paths: AccountPaths): string {
 			log.warn("Failed to symlink shared codex entry", { entry, error: String(err) });
 		}
 	}
+	// `rules/` is per CODEX_HOME and stays unshared: Codex saves the user's
+	// approvals there, so each account gets its own copy of dev3's file instead.
+	ensureCodexDev3Rules(dir, dirname(paths.codexHome));
 	return dir;
 }
 
@@ -780,6 +814,25 @@ export function claudeAccountRegistered(id: string, paths: AccountPaths = defaul
 	return loadRegistry(paths).claude.accounts.some((e) => e.id === id);
 }
 
+/** The subscription account `configDir` is signed in to (same person, same org), if any:
+ *  a session in that folder spends this account's quota. */
+export function claudeAccountForConfigDir(configDir: string, paths: AccountPaths = defaultAccountPaths()): string | null {
+	const identity = readClaudeConfigDirIdentity(configDir);
+	if (!identity?.accountId) return null;
+	const entry = loadRegistry(paths).claude.accounts.find(
+		(e) => e.auth !== "api" && sameClaudeLogin(claudeAccountIdentity(e.id, paths), identity),
+	);
+	return entry?.id ?? null;
+}
+
+/** Whether `configDir` is signed in to this subscription account (same person, same org).
+ *  An API profile never matches: its key lives in the account's own folder. */
+export function claudeAccountSignedIntoDir(id: string, configDir: string, paths: AccountPaths = defaultAccountPaths()): boolean {
+	const entry = loadRegistry(paths).claude.accounts.find((e) => e.id === id);
+	if (!entry || entry.auth === "api") return false;
+	return sameClaudeLogin(claudeAccountIdentity(id, paths), readClaudeConfigDirIdentity(configDir));
+}
+
 function isDirectory(path: string): boolean {
 	try {
 		return statSync(path).isDirectory();
@@ -861,6 +914,7 @@ export async function getActiveClaudeSessionEnv(
 	const env: Record<string, string> = {};
 	if (selected) {
 		const { entry, dir } = selected;
+		scaffoldClaudeAccountDir(dir, paths); // foreign-code launches skip getActiveClaudeConfigDir, so converge here too
 		env.CLAUDE_CONFIG_DIR = dir;
 		if (entry.auth === "api") {
 			const profile = readApiProfile(entry.id, paths);
@@ -876,10 +930,6 @@ export async function getActiveClaudeSessionEnv(
 			}
 		}
 	}
-	// This is deliberately unset for the system login, so a long-lived tmux
-	// server cannot attribute a later system-login session to the account that
-	// was selected before it.
-	env[DEV3_AGENT_ACCOUNT_ID_ENV] = selected ? selected.entry.id : ENV_UNSET;
 	for (const key of collectClearableEnvKeys(registry, paths)) {
 		if (!(key in env)) env[key] = ENV_UNSET;
 	}
@@ -923,9 +973,9 @@ export async function getActiveAgentDirSessionEnv(
 /** Create the per-account config dir, symlinking every non-private entry of
  *  ~/.claude into it. Idempotent and re-run on every account resolution, so an
  *  entry that appeared in ~/.claude after the account was created gets picked up
- *  instead of staying silently absent. An entry that already exists in the
- *  account dir is left exactly as it is — never replaced, never deleted, so
- *  real per-account state written by older builds survives untouched. */
+ *  instead of staying silently absent. A real file or dir already in the account
+ *  dir is never replaced or deleted, so per-account state written by older builds
+ *  survives; only scaffolded links to now-private entries are dropped. */
 function scaffoldClaudeAccountDir(dir: string, paths: AccountPaths): void {
 	if (isLinkedClaudeSlot(dir)) return; // the user's own folder: never fill it with links into ~/.claude
 	mkdirSync(dir, { recursive: true });
@@ -950,7 +1000,33 @@ function scaffoldClaudeAccountDir(dir: string, paths: AccountPaths): void {
 			log.warn("Failed to symlink shared claude entry", { entry, error: String(err) });
 		}
 	}
+	removeStalePrivateLinks(dir, paths);
 	warnOnUnresolvableOutputStyle(dir);
+}
+
+/** Entries that became private after an account was created still hold the old
+ *  shared link scaffolding made (~/.claude/<entry>). Drop only exactly those links:
+ *  never real files/dirs, never links the user pointed somewhere else. */
+function removeStalePrivateLinks(dir: string, paths: AccountPaths): void {
+	let entries: string[] = [];
+	try {
+		entries = readdirSync(dir);
+	} catch (err) {
+		log.warn("Cannot read claude account dir for stale links", { error: String(err) });
+		return;
+	}
+	for (const entry of entries) {
+		if (!isPrivateClaudeEntry(entry)) continue;
+		const linkPath = join(dir, entry);
+		try {
+			if (!lstatSync(linkPath).isSymbolicLink()) continue;
+			if (resolve(dir, readlinkSync(linkPath)) !== join(paths.claudeHome, entry)) continue;
+			unlinkLinkedSlot(linkPath);
+			log.info("Removed stale shared link to now-private claude entry", { entry });
+		} catch (err) {
+			log.warn("Failed to remove stale shared link", { entry, error: String(err) });
+		}
+	}
 }
 
 /** Output styles Claude Code ships in-binary — they need no config-dir file. */
@@ -1077,6 +1153,13 @@ export const CLAUDE_ENV_AUTH_KEYS = [
 	"CLAUDE_CODE_USE_FOUNDRY",
 ] as const;
 
+/** Project env that picks Claude's backend, its credentials or its model ids. A named login
+ *  runs on none of it: a project-wide Bedrock switch, API key or base URL would override it. */
+export function isClaudeBackendKey(key: string): boolean {
+	return (CLAUDE_ENV_AUTH_KEYS as readonly string[]).includes(key)
+		|| key === "ANTHROPIC_MODEL" || key === "ANTHROPIC_SMALL_FAST_MODEL" || key.startsWith("ANTHROPIC_DEFAULT_");
+}
+
 /** Same for Codex: an API key in the env would make `codex login` moot. */
 export const CODEX_ENV_AUTH_KEYS = ["OPENAI_API_KEY", "CODEX_API_KEY"] as const;
 
@@ -1157,8 +1240,7 @@ function assertNoDuplicate(
 		const isDuplicate =
 			kind === "codex"
 				? existing?.accountId === identity.accountId
-				: existing?.accountId === identity.accountId &&
-					(existing.organization ?? null) === (identity.organization ?? null);
+				: sameClaudeLogin(existing, identity);
 		if (!isDuplicate) continue;
 		if (kind === "codex") {
 			const workspaceId = shortCodexWorkspaceId(identity);
@@ -1257,7 +1339,10 @@ export async function importCurrentClaudeAccount(paths: AccountPaths = defaultAc
 	const id = crypto.randomUUID();
 	const dir = claudeAccountDir(id, paths);
 	scaffoldClaudeAccountDir(dir, paths);
-	copyFileSync(paths.claudeJson, join(dir, ".claude.json"));
+	// Keep oauthAccount (the imported login); the analytics ids must be fresh per account.
+	const imported = { ...(claudeJson as Record<string, unknown>) };
+	for (const key of CLAUDE_PER_INSTALL_IDS) delete imported[key];
+	writeFileSync(join(dir, ".claude.json"), JSON.stringify(imported, null, 2), { mode: 0o600 });
 	if (!(await ensureClaudeCredentialsFile(dir, paths))) {
 		rmSync(dir, { recursive: true, force: true });
 		throw new Error("Could not read Claude Code credentials (no ~/.claude/.credentials.json and Keychain read failed).");
@@ -1276,13 +1361,25 @@ export interface ClaudeApiProfileInput {
 	env?: Record<string, string>;
 }
 
+/** Per-install analytics ids in .claude.json: never copied into another account. */
+const CLAUDE_PER_INSTALL_IDS = ["userID", "machineID", "anonymousId"];
+
+/** Server caches and flags bound to the login's org/account: Claude Code refetches
+ *  them for a new login, so a seed must not carry the system login's. */
+const CLAUDE_LOGIN_CACHE_KEY = /^cached|Cache$|CacheSlots$/;
+const CLAUDE_ORG_BOUND_FLAGS = ["hasAvailableSubscription", "penguinModeOrgEnabled", "managedSettingsNoticeSeenOrg"];
+
 /** Seed a fresh per-account .claude.json from the system one: keeps onboarding
- *  state, drops the identity. Shared by the login flow and API profiles. */
+ *  state, drops the identity: login, analytics ids and org-bound caches. Shared by the login flow and API profiles. */
 function seedClaudeJson(paths: AccountPaths): Record<string, unknown> {
 	const seed = safeReadJson(paths.claudeJson);
 	const seeded: Record<string, unknown> =
 		seed && typeof seed === "object" && !Array.isArray(seed) ? { ...(seed as Record<string, unknown>) } : { hasCompletedOnboarding: true };
 	delete seeded.oauthAccount;
+	for (const key of CLAUDE_PER_INSTALL_IDS) delete seeded[key];
+	for (const key of Object.keys(seeded)) {
+		if (CLAUDE_LOGIN_CACHE_KEY.test(key) || CLAUDE_ORG_BOUND_FLAGS.includes(key)) delete seeded[key];
+	}
 	return seeded;
 }
 

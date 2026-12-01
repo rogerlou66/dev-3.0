@@ -1,5 +1,4 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { AppState } from "../state";
 import type { GlobalSettings } from "../../shared/types";
 
 const { setTmuxTheme } = vi.hoisted(() => ({ setTmuxTheme: vi.fn() }));
@@ -7,19 +6,16 @@ vi.mock("../rpc", () => ({ api: { request: { setTmuxTheme } } }));
 
 let appearance: typeof import("../appearance-preset");
 let fonts: typeof import("../terminal-font");
-let prefersDark: boolean;
 let eventSpy: ReturnType<typeof vi.spyOn>;
-const injectedWindow = window as Window & { __DEV3_INITIAL_APPEARANCE_PRESET__?: string };
+const injected = window as Window & { __DEV3_INITIAL_APPEARANCE_PRESET__?: string; __DEV3_INITIAL_THEME__?: string };
 
 beforeEach(async () => {
 	vi.resetModules();
 	setTmuxTheme.mockReset().mockResolvedValue(undefined);
 	localStorage.clear();
-	delete injectedWindow.__DEV3_INITIAL_APPEARANCE_PRESET__;
-	delete document.documentElement.dataset.appearancePreset;
-	delete document.documentElement.dataset.theme;
-	prefersDark = false;
-	vi.spyOn(window, "matchMedia").mockImplementation(() => ({ matches: prefersDark }) as MediaQueryList);
+	delete injected.__DEV3_INITIAL_APPEARANCE_PRESET__;
+	delete injected.__DEV3_INITIAL_THEME__;
+	vi.spyOn(window, "matchMedia").mockReturnValue({ matches: false } as MediaQueryList);
 	eventSpy = vi.spyOn(window, "addEventListener");
 	appearance = await import("../appearance-preset");
 	fonts = await import("../terminal-font");
@@ -27,145 +23,77 @@ beforeEach(async () => {
 });
 
 afterEach(() => {
-	for (const [name, listener, options] of eventSpy.mock.calls) {
-		window.removeEventListener(name, listener, options);
-	}
-	delete injectedWindow.__DEV3_INITIAL_APPEARANCE_PRESET__;
+	for (const [name, listener, options] of eventSpy.mock.calls) window.removeEventListener(name, listener, options);
+	delete injected.__DEV3_INITIAL_APPEARANCE_PRESET__;
+	delete injected.__DEV3_INITIAL_THEME__;
 	vi.restoreAllMocks();
 });
 
-describe("appearance preset lifecycle", () => {
-	it.each(["light", "system"] as const)("restores saved %s theme and custom font after Default → cmux → Default", async (theme) => {
-		localStorage.setItem("dev3-theme", theme);
+describe("unified theme lifecycle", () => {
+	it("switches all six themes, mirrors legacy presets and clears the previous palette", async () => {
+		appearance.bootstrapAppearancePreset();
+		for (const theme of ["system", "dark", "light", "beige", "clarity", "cmux"] as const) {
+			await appearance.applyThemePreference(theme);
+			const preset = theme === "clarity" || theme === "cmux" ? theme : "default";
+			const resolved = theme === "dark" || preset !== "default" ? "dark" : "light";
+			expect(appearance.getThemePreference()).toBe(theme);
+			expect(localStorage.getItem("dev3-theme")).toBe(theme);
+			expect(localStorage.getItem("dev3-appearance-preset")).toBe(preset);
+			expect(document.documentElement.dataset).toMatchObject({ theme: resolved, appearancePreset: preset });
+			expect(document.documentElement.dataset.palette).toBe(theme === "beige" ? "beige" : undefined);
+			expect(setTmuxTheme).toHaveBeenLastCalledWith({ theme: resolved, preference: theme, appearancePreset: preset });
+		}
+	});
+
+	it("restores the saved custom terminal font after leaving cmux", async () => {
 		fonts.applyTerminalFontFamily("FiraCode Nerd Font Mono");
 		fonts.applyTerminalFontSize(20);
-		appearance.bootstrapAppearancePreset();
-		expect(document.documentElement.dataset.theme).toBe("light");
-
-		const fontChange = vi.fn();
-		window.addEventListener(fonts.TERMINAL_FONT_CHANGED_EVENT, fontChange);
-		await appearance.setAppearancePreset("cmux");
-		expect(document.documentElement.dataset.theme).toBe("dark");
-		expect(document.documentElement.dataset.appearancePreset).toBe("cmux");
+		await appearance.applyThemePreference("cmux");
 		expect(fonts.effectiveTerminalFontSize()).toBe(14);
-		expect(fonts.terminalFontStack()).toMatch(/^'SF Mono', 'JetBrainsMono Nerd Font Mono'/);
-		expect(fonts.getTerminalFontFamily()).toBe("FiraCode Nerd Font Mono");
-		expect(fonts.getTerminalFontSize()).toBe(20);
-		expect(localStorage.getItem("dev3-terminal-font-family")).toBe("FiraCode Nerd Font Mono");
-		expect(localStorage.getItem("dev3-terminal-font-size")).toBe("20");
-		expect(localStorage.getItem("dev3-theme")).toBe(theme);
-		expect(fontChange).toHaveBeenCalledWith(expect.objectContaining({ detail: expect.objectContaining({ family: "SF Mono", size: 14 }) }));
-
-		await appearance.setAppearancePreset("default");
-		expect(document.documentElement.dataset.theme).toBe("light");
+		expect(fonts.terminalFontStack()).toMatch(/^'SF Mono'/);
+		await appearance.applyThemePreference("clarity");
 		expect(fonts.effectiveTerminalFontSize()).toBe(19.5);
 		expect(fonts.terminalFontStack()).toMatch(/^'FiraCode Nerd Font Mono'/);
-		expect(setTmuxTheme).toHaveBeenLastCalledWith({ theme: "light", preference: theme, appearancePreset: "default" });
+		expect(fonts.getTerminalFontSize()).toBe(20);
 	});
 
-	it("uses the persisted preset at reload before terminals are created", () => {
-		localStorage.setItem("dev3-appearance-preset", "cmux");
-		localStorage.setItem("dev3-theme", "light");
-		localStorage.setItem("dev3-terminal-font-size", "22");
-		fonts.bootstrapTerminalFont();
-		appearance.bootstrapAppearancePreset();
-		expect(appearance.getAppearancePreset()).toBe("cmux");
-		expect(document.documentElement.dataset.theme).toBe("dark");
-		expect(fonts.effectiveTerminalFontSize()).toBe(14);
-		expect(fonts.getTerminalFontSize()).toBe(22);
-		expect(setTmuxTheme).not.toHaveBeenCalled();
-	});
-
-	it.each(["default", "cmux"] as const)("prefers the server-injected %s preset over local storage", (preset) => {
-		localStorage.setItem("dev3-appearance-preset", preset === "cmux" ? "default" : "cmux");
-		injectedWindow.__DEV3_INITIAL_APPEARANCE_PRESET__ = preset;
-		appearance.bootstrapAppearancePreset();
-		expect(appearance.getAppearancePreset()).toBe(preset);
-		expect(localStorage.getItem("dev3-appearance-preset")).toBe(preset);
-	});
-
-	it("keeps cmux dark across OS theme changes and all theme menu commands", async () => {
-		localStorage.setItem("dev3-theme", "system");
-		appearance.bootstrapAppearancePreset();
-		await appearance.setAppearancePreset("cmux");
-		setTmuxTheme.mockClear();
-		for (const dark of [true, false]) {
-			prefersDark = dark;
-			expect(appearance.resolveAppearanceTheme("system", dark)).toBe("dark");
+	it("hydrates old Clarity and cmux settings before terminals are created", () => {
+		for (const preset of ["clarity", "cmux"] as const) {
+			injected.__DEV3_INITIAL_APPEARANCE_PRESET__ = preset;
+			injected.__DEV3_INITIAL_THEME__ = "light";
+			appearance.bootstrapAppearancePreset();
+			expect(appearance.getThemePreference()).toBe(preset);
+			expect(document.documentElement.dataset.theme).toBe("dark");
 		}
-		const { handleMenuAction } = await import("../menuRouter");
-		const ctx = { state: {} as AppState, dispatch: vi.fn(), setLocale: vi.fn(), t: vi.fn() as never };
-		for (const command of ["set-theme-light", "set-theme-dark", "set-theme-auto"]) {
-			await handleMenuAction(command, ctx);
-		}
-		expect(document.documentElement.dataset.theme).toBe("dark");
-		expect(localStorage.getItem("dev3-theme")).toBe("system");
 		expect(setTmuxTheme).not.toHaveBeenCalled();
 	});
 
-	it("clarity pins dark, keeps the saved font and survives theme menu commands", async () => {
-		localStorage.setItem("dev3-theme", "light");
-		fonts.applyTerminalFontSize(20);
+	it("follows host settings and legacy preset clearing without an echo RPC", () => {
 		appearance.bootstrapAppearancePreset();
-		await appearance.setAppearancePreset("clarity");
-		expect(document.documentElement.dataset.appearancePreset).toBe("clarity");
-		expect(document.documentElement.dataset.theme).toBe("dark");
-		expect(fonts.effectiveTerminalFontSize()).toBe(20);
-		expect(setTmuxTheme).toHaveBeenLastCalledWith({ theme: "dark", preference: "light", appearancePreset: "clarity" });
-		setTmuxTheme.mockClear();
-		await appearance.applyThemePreference("light");
-		expect(document.documentElement.dataset.theme).toBe("dark");
-		expect(setTmuxTheme).not.toHaveBeenCalled();
-		await appearance.setAppearancePreset("default");
+		appearance.syncAppearanceSettings({ theme: "light", appearancePreset: "cmux" } as GlobalSettings);
+		expect(appearance.getThemePreference()).toBe("cmux");
+		window.dispatchEvent(new CustomEvent("rpc:globalSettingsUpdated", { detail: { theme: "system", appearancePreset: "default" } }));
+		expect(appearance.getThemePreference()).toBe("system");
 		expect(document.documentElement.dataset.theme).toBe("light");
+		expect(setTmuxTheme).not.toHaveBeenCalled();
 	});
 
-	it("parses unknown presets as default", () => {
-		expect(appearance.parseAppearancePreset("clarity")).toBe("clarity");
-		expect(appearance.parseAppearancePreset("neon")).toBe("default");
-	});
-
-	it("does not apply or persist a preset until its save succeeds", async () => {
-		localStorage.setItem("dev3-theme", "light");
-		appearance.bootstrapAppearancePreset();
+	it("keeps the successful theme when a later save fails", async () => {
+		await appearance.applyThemePreference("clarity");
 		setTmuxTheme.mockRejectedValueOnce(new Error("offline"));
-		await expect(appearance.setAppearancePreset("cmux")).rejects.toThrow("offline");
-		expect(appearance.getAppearancePreset()).toBe("default");
-		expect(document.documentElement.dataset.theme).toBe("light");
-		expect(localStorage.getItem("dev3-appearance-preset")).toBe("default");
-		expect(fonts.terminalFontStack()).toBe(fonts.DEFAULT_TERMINAL_FONT_STACK);
+		await expect(appearance.applyThemePreference("light")).rejects.toThrow("offline");
+		expect(appearance.getThemePreference()).toBe("clarity");
+		expect(localStorage.getItem("dev3-theme")).toBe("clarity");
 	});
 
-	it("retains active cmux if switching back fails", async () => {
-		appearance.bootstrapAppearancePreset();
-		await appearance.setAppearancePreset("cmux");
-		setTmuxTheme.mockRejectedValueOnce(new Error("offline"));
-		await expect(appearance.setAppearancePreset("default")).rejects.toThrow("offline");
-		expect(appearance.getAppearancePreset()).toBe("cmux");
-		expect(fonts.effectiveTerminalFontSize()).toBe(14);
-	});
-
-	it("hydrates a desktop with no local preset from authoritative saved settings", async () => {
-		appearance.bootstrapAppearancePreset();
-		expect(appearance.getAppearancePreset()).toBe("default");
-		appearance.syncAppearanceSettings({ appearancePreset: "cmux", theme: "light" } as GlobalSettings);
-		expect(appearance.getAppearancePreset()).toBe("cmux");
-		expect(document.documentElement.dataset.theme).toBe("dark");
-		expect(localStorage.getItem("dev3-theme")).toBe("light");
-		expect(setTmuxTheme).not.toHaveBeenCalled();
-		await appearance.setAppearancePreset("default");
-		expect(document.documentElement.dataset.theme).toBe("light");
-	});
-
-	it("applies server settings broadcasts without sending an echo RPC", () => {
-		appearance.bootstrapAppearancePreset();
-		window.dispatchEvent(new CustomEvent("rpc:globalSettingsUpdated", { detail: { appearancePreset: "cmux", theme: "light" } }));
-		expect(appearance.getAppearancePreset()).toBe("cmux");
-		expect(document.documentElement.dataset.theme).toBe("dark");
-		window.dispatchEvent(new CustomEvent("rpc:globalSettingsUpdated", { detail: { appearancePreset: "default", theme: "system" } }));
-		expect(appearance.getAppearancePreset()).toBe("default");
-		expect(document.documentElement.dataset.theme).toBe("light");
-		expect(localStorage.getItem("dev3-theme")).toBe("system");
-		expect(setTmuxTheme).not.toHaveBeenCalled();
+	it("does not let a delayed save response override a newer host theme", async () => {
+		let finish!: () => void;
+		setTmuxTheme.mockImplementationOnce(() => new Promise<void>((resolve) => { finish = resolve; }));
+		const saving = appearance.applyThemePreference("cmux");
+		appearance.syncAppearanceSettings({ theme: "beige", appearancePreset: "default" } as GlobalSettings);
+		finish();
+		await saving;
+		expect(appearance.getThemePreference()).toBe("beige");
+		expect(document.documentElement.dataset.palette).toBe("beige");
 	});
 });

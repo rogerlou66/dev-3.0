@@ -1,7 +1,9 @@
-import { presetForcesDark } from "../shared/appearance-preset";
 import { stopAgentMessageLogWatches } from "./agent-message-log-watch";
+import { probeDevServer, resolveMainViewUrl } from "./main-view-url";
 import { startBoardCopy, stopBoardCopy } from "./board-copy";
+import { startAutoHibernate, stopAutoHibernate } from "./auto-hibernate";
 import { claudeSessionWatches } from "./claude-session-watch";
+import { codexTurnWatches } from "./codex-turn-watch";
 import Electrobun, {
 	ApplicationMenu,
 	PATHS,
@@ -10,14 +12,14 @@ import Electrobun, {
 	Utils,
 } from "electrobun/bun";
 import { startDisplayWatch } from "./display-watch";
-import { handlers, setPushMessage, handleBellAutoStatus, isTaskInProgress, startMergeDetectionPoller, startPRDetectionPoller, handlePaneExited, setAppForeground, isAppForeground, setFocusMode, pushTerminalBell, getActiveContext } from "./rpc-handlers";
+import { handlers, setPushMessage, handleBellAutoStatus, startMergeDetectionPoller, startPRDetectionPoller, handlePaneExited, setAppForeground, isAppForeground, setFocusMode, getActiveContext } from "./rpc-handlers";
 import { applyFreezeDiagnosticsSetting, configureFreezeDiagnostics, recordFreezeDiagnostic, stopFreezeDiagnostics } from "./freeze-diagnostics";
 import { resolve } from "node:path";
 import { startRendererWatchdog } from "./renderer-watchdog";
 import { applyArtifactFreezeRecovery, markArtifactFreezeRecovered, recordArtifactFreezeEvidence } from "./artifact-freeze-recovery";
 import { getLocalVersion } from "./app-version";
 import { loadSettings, loadSettingsSync } from "./settings";
-import { applySavedTmuxPanePreferences, writeTmuxConfigs } from "./tmux/config";
+import { applySavedTmuxPanePreferences, writeTmuxConfigs, tmuxThemeFor } from "./tmux/config";
 import { setCurrentUiTheme } from "./theme-state";
 import { shouldAutoOpenDevTools } from "./devtools-auto-open";
 import { installSignalQuitConfirmation, isQuitConfirmed, markQuitConfirmed, markQuitDialogPending } from "./quit-manager";
@@ -26,6 +28,7 @@ import { adoptNativeWindowsMenu } from "./native-window-menu";
 import { initNativeMouseNav } from "./native-mouse-nav";
 import { handleNotificationClick } from "./notification-click";
 import { createLogger, getLogPath } from "./logger";
+import { dropTaskEnvFromOsLaunch, readParentPid } from "./launch-origin";
 import { writeAppReadyMarker } from "./app-ready-marker";
 import {
 	buildRendererUnavailableDiagnostic,
@@ -38,6 +41,7 @@ import { DEV3_HOME } from "./paths";
 import { resolveUserHome } from "../shared/user-home";
 import { normalizeEnvPath } from "../shared/env-path";
 import { applyFullShellEnvToProcess, getShellRcFiles, getUserShell, resolveShellEnv } from "./shell-env";
+import { resetEnvFromDev3Pane } from "./pane-launch-env";
 import { startSocketServer, stopSocketServer } from "./cli-socket-server";
 import { writeSystemClipboard } from "./system-clipboard";
 import { stopTunnel } from "./cloudflare-tunnel";
@@ -47,7 +51,7 @@ import { retireLowBattery } from "./low-battery";
 import { managedCliWriteAllowed } from "./managed-cli-guard";
 import { ensureCodexConfigFile } from "./codex-config";
 import { ensureWindowsShortcuts } from "./windows-shortcuts";
-import { makeTitle } from "./app-utils";
+import { buildSourceLabel, makeTitle } from "./app-utils";
 import { buildApplicationMenu, getMenuContext, MENU_ACTIONS, onMenuContextChange, type MenuContext } from "../shared/application-menu";
 import { openLogsDirectory } from "./menu-actions";
 import { startLoopMonitor } from "./loop-monitor";
@@ -55,12 +59,12 @@ import { configureHandoffWorker } from "./conversation-handoff-runner";
 import { configureClonefileWorker } from "./cow-clone";
 import { configureWorktreeCleanupWorker } from "./worktree-cleanup-scheduler";
 import { configureClipboardImageWorker } from "./clipboard-image-reader";
-import { shouldActivateLaunchWindow } from "./fresh-start";
+import { shouldOpenLaunchWindowInBackground } from "./fresh-start";
 import { createAppWindow, focusFocusedWindow, getFocusedWindow, getWindowCount, handleDisplayConfigurationChange, loadWindowSession, sendToFocusedWindow, setOpenNewWindow, flushWindowState } from "./window-manager";
 import type { WindowState } from "./window-state";
 import { pushEverywhere } from "./push-targets";
 import electrobunConfig, { cliBinaryName } from "../../electrobun.config";
-import { BUILD_TIME } from "../shared/build-info.generated";
+import { BUILD_BRANCH, BUILD_COMMIT, BUILD_TIME, UPDATES_DISABLED } from "../shared/build-info.generated";
 import { existsSync, writeSync } from "node:fs";
 import { homedir } from "node:os";
 import { rehydrateTaskLifecycles } from "./lifecycle/rehydrate";
@@ -98,6 +102,19 @@ let lastBuildTime = BUILD_TIME;
 log.info(`=== dev-3.0 starting [${lastBuildTime}] ===`);
 log.info("All data at", { dir: DEV3_HOME });
 log.info("Log files", { dir: getLogPath() });
+
+// First: before skills install into the Claude config dir, any tmux server start, or any env read.
+{
+	const removed = resetEnvFromDev3Pane(process.env);
+	if (removed.length > 0) log.info("Started inside a dev3 pane: dropped its launch env", { removed });
+}
+
+// ── macOS: an app `open`ed from a dev3 pane is not that task's guest ──
+// First, before the socket sidecar, launch handoff or any other DEV3_TASK_ID read.
+{
+	const removed = dropTaskEnvFromOsLaunch(process.env, { platform: process.platform, ppid: process.ppid, parentOf: readParentPid });
+	if (removed.length > 0) log.info("Launched by the OS: dropped the task env inherited from a dev3 pane", { removed });
+}
 
 // ── Linux: a relaunch hands off to the running instance (issue #2039) ──
 // Before anything writes shared state: a window-less instance left behind by
@@ -378,7 +395,7 @@ log.info("CLI socket server ready", { path: cliSocketPath });
 }
 
 // Side-effect: starts the PTY WebSocket server (dynamic import so PATH is patched first)
-const { setOnPtyDied, setOnBell, setOnIdle, setOnPaneExited, setOnOsc52Copy, getActiveSessionIds } = await import("./pty-server");
+const { setOnPtyDied, setOnBell, setOnPaneExited, setOnOsc52Copy, getActiveSessionIds } = await import("./pty-server");
 const { setNativeDevServerProbe, setNativePaneRecordsReader, startPortScanPoller, stopPortScanPoller } = await import("./port-scanner");
 const { startResourceMonitor, stopResourceMonitor } = await import("./resource-monitor");
 const { startRateLimitMonitor, stopRateLimitMonitor } = await import("./rate-limit-monitor");
@@ -394,28 +411,17 @@ const { startRateLimitMonitor, stopRateLimitMonitor } = await import("./rate-lim
 	});
 }
 
-const DEV_SERVER_PORT = 5173;
-const DEV_SERVER_URL = `http://localhost:${DEV_SERVER_PORT}`;
-
 // --- Main Window ---
 
 async function getMainViewUrl(): Promise<string> {
 	const channel = await Updater.localInfo.channel();
 	log.info("App channel", { channel });
-	if (channel === "dev") {
-		try {
-			// Bound the probe: fetch() has no default timeout, so a process that
-			// accepts the connection on 5173 but never answers would hang this
-			// await forever — and the window is opened after it, so the app would
-			// boot to nothing. A short timeout falls back to bundled assets.
-			await fetch(DEV_SERVER_URL, { method: "HEAD", signal: AbortSignal.timeout(1000) });
-			log.info(`HMR enabled: Vite dev server at ${DEV_SERVER_URL}`);
-			return DEV_SERVER_URL;
-		} catch {
-			log.warn("Vite dev server not running, falling back to bundled assets");
-		}
-	}
-	return "views://mainview/index.html";
+	return resolveMainViewUrl({
+		channel,
+		env: process.env,
+		probe: probeDevServer,
+		log: { info: (msg) => log.info(msg), warn: (msg) => log.warn(msg) },
+	});
 }
 
 const url = await getMainViewUrl();
@@ -490,12 +496,17 @@ function failDesktopLaunch(timeoutMs: number): void {
 	void hardExit(CLI_EXIT_CODE_RENDERER_UNAVAILABLE);
 }
 
-async function openMainWindow(restore?: WindowState, activate = true) {
+async function openMainWindow(restore?: WindowState, background = false) {
 	const buildChannel = await Updater.localInfo.channel();
 	return createAppWindow({
 		restore,
-		activate,
-		title: makeTitle(APP_VERSION, lastBuildTime, buildChannel),
+		background,
+		title: makeTitle(
+			APP_VERSION,
+			lastBuildTime,
+			buildChannel,
+			buildSourceLabel(BUILD_BRANCH, BUILD_COMMIT, UPDATES_DISABLED || buildChannel === "dev"),
+		),
 		url,
 		handlers: handlers as unknown as Record<string, (...args: unknown[]) => unknown>,
 		onDomReady: async (win) => {
@@ -561,13 +572,12 @@ try {
 const restoreSession = loadWindowSession();
 if (restoreSession.length > 1) log.info("Restoring window session", { windows: restoreSession.length });
 // A dev launch (`bun run dev` / the task dev server) must not pull the user out
-// of whatever they are doing: the window opens without activating the app, so no
-// foreground steal and no Space switch away from a fullscreen app. Only these
-// launch windows — a window the user opens later still comes to the front.
-const activateOnLaunch = shouldActivateLaunchWindow();
-const primaryWindow = await openMainWindow(restoreSession[0], activateOnLaunch);
-log.info("Main window created", { activate: activateOnLaunch });
-for (const state of restoreSession.slice(1)) await openMainWindow(state, activateOnLaunch);
+// of whatever they are doing: the window opens minimized without activating the
+// app. Only these launch windows — a window the user opens later comes to the front.
+const launchInBackground = shouldOpenLaunchWindowInBackground();
+const primaryWindow = await openMainWindow(restoreSession[0], launchInBackground);
+log.info("Main window created", { background: launchInBackground });
+for (const state of restoreSession.slice(1)) await openMainWindow(state, launchInBackground);
 // Creation order decides key focus, so hand it back to the primary window.
 if (restoreSession.length > 1) {
 	try { primaryWindow.focus(); } catch (err) { log.debug("Focusing the restored primary window failed", { error: String(err) }); }
@@ -589,9 +599,9 @@ setFocusMode(loadSettingsSync().focusMode === true);
 const initialAppearance = loadSettingsSync();
 applySavedTmuxPanePreferences(initialAppearance);
 writeTmuxConfigs();
-const initialUiTheme = presetForcesDark(initialAppearance.appearancePreset) ? "dark" : initialAppearance.resolvedTheme ?? "dark";
+const initialUiTheme = initialAppearance.resolvedTheme ?? "dark";
 setCurrentUiTheme(initialUiTheme);
-await (await import("./pty-server")).applyTmuxTheme(initialUiTheme, { appearancePreset: initialAppearance.appearancePreset });
+await (await import("./pty-server")).applyTmuxTheme(tmuxThemeFor(initialAppearance.theme, initialUiTheme), { appearancePreset: initialAppearance.appearancePreset });
 
 // `exposedPortsChanged` rides its own hook because port-tunnels lives below
 // rpc-handlers — same broadcast target as above.
@@ -625,6 +635,7 @@ startRendererWatchdog({
 
 // Reconcile persisted lifecycle hints before background activity starts.
 await rehydrateTaskLifecycles();
+startAutoHibernate();
 
 // Start background merge detection poller
 startMergeDetectionPoller();
@@ -712,38 +723,10 @@ startRateLimitMonitor((name, payload) => {
 	}
 });
 
-// Start the Automations scheduler (scheduled agent runs). The first tick also
-// detects occurrences missed while the app was offline and surfaces them.
-// Runs in headless (`dev3 remote`) too — same main process.
-const { startAutomationsScheduler } = await import("./automations-scheduler");
-startAutomationsScheduler();
-
-// Start the scheduled-launch scheduler ("Start in…" deferred task launches).
-// One-shot fires; the first tick catches up launches that came due offline.
-const { startScheduledLaunchScheduler } = await import("./scheduled-launch-scheduler");
-startScheduledLaunchScheduler();
-
-// Start the scheduled-message scheduler ("Send later" — deliver a queued prompt
-// into a task's live agent). One-shot; the first tick catches up messages that
-// came due while the app was offline (fires late + notifies).
-const { startScheduledMessageScheduler } = await import("./scheduled-message-scheduler");
-startScheduledMessageScheduler();
-
-// Start the keep-alive watchdog — auto-revives tasks the user opted into when
-// their agent conversation dies (exit / rate limit / network). Runs headless too.
-const { startTaskKeepAliveScheduler } = await import("./task-keep-alive-scheduler");
-startTaskKeepAliveScheduler();
-
-// Daily `doctor --worktrees --prune-older-than 14d` — first check an hour after
-// launch, never at startup; the last run is persisted so restarts do not repeat it.
-const { startWorktreeCleanupScheduler } = await import("./worktree-cleanup-scheduler");
-startWorktreeCleanupScheduler();
-
-// Start the focus tracker — accumulates real UI attention time per task (the
-// "your time" metric on the Productivity dashboard) from the foreground +
-// idle + active-context signals the renderer already reports. Runs headless too.
-const { startFocusTracker, stopFocusTracker } = await import("./focus-tracker");
-startFocusTracker();
+// Every clock-driven background job (automations, "Start in", "Send later", keep-alive,
+// worktree cleanup, focus tracking). headless-entry.ts starts the same set the same way.
+const { startBackgroundSchedulers, stopBackgroundSchedulers } = await import("./background-schedulers");
+startBackgroundSchedulers();
 
 // Wire PTY death notifications. This is what replaces a dead terminal with the
 // "session ended" screen, so it has to reach an attached browser too — without it
@@ -773,8 +756,7 @@ setOnBell((sessionKey) => {
 		// Project terminals are plain shells — skip bell/auto-status logic
 		if (sessionKey.startsWith("project-")) return;
 
-		log.debug("Terminal bell, notifying renderer", { taskId: sessionKey.slice(0, 8) });
-		pushTerminalBell(sessionKey);
+		log.debug("Terminal bell", { taskId: sessionKey.slice(0, 8) });
 		// Auto-move task from "in-progress" to "user-questions" on bell
 		handleBellAutoStatus(sessionKey).catch((err) => {
 			log.error("handleBellAutoStatus unhandled error", { error: String(err) });
@@ -786,29 +768,6 @@ setOnBell((sessionKey) => {
 			stack: (err as Error)?.stack ?? "no stack",
 		});
 	}
-});
-
-// Wire terminal idle notifications (red badge only, no status transition)
-// Only fires for tasks that are currently "in-progress" — idle terminals
-// in other statuses (review, todo, etc.) are expected and not noteworthy.
-setOnIdle((sessionKey) => {
-	// Project terminals have no task status — skip idle notifications
-	if (sessionKey.startsWith("project-")) return;
-
-	isTaskInProgress(sessionKey).then((inProgress) => {
-		if (!inProgress) return;
-		try {
-			log.debug("Terminal idle, notifying renderer", { taskId: sessionKey.slice(0, 8) });
-			pushTerminalBell(sessionKey);
-		} catch (err) {
-			log.error("Failed to handle terminal idle", {
-				taskId: sessionKey.slice(0, 8),
-				error: String(err),
-			});
-		}
-	}).catch((err) => {
-		log.error("isTaskInProgress failed in idle handler", { error: String(err) });
-	});
 });
 
 setOnOsc52Copy((payload) => {
@@ -847,10 +806,12 @@ function runGlobalQuitCleanup(): void {
 	stopAgentMessageLogWatches();
 	stopBoardCopy();
 	claudeSessionWatches.close();
+	codexTurnWatches.close();
 	// Snapshot window geometry so the next launch reopens on the same screen.
 	try { flushWindowState(); } catch (err) { log.warn("flushWindowState failed", { error: String(err) }); }
+	stopAutoHibernate();
 	try { stopPortScanPoller(); } catch (err) { log.warn("stopPortScanPoller failed", { error: String(err) }); }
-	try { stopFocusTracker(); } catch (err) { log.warn("stopFocusTracker failed", { error: String(err) }); }
+	try { void stopBackgroundSchedulers(); } catch (err) { log.warn("stopBackgroundSchedulers failed", { error: String(err) }); }
 	try { stopResourceMonitor(); } catch (err) { log.warn("stopResourceMonitor failed", { error: String(err) }); }
 	try { stopRateLimitMonitor(); } catch (err) { log.warn("stopRateLimitMonitor failed", { error: String(err) }); }
 	try { stopSocketServer(); } catch (err) { log.warn("stopSocketServer failed", { error: String(err) }); }

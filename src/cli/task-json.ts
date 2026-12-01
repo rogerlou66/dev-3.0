@@ -1,6 +1,8 @@
 import type { PRCIStatus, PRMergeState, PRReviewDecision, Task, TaskEpicRef, TaskHistoryEntry, TaskNote, TaskOriginParent } from "../shared/types";
+import { formatTaskRefFor } from "../shared/task-refs";
 import { DEFAULT_PRIORITY, STATUS_LABELS, getTaskOverview, getTaskTitle, taskCompletesManually, taskOrigin } from "../shared/types";
 import { allPullRequests } from "../shared/task-pull-requests";
+import type { TaskDependencyInfo } from "../shared/task-dependencies";
 
 /**
  * `dev3 task show --json` is a public contract, so it is a projection with a
@@ -8,6 +10,10 @@ import { allPullRequests } from "../shared/task-pull-requests";
  * script reading `description` must not break when one does. Additive changes
  * keep `schemaVersion`; removing or renaming a field bumps it.
  */
+/** What `dev3 current` and `task show` print for an opted-in task. */
+export const SELF_COMPLETION_HINT = "on - `dev3 task move --status completed --force` completes it without asking the user";
+export const MANUAL_COMPLETION_HINT = "on - the user closes this task; request completion only when they ask";
+
 export const TASK_SHOW_JSON_SCHEMA_VERSION = 1;
 
 export interface TaskShowJson {
@@ -29,6 +35,7 @@ export interface TaskShowJson {
 	taskType: string | null;
 	draft: boolean;
 	manualCompletion: boolean;
+	selfCompletion: boolean;
 	branch: string | null;
 	baseBranch: string;
 	worktree: string | null;
@@ -52,6 +59,21 @@ export interface TaskShowJson {
 		autoMergeEnabled: boolean | null;
 		unresolvedCount: number | null;
 		cachedAt: string;
+	} | null;
+	/**
+	 * A To Do task's "start after" condition, or null. `armedByTaskId` is null when
+	 * a person armed it (direct start) and set when an agent did (start asks first).
+	 */
+	startAfter: { taskId: string; seq: number; until: string; armedByTaskId: string | null; armedAt: string } | null;
+	/**
+	 * Dependency links, or null when the task has none in either direction.
+	 * `state` is `blocked` while a task in `dependsOn` is open, `ready` once none is. A dependency whose
+	 * every variant finished without completing has `state: "cancelled"`: it no longer blocks.
+	 */
+	dependencies: {
+		state: "none" | "blocked" | "ready";
+		dependsOn: Array<{ taskId: string; seq: number; title: string; status: string; open: boolean; state: "open" | "done" | "cancelled" }>;
+		blocks: Array<{ taskId: string; seq: number; title: string; status: string }>;
 	} | null;
 	/** The agent, terminal and dev server are stopped until the task is woken. */
 	hibernated: boolean;
@@ -77,7 +99,7 @@ export interface TaskShowJson {
 }
 
 /** The task as `task.show` returns it: the stored task plus its resolved parent. */
-export type ShownTask = Task & { originParent?: TaskOriginParent | null; epic?: TaskEpicRef | null };
+export type ShownTask = Task & { originParent?: TaskOriginParent | null; epic?: TaskEpicRef | null; dependencyInfo?: TaskDependencyInfo };
 
 function epicJson(task: ShownTask): TaskShowJson["epic"] {
 	if (!task.epicId) return null;
@@ -106,8 +128,9 @@ export function describeTaskOrigin(task: ShownTask): string | null {
 	if (origin.kind === "import") return "a conversation import";
 	const parent = task.originParent;
 	if (!parent) return `a task (deleted) — ${origin.taskId.slice(0, 8)}`;
-	const seq = parent.variantIndex !== null ? `${parent.seq}-${parent.variantIndex}` : String(parent.seq);
-	return `#${seq} · ${parent.projectName} — ${parent.title} (seq:${parent.seq}, ${parent.id.slice(0, 8)})`;
+	const variant = parent.variantIndex !== null ? ` v${parent.variantIndex}` : "";
+	const ref = formatTaskRefFor(parent.seq, parent.projectId, task.projectId);
+	return `${ref}${variant} · ${parent.projectName} — ${parent.title} (${parent.id.slice(0, 8)})`;
 }
 
 function prStatusJson(task: Task): TaskShowJson["prStatus"] {
@@ -142,6 +165,7 @@ export function buildTaskShowJson(task: ShownTask, opts: { notes?: boolean; hist
 		taskType: task.taskType ?? null,
 		draft: task.draft === true,
 		manualCompletion: taskCompletesManually(task),
+		selfCompletion: task.selfCompletion === true,
 		branch: task.branchName ?? null,
 		baseBranch: task.baseBranch,
 		worktree: task.worktreePath ?? null,
@@ -154,6 +178,22 @@ export function buildTaskShowJson(task: ShownTask, opts: { notes?: boolean; hist
 			number, url, title: title ?? null, state: state ?? null,
 		})),
 		prStatus: prStatusJson(task),
+		startAfter: task.launchAfter && task.status === "todo"
+			? {
+				taskId: task.launchAfter.taskId,
+				seq: task.launchAfter.seq,
+				until: task.launchAfter.until,
+				armedByTaskId: task.launchAfter.armedBy?.taskId ?? null,
+				armedAt: task.launchAfter.armedAt,
+			}
+			: null,
+		dependencies: task.dependencyInfo
+			? {
+				state: task.dependencyInfo.verdict,
+				dependsOn: task.dependencyInfo.dependsOn.map(({ taskId, seq, title, status, state }) => ({ taskId, seq, title, status, open: state === "open", state })),
+				blocks: task.dependencyInfo.blocks,
+			}
+			: null,
 		hibernated: task.hibernated === true,
 		keepAlive: task.keepAlive ? { enabled: task.keepAlive.enabled, status: task.keepAlive.status ?? "watching" } : null,
 		createdAt: task.createdAt,

@@ -27,12 +27,12 @@ export {
 	queueTerminalFocusToast,
 	queueTerminalFocusAttention,
 	dropQueuedAttention,
+	dropQueuedQuestionsAttention,
 	isProjectSilenced,
 	setStreamerPrivacy,
 	pushCliToast,
 	pushAgentMessage,
 	pushCliAttention,
-	pushTerminalBell,
 	pushCliShowImage,
 	pushCliShowArtifact,
 } from "./rpc-handlers/shared";
@@ -52,7 +52,6 @@ export {
 	createTask,
 	deleteTask,
 	handleBellAutoStatus,
-	isTaskInProgress,
 	launchTaskWithAgentChoice,
 	moveTask,
 	resetTaskToTodo,
@@ -83,18 +82,23 @@ import { portTunnelHandlers } from "./rpc-handlers/port-tunnels";
 import { conversationSearchHandlers } from "./rpc-handlers/conversation-search-handlers";
 import { conversationImportHandlers } from "./rpc-handlers/conversation-import-handlers";
 import { productivityStatsHandlers } from "./rpc-handlers/productivity-stats";
+import { libraryHandlers } from "./rpc-handlers/library";
 import { agentUsageHandlers } from "./rpc-handlers/agent-usage";
 import { automationsHandlers } from "./rpc-handlers/automations";
 import { modelCatalogHandlers } from "./rpc-handlers/model-catalog";
 import { pxpipeProxyHandlers } from "./rpc-handlers/pxpipe-proxy";
+import { claudeModsHandlers } from "./rpc-handlers/claude-mods";
 import { agentAccountHandlers } from "./rpc-handlers/agent-accounts";
 import { prCommentsHandlers } from "./rpc-handlers/pr-comments";
 import { artifactMessageHandlers } from "./rpc-handlers/artifact-messages";
 import { liveArtifactHandlers } from "./rpc-handlers/live-artifacts";
 import { taskPanesHandlers } from "./rpc-handlers/task-panes";
 import { spacesHandlers } from "./rpc-handlers/spaces";
+import { boardViewsHandlers } from "./rpc-handlers/board-views";
+import { extensionsHandlers } from "./rpc-handlers/extensions";
 import { epicsHandlers } from "./rpc-handlers/epics";
 import { secretHandlers } from "./rpc-handlers/secrets";
+import { heldAgentMessageHandlers } from "./rpc-handlers/held-agent-messages";
 
 export const handlers = {
 	...secretHandlers,
@@ -113,15 +117,20 @@ export const handlers = {
 	...conversationSearchHandlers,
 	...conversationImportHandlers,
 	...productivityStatsHandlers,
+	...libraryHandlers,
 	...agentUsageHandlers,
 	...automationsHandlers,
 	...modelCatalogHandlers,
 	...pxpipeProxyHandlers,
+	...claudeModsHandlers,
 	...agentAccountHandlers,
 	...prCommentsHandlers,
 	...artifactMessageHandlers,
 	...liveArtifactHandlers,
 	...taskPanesHandlers,
 	...spacesHandlers,
+	...boardViewsHandlers,
+	...extensionsHandlers,
 	...epicsHandlers,
+	...heldAgentMessageHandlers,
 };

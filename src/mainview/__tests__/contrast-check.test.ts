@@ -14,7 +14,7 @@
  * Failure output names the pair, measured Lc, and the floor it missed.
  */
 
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
@@ -301,5 +301,101 @@ describe("accent-fill — white text contrast (|Lc| ≥ 75) — regression", () 
 		const fill = lightRgb("accent-fill");
 		const lc = apcaContrast(white, fill);
 		expect(Math.abs(lc), `light/accent-fill white: Lc ${lc.toFixed(1)}`).toBeGreaterThanOrEqual(75);
+	});
+});
+
+// ─── 7. Task role band (decisions/2026/11/06/coordinator-role-band-not-a-hue.md) ──
+
+describe("role band — discernible from the card and the sidebar row (|Lc| ≥ 15)", () => {
+	const white: RGB = [255, 255, 255];
+	const themes = [
+		["dark", darkRgb, darkCard],
+		["light", lightRgb, lightCard],
+	] as const;
+
+	for (const [theme, rgb, card] of themes) {
+		const raised = rgb("surface-raised");
+		const cleanupOn = (bg: RGB) => compositeOver(rgb("text-primary"), 0.3, bg);
+
+		it(`${theme}: white on accent-fill clears the non-body floor (|Lc| ≥ 60)`, () => {
+			const lc = apcaContrast(white, rgb("accent-fill"));
+			expect(Math.abs(lc), lcLabel(white, rgb("accent-fill"), `${theme}/band ink`)).toBeGreaterThanOrEqual(60);
+		});
+
+		it(`${theme}: coordinator band vs card and vs raised`, () => {
+			for (const bg of [card, raised]) {
+				expect(Math.abs(apcaContrast(rgb("accent-fill"), bg)), lcLabel(rgb("accent-fill"), bg, `${theme}/band`)).toBeGreaterThanOrEqual(15);
+			}
+		});
+
+		it(`${theme}: coordinator halo ring (accent/.5 over card) vs card`, () => {
+			const ring = compositeOver(rgb("accent"), 0.5, card);
+			expect(Math.abs(apcaContrast(ring, card)), lcLabel(ring, card, `${theme}/halo`)).toBeGreaterThanOrEqual(15);
+		});
+
+		it(`${theme}: coordinator title ink (accent-emphasis) on the row surfaces`, () => {
+			const ink = rgb("accent-emphasis");
+			for (const bg of [rgb("surface-base"), raised, rgb("surface-overlay")]) {
+				expect(Math.abs(apcaContrast(ink, bg)), lcLabel(ink, bg, `${theme}/coordinator title`)).toBeGreaterThanOrEqual(60);
+			}
+			// The selected switcher row (accent/15 over overlay) measures 58-68.
+			const selected = compositeOver(rgb("accent"), 0.15, rgb("surface-overlay"));
+			expect(Math.abs(apcaContrast(ink, selected)), lcLabel(ink, selected, `${theme}/coordinator title, selected`)).toBeGreaterThanOrEqual(55);
+		});
+
+		it(`${theme}: coordinator title ink on the Active Tasks row, hovered and selected`, () => {
+			const ink = rgb("accent-emphasis");
+			const hovered = rgb("surface-elevated-hover");
+			expect(Math.abs(apcaContrast(ink, hovered)), lcLabel(ink, hovered, `${theme}/sidebar title, hover`)).toBeGreaterThanOrEqual(60);
+			// Selected row (bg-accent/20 over the sidebar's base) measures 62 dark, 58 light.
+			const selected = compositeOver(rgb("accent"), 0.2, rgb("surface-base"));
+			expect(Math.abs(apcaContrast(ink, selected)), lcLabel(ink, selected, `${theme}/sidebar title, selected`)).toBeGreaterThanOrEqual(55);
+		});
+
+		it(`${theme}: board-cleanup band (fg/30) vs card and vs raised`, () => {
+			for (const bg of [card, raised]) {
+				expect(Math.abs(apcaContrast(cleanupOn(bg), bg)), lcLabel(cleanupOn(bg), bg, `${theme}/cleanup band`)).toBeGreaterThanOrEqual(15);
+			}
+		});
+
+		it(`${theme}: board-cleanup ink (text-fg) on its band clears the non-body floor (|Lc| ≥ 60)`, () => {
+			const band = cleanupOn(card);
+			expect(Math.abs(apcaContrast(rgb("text-primary"), band)), lcLabel(rgb("text-primary"), band, `${theme}/cleanup ink`)).toBeGreaterThanOrEqual(60);
+		});
+	}
+});
+
+// ─── White ink must sit on a *-fill token ───────────────────────────────────
+// The bare status tokens double as text colours, so they stay light on dark paper:
+// white on dark --danger is 2.29:1 and on dark --accent 2.98:1. Classes can sit a
+// few lines apart in a template literal, so each text-white line checks its neighbours.
+// A /50+ opacity counts too: accent-fill/80 over the light overlay is only 3.7:1.
+
+describe("white ink sits on a fill token, never on a bare status colour", () => {
+	const root = resolve(__dirname, "..");
+	const bareFill = /(?<![\w:-])bg-(accent|danger|success|warning)(?:(?![\w/-])|(?:-fill)?\/(?:[5-9]\d|100)(?!\d))/;
+	const sources = (readdirSync(root, { recursive: true }) as string[])
+		.filter((f) => /\.tsx?$/.test(f) && !f.includes("__tests__"));
+
+	it("flags a bare or translucent fill and lets a solid fill or a faint tint through", () => {
+		for (const cls of ["bg-accent", "bg-danger/80", "bg-accent-fill/80", "bg-success/100"]) {
+			expect(bareFill.test(`px-4 ${cls} text-white`), cls).toBe(true);
+		}
+		for (const cls of ["bg-accent-fill", "hover:bg-accent-fill-hover", "bg-accent/15", "bg-success/10"]) {
+			expect(bareFill.test(`px-4 ${cls} text-white`), cls).toBe(false);
+		}
+	});
+
+	it("finds no text-white beside a bare bg-accent, bg-danger, bg-success or bg-warning", () => {
+		const hits: string[] = [];
+		for (const file of sources) {
+			const lines = readFileSync(resolve(root, file), "utf-8").split("\n");
+			lines.forEach((line, i) => {
+				if (line.includes("text-white") && lines.slice(Math.max(0, i - 4), i + 5).some((l) => bareFill.test(l))) {
+					hits.push(`${file}:${i + 1}`);
+				}
+			});
+		}
+		expect(hits, "use bg-<tone>-fill / hover:bg-<tone>-fill-hover under text-white").toEqual([]);
 	});
 });

@@ -1,19 +1,36 @@
-import { parseAppearancePreset } from "../shared/appearance-preset";
+import { upstreamAntigravityReferences } from "../shared/antigravity-references";
+import { readThemePreference, resolveThemePreference, themeAppearancePreset } from "../shared/appearance-preset";
 import { existsSync, linkSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
+import { normalizeAutoHibernateMinutes, normalizeAutoHibernateConfirmMinutes } from "../shared/auto-hibernate";
 import type { GlobalSettings, ShortcutOverride } from "../shared/types";
 import { DEFAULT_AGENTS, DEFAULT_CLAUDE_CONFIG_ID, DEFAULT_RESOURCE_LEVELS, DEPRECATED_DEFAULT_CONFIG_REMAP } from "../shared/types";
 import { hasEnvLineBreak, sanitizeEnvMap } from "../shared/env-text";
 import { recordFavoriteUsage, sanitizeFavorites } from "../shared/favorites";
 import { sanitizePollingSettings } from "../shared/polling-settings";
-import { normalizeSimplifiedInterface, SIMPLIFY_VIEW_PRESET_IDS } from "../shared/simplified-interface";
+import {
+	DEFAULT_LOG_RETENTION_DAYS,
+	LOG_RETENTION_CHANGED_MESSAGE,
+	isRetentionDayCount,
+	sanitizeLogRetention,
+	storedLogRetention,
+	type LogRetentionValue,
+} from "../shared/log-retention";
+import { normalizeSimplifiedInterface } from "../shared/simplified-interface";
+import { resolveNeedsYouSoundToggles } from "../shared/task-sound-statuses";
 import { withFileLock } from "./file-lock";
 import { createLogger } from "./logger";
 import { DEV3_HOME } from "./paths";
+import { clampBeigeTone } from "../shared/beige-palette";
 
 const log = createLogger("settings");
 
 const SETTINGS_FILE = `${DEV3_HOME}/settings.json`;
+/** App-wide Auto exclusions live beside settings.json, not only in it: every released build
+ *  rewrites settings.json from a key whitelist that predates them, so one boot of an older
+ *  build would silently re-admit an excluded login. See the `auto-account-exclusions-sidecar` record. */
+const AUTO_EXCLUSIONS_FILE = `${DEV3_HOME}/auto-account-exclusions.json`;
+const AUTO_EXCLUSIONS_VERSION = 1;
 
 // `GlobalSettings` has a single source of truth in `src/shared/types.ts` (it is
 // the RPC schema type shared with the renderer). Re-export it here so this
@@ -59,6 +76,25 @@ function sanitizeHiddenControls(raw: unknown): string[] | undefined {
 	return ids.length > 0 ? ids : undefined;
 }
 
+/** Shape-checked; ids stay opaque (an extension's item may not be loaded yet). Empty ⇒ undefined. */
+function sanitizeTaskHeaderLayout(raw: unknown): GlobalSettings["taskHeaderLayout"] {
+	if (!raw || typeof raw !== "object") return undefined;
+	const value = raw as Record<string, unknown>;
+	const order: Record<string, string[]> = {};
+	if (value.order && typeof value.order === "object") {
+		for (const [region, ids] of Object.entries(value.order as Record<string, unknown>)) {
+			const clean = sanitizeHiddenControls(ids);
+			if (clean) order[region] = clean;
+		}
+	}
+	const layout = {
+		order: Object.keys(order).length > 0 ? order : undefined,
+		overflow: sanitizeHiddenControls(value.overflow),
+		pinned: sanitizeHiddenControls(value.pinned),
+	};
+	return layout.order || layout.overflow || layout.pinned ? layout : undefined;
+}
+
 /**
  * `provider: "custom"` survives even with a blank command: the user's choice
  * to leave Cloudflare must fail closed (no tunnel starts, the UI says the
@@ -79,6 +115,7 @@ const DEFAULT_SETTINGS: GlobalSettings = {
 	defaultConfigId: DEFAULT_CLAUDE_CONFIG_ID,
 	taskSortOrder: "oldest-first",
 	autoCleanupTaskHistory: false,
+	autoHibernateMinutes: 0,
 };
 
 const ALL_BUILTIN_CONFIG_IDS = new Set(DEFAULT_AGENTS.flatMap((a) => a.configurations.map((c) => c.id)));
@@ -112,6 +149,12 @@ function normalizeAutoAccountDefault(raw: unknown): GlobalSettings["autoAccountD
 	return Object.keys(out).length ? out : undefined;
 }
 
+function normalizeAutoAccountExclusions(raw: unknown): string[] | undefined {
+	if (!Array.isArray(raw)) return undefined;
+	const keys = [...new Set(raw.filter((v): v is string => typeof v === "string" && v.length > 0))];
+	return keys.length ? keys : undefined;
+}
+
 /** Keep only positive finite numbers under known keys; nothing left ⇒ undefined (all defaults). */
 function sanitizeResourceLevels(raw: unknown): GlobalSettings["resourceLevels"] {
 	if (!raw || typeof raw !== "object") return undefined;
@@ -133,13 +176,19 @@ function normalizeAgentEnvDefaults(val: unknown): Record<string, string> | undef
 function normalizeSettings(data: Record<string, unknown>): GlobalSettings {
 	// eslint-disable-next-line @typescript-eslint/no-explicit-any
 	const d = data as any;
-	return {
+	const preference = readThemePreference(d);
+	const resolvedTheme = preference && preference !== "system"
+		? resolveThemePreference(preference, false)
+		: d.resolvedTheme === "light" || d.resolvedTheme === "dark" ? d.resolvedTheme : undefined;
+	return upstreamAntigravityReferences({
 		defaultAgentId: d.defaultAgentId ?? DEFAULT_SETTINGS.defaultAgentId,
 		defaultConfigId: resolveDefaultConfigId(d.defaultConfigId),
 		taskSortOrder: d.taskSortOrder === "newest-first" ? "newest-first" : "oldest-first",
-		appearancePreset: parseAppearancePreset(d.appearancePreset),
-		theme: d.theme === "light" || d.theme === "system" || d.theme === "dark" ? d.theme : undefined,
-		resolvedTheme: d.resolvedTheme === "light" || d.resolvedTheme === "dark" ? d.resolvedTheme : undefined,
+		appearancePreset: themeAppearancePreset(preference),
+		theme: preference,
+		resolvedTheme,
+		beigeDepth: typeof d.beigeDepth === "number" ? clampBeigeTone({ depth: d.beigeDepth }).depth : undefined,
+		beigeWarmth: typeof d.beigeWarmth === "number" ? clampBeigeTone({ warmth: d.beigeWarmth }).warmth : undefined,
 		// Preserve the retired analytics id for older versions sharing settings.json.
 		analyticsDistinctId: typeof d.analyticsDistinctId === "string" && d.analyticsDistinctId
 			? d.analyticsDistinctId
@@ -151,16 +200,20 @@ function normalizeSettings(data: Record<string, unknown>): GlobalSettings {
 			: undefined,
 		cloneBaseDirectory: d.cloneBaseDirectory ?? undefined,
 		autoConfigureNewProjects: d.autoConfigureNewProjects === true ? true : undefined,
+		newProjectsStoreInProject: d.newProjectsStoreInProject === true ? true : undefined,
 		customBinaryPaths: d.customBinaryPaths ?? undefined,
 		agentBinaryPaths: d.agentBinaryPaths ?? undefined,
 		agentCustomBinaryPaths: d.agentCustomBinaryPaths ?? undefined,
+		strictAgentCustomBinaryPaths: d.strictAgentCustomBinaryPaths ?? undefined,
 		playSoundOnTaskComplete: d.playSoundOnTaskComplete ?? true,
-		playSoundOnTaskNeedsYou: d.playSoundOnTaskNeedsYou === true ? true : undefined,
+		...resolveNeedsYouSoundToggles(d),
 		externalApps: Array.isArray(d.externalApps) ? d.externalApps : undefined,
 		tipsDisabled: d.tipsDisabled === true ? true : undefined,
 		helpModeDiscovered: d.helpModeDiscovered === true ? true : undefined,
 		completedTours: Array.isArray(d.completedTours) ? d.completedTours.filter((id: unknown): id is string => typeof id === "string") : undefined,
 		taskOpenMode: d.taskOpenMode === "fullscreen" ? "fullscreen" : undefined,
+		// Default-off opt-in — only an explicit true is stored.
+		digitsFollowSpaces: d.digitsFollowSpaces === true ? true : undefined,
 		terminalPathOpenMode:
 			d.terminalPathOpenMode === "preview" ||
 			d.terminalPathOpenMode === "system" ||
@@ -182,6 +235,9 @@ function normalizeSettings(data: Record<string, unknown>): GlobalSettings {
 		// Default = the dev3 template, so only the two other modes are stored.
 		artifactTemplate: d.artifactTemplate === "off" || d.artifactTemplate === "custom" ? d.artifactTemplate : undefined,
 		artifactTemplatePath: typeof d.artifactTemplatePath === "string" && d.artifactTemplatePath.trim() ? d.artifactTemplatePath.trim() : undefined,
+		// Default-on toggle — only an explicit false is a stored opt-out.
+		remoteConfirmTabClose: d.remoteConfirmTabClose === false ? false : undefined,
+		remoteAutoFullscreen: d.remoteAutoFullscreen === false ? false : undefined,
 		preventSleepWhileRunning: d.preventSleepWhileRunning ?? undefined,
 		skipQuitDialog: d.skipQuitDialog === true ? true : undefined,
 		importShellEnv: d.importShellEnv === false ? false : undefined,
@@ -202,12 +258,16 @@ function normalizeSettings(data: Record<string, unknown>): GlobalSettings {
 		focusMode: d.focusMode === true ? true : undefined,
 		// Default-on toggle — only an explicit false is a stored opt-out.
 		agentRateLimitTracking: d.agentRateLimitTracking === false ? false : undefined,
+		statusLineShowAccount: d.statusLineShowAccount === true ? true : undefined,
 		autoAccountDefault: normalizeAutoAccountDefault(d.autoAccountDefault),
+		autoAccountExclusions: normalizeAutoAccountExclusions(d.autoAccountExclusions),
 		// Boolean preference — both true (watch) and false (don't watch) are
 		// meaningful stored choices, so preserve either; only undefined drops.
 		watchByDefault: typeof d.watchByDefault === "boolean" ? d.watchByDefault : undefined,
 		// Default-on toggle — only an explicit false is a stored opt-out.
 		suggestCompletingTasksAfterMerge: d.suggestCompletingTasksAfterMerge === false ? false : undefined,
+		// Only the non-default choice is stored.
+		completionOfferStyle: d.completionOfferStyle === "inline" ? "inline" : undefined,
 		// 0 is a meaningful stored value ("never auto-approve"), so only a missing
 		// or nonsensical entry falls back to the built-in default.
 		agentLaunchAutoApproveMinutes:
@@ -219,6 +279,8 @@ function normalizeSettings(data: Record<string, unknown>): GlobalSettings {
 		resourceLevels: sanitizeResourceLevels(d.resourceLevels),
 		// Retired preference: preserve the opt-out for older co-installed versions.
 		prOriginTaskLink: d.prOriginTaskLink === false ? false : undefined,
+		autoHibernateMinutes: normalizeAutoHibernateMinutes(d.autoHibernateMinutes),
+		autoHibernateConfirmMinutes: normalizeAutoHibernateConfirmMinutes(d.autoHibernateConfirmMinutes),
 		agentsLayoutRevision: typeof d.agentsLayoutRevision === "number" ? d.agentsLayoutRevision : undefined,
 		// Default-off experimental toggle — only an explicit true is a stored opt-in.
 		pxpipeProxyEnabled: d.pxpipeProxyEnabled === true ? true : undefined,
@@ -245,12 +307,15 @@ function normalizeSettings(data: Record<string, unknown>): GlobalSettings {
 			simplifiedMode: typeof d.simplifiedMode === "boolean" ? d.simplifiedMode : undefined,
 		}),
 		simplifiedModeSource: d.simplifiedModeSource === "fresh" ? "fresh" : "existing",
+		taskHeaderLayout: sanitizeTaskHeaderLayout(d.taskHeaderLayout),
 		// Default-on beta toggle — both booleans are stored, because an explicit
 		// false is the user opting out and must not collapse into "never chose".
 		experimentalAgentTraffic:
 			typeof d.experimentalAgentTraffic === "boolean" ? d.experimentalAgentTraffic : undefined,
 		// Cleanup is opt-in for both new and existing installations.
 		autoCleanupTaskHistory: d.autoCleanupTaskHistory === true,
+		logRetentionDays: sanitizeLogRetention(d.logRetentionDays),
+		leanAgentProtocol: d.leanAgentProtocol === true ? true : undefined,
 		// Default-off local diagnostics — only an explicit true is a stored opt-in.
 		freezeDiagnosticsEnabled: d.freezeDiagnosticsEnabled === true ? true : undefined,
 		// Only a recorded pick survives; anything else falls back to the default view.
@@ -276,17 +341,15 @@ function normalizeSettings(data: Record<string, unknown>): GlobalSettings {
 		coordinatorConfigId: typeof d.coordinatorConfigId === "string" && d.coordinatorConfigId
 			? resolveDefaultConfigId(d.coordinatorConfigId)
 			: undefined,
-	};
+	});
 }
 
 function missingSettingsDefaults(): GlobalSettings {
 	const fresh = !existsSync(`${DEV3_HOME}/projects.json`) && !existsSync(`${DEV3_HOME}/data`);
 	const settings: GlobalSettings = {
 		...DEFAULT_SETTINGS,
-		simplifiedMode: fresh,
 		simplifiedModeSource: fresh ? "fresh" : "existing",
-		personalHiddenControls: [],
-		hiddenControls: fresh ? [...SIMPLIFY_VIEW_PRESET_IDS] : [],
+		...normalizeSimplifiedInterface({ simplifiedMode: fresh, personalHiddenControls: [] }),
 	};
 	mkdirSync(DEV3_HOME, { recursive: true });
 	const temporary = `${SETTINGS_FILE}.initial-${randomUUID()}`;
@@ -304,11 +367,32 @@ function missingSettingsDefaults(): GlobalSettings {
 	}
 }
 
+/** The sidecar's keys, or null when there is no readable sidecar (the settings.json copy then stands). */
+function readAutoExclusionsSidecar(): string[] | null {
+	try {
+		if (!existsSync(AUTO_EXCLUSIONS_FILE)) return null;
+		const raw = JSON.parse(readFileSync(AUTO_EXCLUSIONS_FILE, "utf-8")) as { version?: unknown; keys?: unknown };
+		// A newer schema is left alone: the settings.json copy is safer than a guess.
+		if (raw?.version !== AUTO_EXCLUSIONS_VERSION || !Array.isArray(raw.keys)) return null;
+		return normalizeAutoAccountExclusions(raw.keys) ?? [];
+	} catch (err) {
+		log.warn("Failed to read the Auto exclusions file", { error: String(err) });
+		return null;
+	}
+}
+
+/** The sidecar wins: settings.json may have lost its copy to an older build's save. */
+function withAutoExclusionsSidecar(settings: GlobalSettings): GlobalSettings {
+	const keys = readAutoExclusionsSidecar();
+	if (keys === null) return settings;
+	return { ...settings, autoAccountExclusions: keys.length ? keys : undefined };
+}
+
 export async function loadSettings(): Promise<GlobalSettings> {
 	try {
 		const file = Bun.file(SETTINGS_FILE);
-		if (!(await file.exists())) return missingSettingsDefaults();
-		return normalizeSettings(await file.json());
+		if (!(await file.exists())) return withAutoExclusionsSidecar(missingSettingsDefaults());
+		return withAutoExclusionsSidecar(normalizeSettings(await file.json()));
 	} catch (err) {
 		log.error("Failed to load settings", { error: String(err) });
 		return { ...DEFAULT_SETTINGS };
@@ -316,12 +400,52 @@ export async function loadSettings(): Promise<GlobalSettings> {
 }
 
 
-export async function saveSettings(settings: GlobalSettings): Promise<void> {
+/** The on-disk retention differs from what the caller based its change on. */
+export class LogRetentionChangedError extends Error {
+	constructor() {
+		super(LOG_RETENTION_CHANGED_MESSAGE);
+		this.name = "LogRetentionChangedError";
+	}
+}
+
+/** The retention a raw settings object holds, or undefined when the field holds something unknown. */
+function interpretStoredRetention(raw: Record<string, unknown> | null): LogRetentionValue | undefined {
+	if (!raw) return undefined;
+	const field = raw.logRetentionDays;
+	if (field === undefined) return DEFAULT_LOG_RETENTION_DAYS;
+	return field === "forever" || isRetentionDayCount(field) ? field : undefined;
+}
+
+/**
+ * `logRetentionDays` is host-owned: an ordinary save writes back whatever the file
+ * holds, verbatim, ignoring the field in `settings`. Only `retention` changes it, and
+ * only while the file still holds `expectedCurrent`; otherwise nothing is written.
+ */
+export async function saveSettings(
+	settings: GlobalSettings,
+	retention?: { value: LogRetentionValue; expectedCurrent: LogRetentionValue },
+): Promise<void> {
 	log.info("Saving global settings", { settings });
 	await withFileLock(SETTINGS_FILE, async () => {
+		const raw = readSettingsFileStrict();
+		let retentionField: unknown = raw && Object.prototype.hasOwnProperty.call(raw, "logRetentionDays") ? raw.logRetentionDays : undefined;
+		if (retention) {
+			// An unreadable file refuses; an unknown stored value matches anything, so an explicit choice replaces it.
+			const current = interpretStoredRetention(raw);
+			if (!raw || (current !== undefined && current !== retention.expectedCurrent)) throw new LogRetentionChangedError();
+			retentionField = storedLogRetention(retention.value);
+		}
 		mkdirSync(DEV3_HOME, { recursive: true });
+		// Written even when empty, so clearing every exclusion is not undone by a stale settings.json copy.
+		const exclusionsTemp = `${AUTO_EXCLUSIONS_FILE}.tmp`;
+		writeFileSync(exclusionsTemp, JSON.stringify({ version: AUTO_EXCLUSIONS_VERSION, keys: settings.autoAccountExclusions ?? [] }, null, 2));
+		renameSync(exclusionsTemp, AUTO_EXCLUSIONS_FILE);
+		// The settings.json copy stays for builds that read it but predate the sidecar.
 		const tempFile = `${SETTINGS_FILE}.tmp`;
-		await Bun.write(tempFile, JSON.stringify(settings, null, 2));
+		// The legacy key keeps an older co-installed build's single toggle on only while both are on.
+		const legacyNeedsYou = settings.playSoundOnTaskQuestions === true && settings.playSoundOnTaskReview === true;
+		const preference = readThemePreference(settings);
+		await Bun.write(tempFile, JSON.stringify({ ...settings, theme: preference, appearancePreset: themeAppearancePreset(preference), logRetentionDays: retentionField, playSoundOnTaskNeedsYou: legacyNeedsYou }, null, 2));
 		renameSync(tempFile, SETTINGS_FILE);
 	});
 	log.info("Global settings saved");
@@ -363,10 +487,40 @@ export async function recordFavoriteUsages(
 
 export function loadSettingsSync(): GlobalSettings {
 	try {
-		if (!existsSync(SETTINGS_FILE)) return missingSettingsDefaults();
-		return normalizeSettings(JSON.parse(readFileSync(SETTINGS_FILE, "utf-8")));
+		if (!existsSync(SETTINGS_FILE)) return withAutoExclusionsSidecar(missingSettingsDefaults());
+		return withAutoExclusionsSidecar(normalizeSettings(JSON.parse(readFileSync(SETTINGS_FILE, "utf-8"))));
 	} catch (err) {
 		log.error("Failed to load settings (sync)", { error: String(err) });
 		return { ...DEFAULT_SETTINGS };
+	}
+}
+
+/**
+ * The log retention a prune may act on, read from the raw file: `{ days }` (null =
+ * forever), or null when the file is unreadable or the field holds something the
+ * sanitizer would silently turn into the default. Pruning on a guess would delete
+ * history the user chose to keep. A missing file or field means the default.
+ */
+export function readLogRetentionForPrune(): { days: number | null } | null {
+	const raw = readSettingsFileStrict();
+	if (!raw) return null;
+	const field = raw.logRetentionDays;
+	if (field === undefined) return { days: DEFAULT_LOG_RETENTION_DAYS };
+	if (field === "forever") return { days: null };
+	return isRetentionDayCount(field) ? { days: field } : null;
+}
+
+/**
+ * The raw content of `settings.json` as a plain object (empty when the file does
+ * not exist yet), or null when it exists but cannot be read or is not an object.
+ * Callers that would write settings back use it to refuse to overwrite a corrupt file.
+ */
+export function readSettingsFileStrict(): Record<string, unknown> | null {
+	try {
+		if (!existsSync(SETTINGS_FILE)) return {};
+		const raw: unknown = JSON.parse(readFileSync(SETTINGS_FILE, "utf-8"));
+		return typeof raw === "object" && raw !== null && !Array.isArray(raw) ? (raw as Record<string, unknown>) : null;
+	} catch {
+		return null;
 	}
 }

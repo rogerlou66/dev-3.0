@@ -16,7 +16,7 @@ import { setTaskBlocked } from "../utils/setTaskBlocked";
 import { matchesTaskQuery } from "../utils/taskSearch";
 import { isAttentionTask, isTaskNotRunning, isTaskStalled, taskPrState, taskStatusValues, taskTypeValue } from "../utils/taskFacets";
 import HelpSpot from "./HelpSpot";
-import TaskCard from "./TaskCard";
+import WorkspaceTaskCard from "./WorkspaceTaskCard";
 import PriorityBadge from "./PriorityBadge";
 import LaunchVariantsModal from "./LaunchVariantsModal";
 import MobileBoardCarousel, { CAROUSEL_MAX_WIDTH, type CarouselColumn } from "./MobileBoardCarousel";
@@ -369,7 +369,7 @@ function WorkspaceBoard({ projects, query, dispatch, navigate, bellCounts, bellR
 
 	function renderTaskCard(project: Project, task: Task, siblingMap: Map<string, Task[]>) {
 		return (
-			<TaskCard
+			<WorkspaceTaskCard
 				key={`${project.id}:${task.id}`}
 				task={task}
 				project={project}

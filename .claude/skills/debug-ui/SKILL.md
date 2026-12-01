@@ -115,6 +115,12 @@ Steps 1, 3 and 4 of the flow above are unchanged — same port, same access code
 dev-server pane prints the scoped `DEV3_HOME` and an `rm -rf` reset line; the scoped root is stable
 per worktree, so the board survives a restart.
 
+**Switching a board view on the real board writes the user's real view choice.** The view picked in
+the board's view dropdown (and its layout) is saved to `~/.dev3.0/data/<slug>/board-views.json`
+(spaces: `space-board-views/<id>.json`), which every other dev3 instance on the machine reads. QA
+that picks a view other than Kanban therefore goes on the scoped board; on the real board, put the
+original view back before you finish.
+
 Three things worth knowing about the flag:
 
 - **A plain `dev3 dev-server restart` stays on the scoped board** — a restart with no `--env`
@@ -129,10 +135,15 @@ Do **not** put `DEV3_QA_SCOPE` in `.dev3/config.local.json`. That was the old re
 is exactly what the flag removes: the file also reaches the agent sessions of this worktree, and a
 forgotten one silently boots the next QA run on the throwaway board.
 
-**What it does NOT isolate** — name these rather than assuming a clean room: the tmux socket
-directory (only `TMUX_TMPDIR` moves it, and dev3 sets it nowhere), the PowerShell history file on
-Windows, the user's own `~/.codex` / `~/.claude` agent configs, and `dev3` CLI commands run from
-inside a REAL worktree (cwd-based task detection outranks `$DEV3_HOME` by design).
+The scoped board also runs its own tmux server: `TMUX_TMPDIR` points at `<scoped root>/t`, so its
+task sessions never join the real app's server. To drive one by hand, prefix the same variable:
+`TMUX_TMPDIR=<scoped root>/t tmux -L dev3 ls`. A bare `tmux -L dev3` reaches the REAL server.
+Stopping the dev server kills the scoped server. To reset a scope, use the command `dev.ts` prints:
+it runs `kill-server` first, because a bare `rm -rf` deletes the socket and orphans a live server.
+
+**What it does NOT isolate** — name these rather than assuming a clean room: the PowerShell
+history file on Windows, the user's own `~/.codex` / `~/.claude` agent configs, and `dev3` CLI
+commands run from inside a REAL worktree (cwd-based task detection outranks `$DEV3_HOME` by design).
 
 ## Gotchas
 

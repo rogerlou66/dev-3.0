@@ -108,6 +108,8 @@ export function useTaskPrBadges({ tasks, discoverProjectIds, knowsProject, taskS
 					checks: detail.checks ?? [],
 					prTitle: detail.prTitle,
 					isDraft: detail.isDraft,
+					authorLogin: detail.authorLogin,
+					lastCommitAt: detail.lastCommitAt,
 				});
 				return next;
 			});

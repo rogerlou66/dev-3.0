@@ -5,7 +5,7 @@ import {
 	COORDINATOR_PROMPT_LIMIT,
 	WINDOWS_COMMAND_LINE_LIMIT,
 } from "../../shared/agent-command-line-budget";
-import { CLAUDE_SKILL_BODY, CODEX_SKILL_BODY, GENERIC_SKILL_BODY, OMP_SKILL_BODY, PI_SKILL_BODY } from "../../shared/agent-skill-content";
+import { AGY_SKILL_BODY, CLAUDE_SKILL_BODY, CODEX_SKILL_BODY, GENERIC_SKILL_BODY, OMP_SKILL_BODY, PI_SKILL_BODY, type SkillFamily } from "../../shared/agent-skill-content";
 import { BOARD_CLEANUP_PROMPT, COORDINATOR_PROMPT } from "../../shared/types";
 import { __setCodexProfileV2Override, resolveAgentCommand, type TemplateContext } from "../agents";
 import type { CodingAgent } from "../../shared/types";
@@ -39,6 +39,7 @@ const BODIES: Array<[name: string, body: string]> = [
 	["codex", CODEX_SKILL_BODY],
 	["omp", OMP_SKILL_BODY],
 	["pi", PI_SKILL_BODY],
+	["agy", AGY_SKILL_BODY],
 	["generic", GENERIC_SKILL_BODY],
 ];
 
@@ -48,7 +49,7 @@ const BODIES: Array<[name: string, body: string]> = [
  * A new adapter belongs on this list — an agent nobody measures is an agent that
  * breaks on Windows silently.
  */
-const AGENT_COMMANDS = ["claude", "codex", "gemini", "agent", "opencode", "copilot", "omp", "pi", "some-custom-agent"];
+const AGENT_COMMANDS = ["claude", "codex", "gemini", "agent", "opencode", "copilot", "omp", "pi", "agy", "some-custom-agent"];
 
 const agent = (baseCommand: string): CodingAgent => ({
 	id: "a",
@@ -89,6 +90,14 @@ describe("the protocol body fits the budget", () => {
 				expect(body.length).toBeGreaterThan(0);
 				expect(body.length).toBeLessThanOrEqual(AGENT_SKILL_BODY_LIMIT);
 			});
+			it(`${name} shared-folder on ${platform}`, async () => {
+				asPlatform(platform);
+				vi.resetModules();
+				const mod = await import("../../shared/agent-skill-content");
+				const body = mod.skillBodyFor(name as SkillFamily, "shared-folder");
+				expect(body.length).toBeGreaterThan(0);
+				expect(body.length).toBeLessThanOrEqual(AGENT_SKILL_BODY_LIMIT);
+			});
 		}
 	}
 });
@@ -105,16 +114,18 @@ vi.mock("../agent-system-prompt-file", async () => {
 
 describe("the whole Windows command line fits", () => {
 	for (const command of AGENT_COMMANDS) {
-		it(`${command} launches inside the ceiling with a full-size task`, async () => {
-			asPlatform("win32");
-			__setCodexProfileV2Override(false);
-			try {
-				const cmd = await resolveAgentCommand(agent(command), undefined, fullSizeContext());
-				expect(cmd.length).toBeLessThan(WINDOWS_COMMAND_LINE_LIMIT);
-			} finally {
-				__setCodexProfileV2Override(null);
-			}
-		});
+		for (const protocolMode of ["worktree", "shared-folder"] as const) {
+			it(`${command} launches inside the ceiling with a full-size ${protocolMode} task`, async () => {
+				asPlatform("win32");
+				__setCodexProfileV2Override(false);
+				try {
+					const cmd = await resolveAgentCommand(agent(command), undefined, fullSizeContext(), { protocolMode });
+					expect(cmd.length).toBeLessThan(WINDOWS_COMMAND_LINE_LIMIT);
+				} finally {
+					__setCodexProfileV2Override(null);
+				}
+			});
+		}
 	}
 
 	it.each(["codex", "agent", "opencode"])("cleanup leaves room for a user brief on Windows: %s", async (command) => {
@@ -140,9 +151,9 @@ describe("the whole Windows command line fits", () => {
 	// is the property that proves it was: on the agents that carry no protocol body
 	// inline, a coordinator task keeps AT LEAST the description room it had before.
 	//
-	// Measured with the preamble padded to COORDINATOR_PROMPT_LIMIT. At the cap it fits 26 237 (gemini) /
-	// 26 226 (custom); the floors sit ~37 lower so a prompt gaining a few escaped quotes or backticks still
-	// passes below the cap (decisions/2026/10/16/coordinator-prompt-cap-6500.md).
+	// Measured with the preamble padded to COORDINATOR_PROMPT_LIMIT. At the cap it fits 26 037 (gemini) /
+	// 26 026 (custom); the floors sit ~37 lower so a prompt gaining a few escaped quotes or backticks still
+	// passes below the cap (decisions/2026/11/08/coordinator-prompt-cap-6700-for-any-git-flow.md).
 	it("a coordinator task at the prompt cap keeps its baselined launch room", async () => {
 		asPlatform("win32");
 		const coordinator = (brief: number) => ({
@@ -151,8 +162,8 @@ describe("the whole Windows command line fits", () => {
 		});
 		const fits = async (command: string, brief: number) =>
 			(await resolveAgentCommand(agent(command), undefined, coordinator(brief))).length < WINDOWS_COMMAND_LINE_LIMIT;
-		expect(await fits("gemini", 26200)).toBe(true);
-		expect(await fits("some-custom-agent", 26190)).toBe(true);
+		expect(await fits("gemini", 26000)).toBe(true);
+		expect(await fits("some-custom-agent", 25990)).toBe(true);
 	});
 
 	it("the reserve is real: a task text this long is what the budget is for", () => {

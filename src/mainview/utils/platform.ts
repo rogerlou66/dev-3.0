@@ -11,6 +11,16 @@ export function isMac(): boolean {
 }
 
 /** The renderer's own OS. In the desktop shell that is also the host's; in a browser tab it is not. */
+/** The app modifier as shortcut copy spells it: "⌘" on macOS, "Ctrl+" elsewhere. */
+export function modifierLabel(): string {
+	return isMac() ? "⌘" : "Ctrl+";
+}
+
+/** How a number key is pressed here: `G 3` in a browser tab, else `⌘3` / `Ctrl+3`. */
+export function digitKeyLabel(digit: number | string): string {
+	return isRemote() ? `G ${digit}` : `${modifierLabel()}${digit}`;
+}
+
 export function isWindows(): boolean {
 	if (typeof navigator === "undefined") return false;
 	return /Win/.test(navigator.platform || "") || (navigator.userAgent || "").includes("Windows");
@@ -24,6 +34,15 @@ export function isWindows(): boolean {
  */
 export function hasAppModifier(e: KeyboardEvent): boolean {
 	return isMac() ? e.metaKey : e.ctrlKey;
+}
+
+/**
+ * Whether a click is macOS's Ctrl+click, which the OS treats as a right click.
+ * The webview still fires `click` after `contextmenu`, so a row that opens on
+ * click must drop this one or the menu and the open happen together.
+ */
+export function isMacSecondaryClick(e: Pick<MouseEvent, "ctrlKey">): boolean {
+	return isMac() && e.ctrlKey;
 }
 
 /**

@@ -12,7 +12,6 @@
  *   - QR code generation for easy mobile access
  */
 
-import { presetForcesDark } from "../shared/appearance-preset";
 import { createReadStream, existsSync, statSync, readFileSync } from "node:fs";
 import { sendRpcPacket } from "./rpc-socket-send";
 import { isAbsolute, join, extname, relative, resolve } from "node:path";
@@ -20,7 +19,7 @@ import { networkInterfaces } from "node:os";
 import { Readable } from "node:stream";
 import QRCode from "qrcode";
 import type { RemoteAccessStartFailure, RemoteAccessStatus, RemoteNetInterface } from "../shared/types";
-import { NATIVE_STREAM_SINCE_PARAM, parseSinceParam } from "../shared/native-terminal-stream";
+import { NATIVE_STREAM_SINCE_PARAM, parseSinceParam, ptyUrlWithSince } from "../shared/native-terminal-stream";
 import { remoteStaticCodeError } from "../shared/remote-static-code";
 import { encodeResizeSequence, isResizeSequence, parseResizeSequence } from "../shared/resize-protocol";
 import { authAttemptRetryAfterS, recordAuthFailure, clearAuthFailures } from "./remote-auth-rate-limit";
@@ -32,10 +31,14 @@ import { getTunnelUrl, getTunnelState, tunnelManager } from "./cloudflare-tunnel
 import { loadSettingsSync } from "./settings";
 import { getCurrentUiTheme } from "./theme-state";
 import { ARTIFACT_DOWNLOAD_ROUTE, resolveArtifactDownloadTicket } from "./artifact-download-tickets";
+import { clampBeigeTone, type BeigeTone } from "../shared/beige-palette";
+import { readThemePreference, resolveThemePreference, themeAppearancePreset, type ThemePreference } from "../shared/appearance-preset";
 import { buildSignInLink } from "../shared/remote-sign-in-link";
 import { isLoopbackListen, resolveListenHost } from "./remote-listen-host";
+import { ptyWsUrl } from "./pty-server-access";
 import { SHARED_MEDIA_ROUTE, serveSharedMedia } from "./shared-media-stream";
 import { FILE_LINK_ROUTE, serveFileLink } from "./file-links";
+import { runAsRemoteRpc } from "./rpc-origin";
 
 const log = createLogger("remote-access");
 
@@ -424,20 +427,24 @@ export async function serveStatic(pathname: string, staticRootOverride?: string)
 	});
 }
 
-function getInitialThemeBootstrap(): { preference: "dark" | "light" | "system"; resolved: "dark" | "light"; appearancePreset: "default" | "cmux" | "clarity" } {
+function getInitialThemeBootstrap(): { preference: ThemePreference; resolved: "dark" | "light"; appearancePreset: "default" | "cmux" | "clarity"; beigeTone: BeigeTone } {
 	const settings = loadSettingsSync();
-	const appearancePreset = settings.appearancePreset ?? "default";
-	const preference = settings.theme ?? settings.resolvedTheme ?? getCurrentUiTheme();
-	const resolved = presetForcesDark(appearancePreset) ? "dark" : settings.resolvedTheme ?? getCurrentUiTheme();
-	return { preference, resolved, appearancePreset };
+	const preference = readThemePreference(settings) ?? settings.resolvedTheme ?? getCurrentUiTheme();
+	return {
+		preference,
+		resolved: resolveThemePreference(preference, (settings.resolvedTheme ?? getCurrentUiTheme()) === "dark"),
+		appearancePreset: themeAppearancePreset(preference),
+		beigeTone: clampBeigeTone({ depth: settings.beigeDepth, warmth: settings.beigeWarmth }),
+	};
 }
 
 export function injectInitialThemeBootstrap(html: string): string {
-	const { preference, resolved, appearancePreset } = getInitialThemeBootstrap();
+	const { preference, resolved, appearancePreset, beigeTone } = getInitialThemeBootstrap();
 	const script =
 		`<script>window.__DEV3_INITIAL_APPEARANCE_PRESET__=${JSON.stringify(appearancePreset)};` +
 		`window.__DEV3_INITIAL_THEME__=${JSON.stringify(preference)};` +
 		`window.__DEV3_INITIAL_RESOLVED_THEME__=${JSON.stringify(resolved)};` +
+		`window.__DEV3_INITIAL_BEIGE_TONE__=${JSON.stringify(beigeTone)};` +
 		`</script>`;
 
 	return html.includes("</head>")
@@ -448,10 +455,21 @@ export function injectInitialThemeBootstrap(html: string): string {
 // ── PTY proxy ───────────────────────────────────────────────────────
 
 let ptyPortGetter: (() => number) | null = null;
+let backpressureProbeRegistrar: StartOptions["registerBackpressureProbe"] | null = null;
+
+/**
+ * The close the browser gets when the PTY server's socket closes. The terminal
+ * reads 1000 as "the session ended", so the upstream's code has to survive this
+ * hop. A code a server may not send (1005, 1006, 1015) becomes a retryable 4003.
+ */
+export function downstreamPtyClose(code: number, reason: string): { code: number; reason: string } {
+	if (code === 1000 || (code >= 3000 && code <= 4999)) return { code, reason };
+	return { code: 4003, reason: `PTY upstream closed (${code})` };
+}
 
 /**
  * Proxy a WebSocket connection to the internal PTY server.
- * Browser connects to us at /pty?session=xxx, we forward to localhost:ptyPort.
+ * Browser connects to us at /pty?session=xxx, we forward to the loopback PTY server.
  */
 function proxyToPty(clientWs: any, sessionId: string, sinceSeq: number | null): void {
 	const ptyPort = ptyPortGetter?.() ?? 0;
@@ -462,10 +480,11 @@ function proxyToPty(clientWs: any, sessionId: string, sinceSeq: number | null): 
 
 	// `since` is the native viewer's resume watermark; it has to survive this hop
 	// or every browser reconnect would rebuild the whole screen. Absent for tmux.
-	const targetUrl = `ws://localhost:${ptyPort}?session=${sessionId}${
-		sinceSeq === null ? "" : `&${NATIVE_STREAM_SINCE_PARAM}=${sinceSeq}`
-	}`;
-	const upstream = new WebSocket(targetUrl);
+	// The browser was authenticated by its cookie; this hop adds the PTY token itself.
+	const upstream = new WebSocket(ptyUrlWithSince(ptyWsUrl(ptyPort, sessionId), sinceSeq));
+	const unregisterProbe = backpressureProbeRegistrar?.(sessionId, () =>
+		typeof clientWs?.getBufferedAmount === "function" ? clientWs.getBufferedAmount() : 0,
+	);
 
 	upstream.addEventListener("open", () => {
 		log.info("PTY proxy upstream connected", { session: sessionId.slice(0, 8) });
@@ -488,8 +507,9 @@ function proxyToPty(clientWs: any, sessionId: string, sinceSeq: number | null): 
 		}
 	});
 
-	upstream.addEventListener("close", () => {
-		try { clientWs.close(); } catch { /* already closed */ }
+	upstream.addEventListener("close", (event) => {
+		const { code, reason } = downstreamPtyClose(event.code, event.reason);
+		try { clientWs.close(code, reason); } catch { /* already closed */ }
 	});
 
 	upstream.addEventListener("error", () => {
@@ -498,6 +518,7 @@ function proxyToPty(clientWs: any, sessionId: string, sinceSeq: number | null): 
 
 	// Store upstream ref on the client WS for bidirectional forwarding
 	(clientWs as any)._ptyUpstream = upstream;
+	(clientWs as any)._ptyBackpressureProbeOff = unregisterProbe;
 }
 
 /**
@@ -563,7 +584,8 @@ async function handleRpcMessage(ws: any, raw: string | ArrayBuffer): Promise<voi
 			// between the browser and the host. It is what lets the connection-quality
 			// readout say whether a slow round trip was the link or us.
 			const startedAt = performance.now();
-			const result = await requestHandler(packet.method, packet.params);
+			const handler = requestHandler;
+			const result = await runAsRemoteRpc(() => handler(packet.method, packet.params));
 			const serverMs = Math.round((performance.now() - startedAt) * 10) / 10;
 			sendRpc(ws, JSON.stringify({ type: "response", id: packet.id, success: true, payload: result, serverMs }), packet.method);
 		} catch (err) {
@@ -693,10 +715,14 @@ let serverPort = 0;
 interface StartOptions {
 	rpcHandler: RpcRequestHandler;
 	getPtyPort: () => number;
+	registerBackpressureProbe?: (sessionKey: string, probe: () => number) => () => void;
 	onQrTokenConsumed?: () => void;
+	/** Called when the last browser RPC client disconnects. */
+	onLastRpcClientGone?: () => void;
 }
 
 let qrConsumedCallback: (() => void) | null = null;
+let lastRpcClientGoneCallback: (() => void) | null = null;
 
 /**
  * Resolve the listen port from DEV3_REMOTE_PORT env, else the `remotePort`
@@ -740,7 +766,9 @@ export async function startRemoteAccessServer(options: StartOptions): Promise<vo
 	await initSecret();
 	requestHandler = options.rpcHandler;
 	ptyPortGetter = options.getPtyPort;
+	backpressureProbeRegistrar = options.registerBackpressureProbe ?? null;
 	qrConsumedCallback = options.onQrTokenConsumed ?? null;
+	lastRpcClientGoneCallback = options.onLastRpcClientGone ?? null;
 
 	const requestedPort = resolveListenPort();
 	const server = Bun.serve<WsData>({
@@ -971,7 +999,9 @@ export async function startRemoteAccessServer(options: StartOptions): Promise<vo
 				if (wsData.type === "rpc") {
 					rpcClients.delete(ws);
 					log.info("Remote RPC client disconnected", { total: rpcClients.size });
+					if (rpcClients.size === 0) lastRpcClientGoneCallback?.();
 				} else if (wsData.type === "pty") {
+					((ws as any)._ptyBackpressureProbeOff as (() => void) | undefined)?.();
 					closeUpstreamSocket((ws as any)._ptyUpstream as WebSocket | undefined);
 				} else if (wsData.type === "shared-proxy") {
 					closeUpstreamSocket((ws as any)._proxyUpstream as WebSocket | undefined);

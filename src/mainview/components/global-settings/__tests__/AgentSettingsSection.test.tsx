@@ -22,6 +22,7 @@ vi.mock("../../../rpc", () => ({
 			toggleFavoriteAgent: vi.fn(() => Promise.resolve({})),
 			// The preset editor asks for the model catalog; an empty one keeps the
 			// roles block hidden, which is this suite's subject.
+			getAppVersion: vi.fn(() => Promise.resolve({ version: "1", channel: "stable", buildChannel: "dev", leanProtocolForcedByEnv: false })),
 			modelCatalogGet: vi.fn(() => Promise.resolve({ providers: [], models: [] })),
 		},
 	},
@@ -64,6 +65,7 @@ function renderSection(claudePatch: Partial<CodingAgent> = {}, onAgentsChange = 
 				onDefaultConfigChange={vi.fn()}
 				onCoordinatorDefaultChange={vi.fn()}
 				onGlobalSettingsChange={vi.fn()}
+				onLeanProtocolToggle={vi.fn()}
 			/>
 		</I18nProvider>,
 	);
@@ -188,6 +190,7 @@ describe("AgentSettingsSection — per-agent provider selector", () => {
 					onDefaultConfigChange={vi.fn()}
 					onCoordinatorDefaultChange={vi.fn()}
 					onGlobalSettingsChange={vi.fn()}
+					onLeanProtocolToggle={vi.fn()}
 				/>
 			</I18nProvider>,
 		);
@@ -203,8 +206,8 @@ describe("AgentSettingsSection — per-agent provider selector", () => {
 		renderSection({ llmProvider: "bedrock", providerConfig: { bedrock: { geo: "eu" } } });
 		await expandAgent(user, "Claude");
 		const notServed = screen.getAllByText("settings.providerModelNotServed");
-		// Fable 5 and Fable 5.1 have no eu. profile; every other preset family does.
-		expect(notServed.length).toBe(2);
+		// Fable 5, 5.1 and 5.2 have no eu. profile; every other preset family does.
+		expect(notServed.length).toBe(3);
 		expect(screen.getByPlaceholderText("eu.anthropic.claude-opus-5[1m]")).toBeTruthy();
 	});
 
@@ -339,6 +342,7 @@ describe("AgentSettingsSection — preset library", () => {
 					onDefaultConfigChange={vi.fn()}
 					onCoordinatorDefaultChange={vi.fn()}
 					onGlobalSettingsChange={vi.fn()}
+					onLeanProtocolToggle={vi.fn()}
 				/>
 			</I18nProvider>,
 		);
@@ -368,6 +372,7 @@ describe("AgentSettingsSection — preset library", () => {
 					onDefaultConfigChange={vi.fn()}
 					onCoordinatorDefaultChange={vi.fn()}
 					onGlobalSettingsChange={vi.fn()}
+					onLeanProtocolToggle={vi.fn()}
 				/>
 			</I18nProvider>,
 		);
@@ -547,6 +552,7 @@ describe("a deep-link that names one preset", () => {
 					onDefaultConfigChange={vi.fn()}
 					onCoordinatorDefaultChange={vi.fn()}
 					onGlobalSettingsChange={vi.fn()}
+					onLeanProtocolToggle={vi.fn()}
 					focusPreset={{ agentId: claude.id, configId: target.id }}
 					onFocusPresetHandled={onHandled}
 				/>
@@ -577,6 +583,7 @@ describe("a deep-link that names one preset", () => {
 					onDefaultConfigChange={vi.fn()}
 					onCoordinatorDefaultChange={vi.fn()}
 					onGlobalSettingsChange={vi.fn()}
+					onLeanProtocolToggle={vi.fn()}
 					focusPreset={{ agentId: claude.id, configId: target.id }}
 					onFocusPresetHandled={onHandled}
 				/>
@@ -599,6 +606,7 @@ describe("a deep-link that names one preset", () => {
 					onDefaultConfigChange={vi.fn()}
 					onCoordinatorDefaultChange={vi.fn()}
 					onGlobalSettingsChange={vi.fn()}
+					onLeanProtocolToggle={vi.fn()}
 					focusPreset={{ agentId: claude.id, configId: "deleted-long-ago" }}
 					onFocusPresetHandled={onHandled}
 				/>
@@ -645,6 +653,19 @@ describe("AgentSettingsSection — custom executable path", () => {
 		await waitFor(() => expect(api.request.checkAgentAvailability).toHaveBeenCalled());
 	});
 
+	it("warns about a stale pre-strict path instead of reporting it broken, with Reset beside it", async () => {
+		vi.mocked(api.request.checkAgentAvailability).mockResolvedValue(
+			missingClaude({ installed: true, resolvedPath: "/usr/local/bin/claude", customPathStale: true, customPath: "/old/nvm/claude" }) as never,
+		);
+		const user = userEvent.setup();
+		renderSection();
+		await expandAgent(user, "Claude");
+		expect(await screen.findByTestId("agent-path-stale")).toBeTruthy();
+		expect(screen.queryByText("settings.agentPathNotFound")).toBeNull();
+		await user.click(screen.getByTestId("agent-path-reset"));
+		await waitFor(() => expect(api.request.clearAgentBinaryPath).toHaveBeenCalledWith({ agentId: "builtin-claude" }));
+	});
+
 	it("offers no Reset when no custom path is stored", async () => {
 		vi.mocked(api.request.checkAgentAvailability).mockResolvedValue(missingClaude({}) as never);
 		const user = userEvent.setup();
@@ -652,5 +673,50 @@ describe("AgentSettingsSection — custom executable path", () => {
 		await expandAgent(user, "Claude");
 		await screen.findByPlaceholderText("/path/to/claude");
 		expect(screen.queryByTestId("agent-path-reset")).toBeNull();
+	});
+});
+
+describe("AgentSettingsSection - lean protocol toggle", () => {
+	function renderLean(settings: Partial<GlobalSettings>, onToggle = vi.fn()) {
+		render(
+			<I18nProvider>
+				<AgentSettingsSection
+					t={identityT as never}
+					agents={DEFAULT_AGENTS}
+					globalSettings={{ ...baseSettings, ...settings }}
+					onAgentsChange={vi.fn()}
+					onDefaultAgentChange={vi.fn()}
+					onDefaultConfigChange={vi.fn()}
+					onCoordinatorDefaultChange={vi.fn()}
+					onGlobalSettingsChange={vi.fn()}
+					onLeanProtocolToggle={onToggle}
+				/>
+			</I18nProvider>,
+		);
+		return onToggle;
+	}
+
+	it("is off by default and turns on through the callback", async () => {
+		const onToggle = renderLean({});
+		const toggle = screen.getByRole("switch", { name: "settings.leanAgentProtocol" });
+		expect(toggle.getAttribute("aria-checked")).toBe("false");
+		await userEvent.setup().click(toggle);
+		expect(onToggle).toHaveBeenCalledWith(true);
+	});
+
+	it("shows on when the setting is true", () => {
+		renderLean({ leanAgentProtocol: true });
+		expect(screen.getByRole("switch", { name: "settings.leanAgentProtocol" }).getAttribute("aria-checked")).toBe("true");
+	});
+
+	it("locks on with a hint when the environment forces it", async () => {
+		vi.mocked(api.request.getAppVersion).mockResolvedValueOnce({
+			version: "1", channel: "stable", buildChannel: "dev", leanProtocolForcedByEnv: true,
+		} as never);
+		renderLean({});
+		await screen.findByText("settings.leanAgentProtocolEnvHint");
+		const toggle = screen.getByRole("switch", { name: "settings.leanAgentProtocol" }) as HTMLElement;
+		expect(toggle.getAttribute("aria-checked")).toBe("true");
+		expect(toggle.tabIndex).toBe(-1);
 	});
 });

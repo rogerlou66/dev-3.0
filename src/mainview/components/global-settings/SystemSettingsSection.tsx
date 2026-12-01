@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useState } from "react";
 import { RESOURCE_LEVEL_CHOICES, resolveResourceLevels } from "../../../shared/types";
 import type { GlobalSettings, RemoteTunnelSettings, ResourceLevels } from "../../../shared/types";
+import type { LogRetentionChoice } from "../../../shared/log-retention";
 import type { TFunction } from "../../i18n";
 import SettingsEntry from "./SettingsEntry";
+import LogRetentionSetting from "./LogRetentionSetting";
 import SettingsSection from "./SettingsSection";
 import SettingsToggle from "./SettingsToggle";
 import { MIN_REMOTE_STATIC_CODE_LENGTH, remoteStaticCodeError } from "../../../shared/remote-static-code";
@@ -15,23 +17,31 @@ export default function SystemSettingsSection({
 	caffeinateAvailable,
 	onRemoteTunnelChange,
 	onRemotePortChange,
+	onRemoteConfirmTabCloseToggle,
+	onRemoteAutoFullscreenToggle,
 	onStaticAccessCodeChange,
 	onPreventSleepToggle,
 	onResourceLevelsChange,
 	onConfirmBeforeQuitToggle,
 	onAutoCleanupTaskHistoryToggle,
+	onLogRetentionChange,
+	hostSettingsLoaded,
 }: {
 	t: TFunction;
 	globalSettings: GlobalSettings;
 	caffeinateAvailable: boolean;
 	onRemoteTunnelChange: (tunnel: RemoteTunnelSettings | undefined) => void;
 	onRemotePortChange: (port: number | undefined) => void;
+	onRemoteConfirmTabCloseToggle: (enabled: boolean) => void;
+	onRemoteAutoFullscreenToggle: (enabled: boolean) => void;
 	/** Empty string clears the code. */
 	onStaticAccessCodeChange: (code: string) => void;
 	onPreventSleepToggle: (enabled: boolean) => void;
 	onResourceLevelsChange: (levels: Partial<ResourceLevels>) => void;
 	onConfirmBeforeQuitToggle: (enabled: boolean) => void;
 	onAutoCleanupTaskHistoryToggle: (enabled: boolean) => void;
+	onLogRetentionChange: (choice: LogRetentionChoice, expectedCurrent: LogRetentionChoice) => Promise<void>;
+	hostSettingsLoaded: boolean;
 }) {
 	const [remoteAccessStatus, setRemoteAccessStatus] = useRemoteAccessStatus();
 	const retryRemoteAccess = useCallback(
@@ -92,6 +102,43 @@ export default function SystemSettingsSection({
 						{t("settings.remotePortDesc")}
 					</p>
 					<RemotePortField t={t} port={globalSettings.remotePort} onChange={onRemotePortChange} />
+				</div>
+			</SettingsEntry>
+
+			<SettingsEntry anchor="remote-confirm-tab-close">
+				<div>
+					<p className="block text-fg text-sm font-semibold mb-2">
+						{t("settings.remoteConfirmTabClose")}
+					</p>
+					<p className="text-fg-3 text-sm mb-3">
+						{t("settings.remoteConfirmTabCloseDesc")}
+					</p>
+					<SettingsToggle
+						checked={globalSettings.remoteConfirmTabClose !== false}
+						ariaLabel={t("settings.remoteConfirmTabClose")}
+						onLabel={t("settings.on")}
+						offLabel={t("settings.off")}
+						onToggle={() => onRemoteConfirmTabCloseToggle(globalSettings.remoteConfirmTabClose === false)}
+					/>
+				</div>
+			</SettingsEntry>
+
+			<SettingsEntry anchor="remote-auto-fullscreen">
+				{/* Turning it off must not first throw the page into fullscreen (fullscreen.ts). */}
+				<div data-no-auto-fullscreen="">
+					<p className="block text-fg text-sm font-semibold mb-2">
+						{t("settings.remoteAutoFullscreen")}
+					</p>
+					<p className="text-fg-3 text-sm mb-3">
+						{t("settings.remoteAutoFullscreenDesc")}
+					</p>
+					<SettingsToggle
+						checked={globalSettings.remoteAutoFullscreen !== false}
+						ariaLabel={t("settings.remoteAutoFullscreen")}
+						onLabel={t("settings.on")}
+						offLabel={t("settings.off")}
+						onToggle={() => onRemoteAutoFullscreenToggle(globalSettings.remoteAutoFullscreen === false)}
+					/>
 				</div>
 			</SettingsEntry>
 
@@ -170,6 +217,10 @@ export default function SystemSettingsSection({
 						}
 					/>
 				</div>
+			</SettingsEntry>
+
+			<SettingsEntry anchor="log-retention">
+				<LogRetentionSetting t={t} globalSettings={globalSettings} loaded={hostSettingsLoaded} onChange={onLogRetentionChange} />
 			</SettingsEntry>
 		</SettingsSection>
 	);

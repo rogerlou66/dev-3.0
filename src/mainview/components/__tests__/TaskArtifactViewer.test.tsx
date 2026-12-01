@@ -27,7 +27,7 @@ import { api } from "../../rpc";
 const mockedApi = vi.mocked(api, true);
 import { toast } from "../../toast";
 
-function artifact(id: string, withBundle = false): SharedArtifact {
+function artifact(id: string, withAssets = false): SharedArtifact {
 	return {
 		id,
 		kind: "html",
@@ -37,8 +37,9 @@ function artifact(id: string, withBundle = false): SharedArtifact {
 		originalPath: `/tmp/${id}.html`,
 		bytes: 10,
 		createdAt: 1,
-		assets: [],
-		...(withBundle ? { bundlePath: `/wt/shared-artifacts/${id}/${id}.zip`, bundleBytes: 20 } : {}),
+		assets: withAssets
+			? [{ name: "chart.png", storedPath: `/wt/shared-artifacts/${id}/chart.png`, originalPath: "/tmp/chart.png", mime: "image/png", bytes: 3 }]
+			: [],
 	};
 }
 
@@ -587,7 +588,7 @@ describe("TaskArtifactViewer agent messages", () => {
 		vi.mocked(toast.success).mockReset();
 		vi.mocked(toast.error).mockReset();
 		vi.mocked(mockedApi.request.sendArtifactMessageToAgent).mockReset();
-		vi.mocked(mockedApi.request.sendArtifactMessageToAgent).mockResolvedValue({ spilledPath: null });
+		vi.mocked(mockedApi.request.sendArtifactMessageToAgent).mockResolvedValue({ spilledPath: null, status: "delivered" });
 	});
 
 	it("delivers a send request to the owning task, names the artifact, and confirms it", async () => {
@@ -603,6 +604,16 @@ describe("TaskArtifactViewer agent messages", () => {
 		}));
 		await waitFor(() => expect(postMessage).toHaveBeenCalledWith({ type: "dev3-artifact-send-result", id: 4, ok: true }, "*"));
 		await waitFor(() => expect(vi.mocked(toast.success)).toHaveBeenCalledWith("Sent to the agent", { taskId: "task-7" }));
+	});
+
+	// Held behind the agent's open prompt: the host's own toast says it waits, so no "Sent".
+	it("tells the frame a send is held behind a prompt and claims no success", async () => {
+		vi.mocked(mockedApi.request.sendArtifactMessageToAgent).mockResolvedValueOnce({ spilledPath: null, status: "held", reason: "behind-prompt" });
+		const { frame, postMessage } = await openViewer();
+		send(frame);
+
+		await waitFor(() => expect(postMessage).toHaveBeenCalledWith({ type: "dev3-artifact-send-result", id: 4, ok: true, held: true }, "*"));
+		expect(vi.mocked(toast.success)).not.toHaveBeenCalled();
 	});
 
 	it("reports a delivery failure into the frame and to the user", async () => {

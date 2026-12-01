@@ -130,6 +130,7 @@ export const codexAdapter: AgentAdapter = {
 	// from the lifecycle hook.
 	supportsPreAssignedSessionId: false,
 	skillBody: CODEX_SKILL_BODY,
+	skillFamily: "codex",
 	trustKinds: ["claude", "codex"],
 	// Codex's effort is a separate `-c model_reasoning_effort` arg, so a preset's
 	// `model` is already the bare slug — exact match, no normalize.
@@ -162,7 +163,7 @@ export const codexAdapter: AgentAdapter = {
 		// resumed sessions, keeps the turn-1 user message clean). JSON.stringify
 		// emits a valid TOML basic string.
 		if (!options?.skipSystemPrompt) {
-			args.push("-c", shellEscape(`developer_instructions=${JSON.stringify(CODEX_SKILL_BODY)}`));
+			args.push("-c", shellEscape(`developer_instructions=${JSON.stringify(options?.protocolBody ?? CODEX_SKILL_BODY)}`));
 		}
 
 		if (!resume) {
@@ -182,6 +183,8 @@ export const codexAdapter: AgentAdapter = {
 	buildResumeCommand(baseCmd, sessionId) {
 		return sessionId ? `${baseCmd} resume ${sessionId} -c ${UPDATE_CHECK_OVERRIDE}` : null;
 	},
+
+	hooksReportPermissionWaits: true,
 
 	hooksSpec() {
 		return { kind: "codex" };

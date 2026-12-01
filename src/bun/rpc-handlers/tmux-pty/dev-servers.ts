@@ -24,6 +24,7 @@ import { resetDevServerLog } from "../../dev-server-log";
 import { devServerLogPath, DEV_SERVER_LOG_SINK_VERB } from "../../../shared/dev-server-log";
 import { dev3CliExecutable } from "../../task-pane-runs";
 import { resolveOperationalProjectConfig } from "../settings-config";
+import { rootProjectFor } from "../../ops-worktree";
 
 export const devViewerPaneIds = new Map<string, string>();
 
@@ -64,7 +65,7 @@ interface DevServerContext {
 async function loadDevServerContext(projectId: string, taskId: string): Promise<DevServerContext> {
 	const project = await data.getProject(projectId);
 	const task = await data.getTask(project, taskId);
-	const resolved = await resolveOperationalProjectConfig(project, task.worktreePath ?? undefined, {
+	const resolved = await resolveOperationalProjectConfig(rootProjectFor(project, task), task.worktreePath ?? undefined, {
 		foreignCode: task.foreignCode,
 	});
 	return {
@@ -123,19 +124,22 @@ async function isDevServerRunning(task: Task, socket: string, serverName: string
  * declaration was deleted while it ran is still torn down.
  */
 async function liveDevServerNames(task: Task, socket: string): Promise<string[]> {
-	// A native pane carries its script path in its launch command, which is the
-	// only place its server name survives.
-	if (taskTerminalBackendIdentity(task) === "native") return nativeDevServerPaneNames(task);
 	try {
-		const rows = await tmux.listSessions(SESSION_OVERVIEW_FORMAT, { socket });
-		return rows
-			.filter((row) => isDevServerSessionOfTask(row.name, task.id))
-			.map((row) => parseDev3SessionName(row.name)?.serverName)
-			.filter((name): name is string => !!name);
+		return await readLiveDevServerNames(task, socket);
 	} catch (err) {
 		if (err instanceof TmuxError) return [];
 		throw err;
 	}
+}
+
+/** Strict discovery for callers that must treat unreadable state as unknown. */
+export async function readLiveDevServerNames(task: Task, socket: string): Promise<string[]> {
+	if (taskTerminalBackendIdentity(task) === "native") return nativeDevServerPaneNames(task);
+	const rows = await tmux.listSessions(SESSION_OVERVIEW_FORMAT, { socket });
+	return rows
+		.filter((row) => isDevServerSessionOfTask(row.name, task.id))
+		.map((row) => parseDev3SessionName(row.name)?.serverName)
+		.filter((name): name is string => !!name);
 }
 
 /** Native only: the server name behind every live dev-server pane of the task. */
@@ -726,8 +730,11 @@ function assertScriptArgs(args: unknown, all: boolean | undefined): asserts args
  *
  * `server` names ONE declared server; `all` starts every one of them. Neither
  * means the default server, exactly as before.
+ *
+ * `focus` is set only by the UI: the pane the user asked for takes focus. A start
+ * from the CLI opens its pane in the background.
  */
-export async function runDevServer(params: { taskId: string; projectId: string; opId?: string; env?: Record<string, string>; args?: string[]; server?: string; all?: boolean }): Promise<DevServerStatus> {
+export async function runDevServer(params: { taskId: string; projectId: string; opId?: string; env?: Record<string, string>; args?: string[]; server?: string; all?: boolean; focus?: boolean }): Promise<DevServerStatus> {
 	// Echo the renderer's correlation id so a click that never reached a handler is
 	// distinguishable from one that did (seq 1407).
 	// Values redacted: an extra env pair can carry a secret and this log is a file.
@@ -743,7 +750,7 @@ export async function runDevServer(params: { taskId: string; projectId: string; 
 		const targets = params.all ? ctx.resolution.servers : [pickServer(ctx, params.server)];
 		await ensureDevServerPorts(ctx);
 		for (const server of targets) {
-			await startOneDevServer(ctx, server, params.env, params.args, params.opId);
+			await startOneDevServer(ctx, server, params.env, params.args, { opId: params.opId, focus: params.focus === true });
 		}
 		refreshBoardDevServer(params.taskId);
 		return buildDevServerStatus(ctx);
@@ -762,10 +769,10 @@ async function startOneDevServer(
 	server: ResolvedDevServer,
 	env: Record<string, string> | undefined,
 	args: string[] | undefined,
-	opId?: string,
+	{ opId, focus = false }: { opId?: string; focus?: boolean } = {},
 ): Promise<void> {
 	const { task, project, native, socket } = ctx;
-	const worktreePath = assertTaskWorkspacePresent(project, task.worktreePath);
+	const worktreePath = assertTaskWorkspacePresent(project, task.worktreePath, task);
 	// Never trust the caller: `devServer.start` is reachable from the CLI, the
 	// renderer, and any other socket client, and only the CLI validates.
 	const callerEnv = sanitizeDevServerEnv(env);
@@ -840,7 +847,7 @@ async function startOneDevServer(
 			callerEnv,
 			// Same workspace env the setup/cleanup hooks get, so a devScript can
 			// reference root-resolved hooks ("$DEV3_PROJECT_PATH/...") too.
-			buildTaskLifecycleEnv(project, task, worktreePath),
+			buildTaskLifecycleEnv(rootProjectFor(project, task), task, worktreePath),
 			positional.length > 0 ? portPool.buildPortEnv(positional) : {},
 			// EVERY server gets EVERY named port of the task: that is what lets the
 			// back office call the API without anyone wiring ports by hand.
@@ -849,7 +856,8 @@ async function startOneDevServer(
 		],
 		tmuxDetachCommand,
 	});
-	await writeLaunchScript(devScriptPath, wrappedScript);
+	// Private: the wrapper exports the caller's `--env` values verbatim.
+	await writeLaunchScript(devScriptPath, wrappedScript, { private: true });
 
 	const cwd = server.cwd ? `${worktreePath}/${server.cwd}` : worktreePath;
 	const paneEnv = { DEV3_TASK_ID: task.id, DEV3_WORKTREE_ROOT: worktreePath, DEV3_DEV_SERVER: server.name };
@@ -870,6 +878,7 @@ async function startOneDevServer(
 			// the terminal however many servers run.
 			placement: anchor.nativeAnchor ? "below" : "right",
 			nativeAnchor: anchor.nativeAnchor,
+			focusNewPane: focus,
 			size: "50%",
 			cwd,
 			env: paneEnv,
@@ -946,6 +955,7 @@ async function startOneDevServer(
 			orientation: anchor.tmuxTarget ? "vertical" : "horizontal",
 			size: "50%",
 			printPaneId: true,
+			focus,
 			env: paneEnv,
 			cwd: worktreePath,
 			command: attachCmd,
@@ -976,7 +986,9 @@ function devServerPaneTitle(server: ResolvedDevServer): string {
 }
 
 export async function checkDevServer(params: { taskId: string; projectId: string; opId?: string; server?: string }): Promise<{ running: boolean }> {
-	log.info("→ checkDevServer", params);
+	// The board polls this for every visible task; only an operation's own check is worth INFO.
+	const trace = params.opId ? log.info : log.debug;
+	trace("→ checkDevServer", params);
 	try {
 		const ctx = await loadDevServerContext(params.projectId, params.taskId);
 		// Without a name this answers for the TASK: any server up is "running",
@@ -991,7 +1003,7 @@ export async function checkDevServer(params: { taskId: string; projectId: string
 		for (const name of names) {
 			if (await isDevServerRunning(ctx.task, ctx.socket, name)) { running = true; break; }
 		}
-		log.info("← checkDevServer", { taskId: params.taskId, ...(params.opId ? { opId: params.opId } : {}), running });
+		trace("← checkDevServer", { taskId: params.taskId, ...(params.opId ? { opId: params.opId } : {}), running });
 		return { running };
 	} catch {
 		return { running: false };
@@ -1079,7 +1091,7 @@ const DEV_SERVER_RESTART_DELAY_MS = 250;
  * dev-server restart`) come back on the same configuration instead of quietly
  * dropping to the project defaults. `args` follow the same rule: omitted reuses, `[]` clears.
  */
-export async function restartDevServer(params: { taskId: string; projectId: string; env?: Record<string, string>; args?: string[]; server?: string; all?: boolean }): Promise<DevServerStatus> {
+export async function restartDevServer(params: { taskId: string; projectId: string; env?: Record<string, string>; args?: string[]; server?: string; all?: boolean; focus?: boolean }): Promise<DevServerStatus> {
 	log.info("→ restartDevServer", { ...params, env: params.env ? Object.keys(params.env).sort() : undefined, args: params.args?.length });
 	assertScriptArgs(params.args, params.all);
 	const ctx = await loadDevServerContext(params.projectId, params.taskId);
@@ -1114,7 +1126,7 @@ export async function restartDevServer(params: { taskId: string; projectId: stri
 	await new Promise((resolve) => setTimeout(resolve, DEV_SERVER_RESTART_DELAY_MS));
 	await ensureDevServerPorts(ctx);
 	for (const server of targets) {
-		await startOneDevServer(ctx, server, envs.get(server.name), argsByServer.get(server.name));
+		await startOneDevServer(ctx, server, envs.get(server.name), argsByServer.get(server.name), { focus: params.focus === true });
 	}
 	refreshBoardDevServer(params.taskId);
 	log.info("← restartDevServer done");
@@ -1122,10 +1134,10 @@ export async function restartDevServer(params: { taskId: string; projectId: stri
 }
 
 export async function getDevServerStatus(params: { taskId: string; projectId: string }): Promise<DevServerStatus> {
-	log.info("→ getDevServerStatus", params);
+	log.debug("→ getDevServerStatus", params);
 	const ctx = await loadDevServerContext(params.projectId, params.taskId);
 	const status = await buildDevServerStatus(ctx);
-	log.info("← getDevServerStatus", {
+	log.debug("← getDevServerStatus", {
 		running: status.running,
 		servers: status.servers.map((entry) => `${entry.name}:${entry.running ? "up" : "down"}`),
 	});

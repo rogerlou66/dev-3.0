@@ -1,15 +1,19 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { CodingAgent, ModelCatalogView, ModelSidecarStatus } from "../../../shared/types";
 import {
 	CATALOG_PROVIDER_KINDS,
 	CUSTOM_API_FORMATS,
+	PROVIDER_USAGE_SOURCES,
 	isValidCatalogModelName,
 	modelUsesExtendedContext,
 	sidecarProviderKey,
+	uniqueCustomProviderLabel,
 	validateCatalog,
 	type CatalogProviderKind,
 	type CustomApiFormat,
+	type ProviderUsageSource,
 } from "../../../shared/model-catalog";
+import { kimiUsageUrl } from "../../../shared/rate-limits";
 import { randomUUID } from "../../uuid";
 import Select, { type SelectOption } from "../Select";
 import { confirm } from "../../confirm";
@@ -108,7 +112,9 @@ function ProviderKeyField({
 					? t("catalog.providerKeyRemoving")
 					: provider.hasKey
 						? t("catalog.providerKeyStored")
-						: t("catalog.providerKeyMissing")}
+						: provider.usageSource
+							? t("catalog.providerKeyMissingLimits")
+							: t("catalog.providerKeyMissing")}
 			</span>
 		</>
 	);
@@ -175,6 +181,23 @@ function StatusRow({ tone, children }: { tone: "success" | "warning" | "danger" 
 	);
 }
 
+/** The queued retry, counting down locally between status polls from the
+ *  host's remaining time — browser-local elapsed time only, so clock skew is moot. */
+function RestartingRow({ t, attempt, inMs }: { t: TFunction; attempt: number; inMs: number }) {
+	const [left, setLeft] = useState(inMs);
+	useEffect(() => {
+		const from = Date.now();
+		setLeft(inMs);
+		const timer = setInterval(() => setLeft(Math.max(0, inMs - (Date.now() - from))), 1000);
+		return () => clearInterval(timer);
+	}, [inMs]);
+	return (
+		<StatusRow tone="warning">
+			{t("catalog.proxyRestarting", { seconds: String(Math.ceil(left / 1000)), attempt: String(attempt) })}
+		</StatusRow>
+	);
+}
+
 /**
  * The model catalog: providers dev3 may reach and the named models on top of
  * them. Credentials go in and never come back. Edits stay local until saved,
@@ -192,6 +215,9 @@ export default function ModelCatalogSection({ t }: { t: TFunction }) {
 	const [available, setAvailable] = useState<string[] | null>(null);
 	const [listError, setListError] = useState<string | null>(null);
 	const [busy, setBusy] = useState(false);
+	/** Its own flag: Stop must stay clickable while a Start this panel sent is still pending. */
+	const [stopping, setStopping] = useState(false);
+	const stopRequested = useRef(false);
 	/** Separate from `busy`: listing may start the proxy first, which takes
 	 *  seconds, and a button that looks idle the whole time reads as dead. */
 	const [listing, setListing] = useState(false);
@@ -257,13 +283,17 @@ export default function ModelCatalogSection({ t }: { t: TFunction }) {
 
 	const kindLabel = (kind: CatalogProviderKind) => t(`catalog.kind.${kind}` as Parameters<TFunction>[0]);
 
+	/** A custom endpoint's default label must not resolve to a key another row owns. */
+	const defaultLabel = (kind: CatalogProviderKind, others: ModelCatalogView["providers"]) =>
+		kind === "custom" ? uniqueCustomProviderLabel(others, kindLabel(kind)) : kindLabel(kind);
+
 	const addProvider = () => {
 		const kind: CatalogProviderKind = CATALOG_PROVIDER_KINDS.find(
 			(k) => k !== "custom" && !draft.providers.some((p) => p.kind === k),
 		) ?? "custom";
 		setDraft({
 			...draft,
-			providers: [...draft.providers, { id: randomUUID(), kind, label: kindLabel(kind), hasKey: false }],
+			providers: [...draft.providers, { id: randomUUID(), kind, label: defaultLabel(kind, draft.providers), hasKey: false }],
 		});
 	};
 
@@ -273,7 +303,10 @@ export default function ModelCatalogSection({ t }: { t: TFunction }) {
 	const changeProviderKind = (id: string, kind: CatalogProviderKind) => {
 		const current = draft.providers.find((p) => p.id === id);
 		const untouched = !current || CATALOG_PROVIDER_KINDS.some((k) => current.label === kindLabel(k));
-		patchProvider(id, untouched ? { kind, label: kindLabel(kind) } : { kind });
+		// Usage tracking reads a custom endpoint's own base URL; no other kind has one.
+		const others = draft.providers.filter((p) => p.id !== id);
+		const patch = untouched ? { kind, label: defaultLabel(kind, others) } : { kind };
+		patchProvider(id, kind === "custom" ? patch : { ...patch, usageSource: undefined });
 	};
 
 	const removeProvider = async (id: string) => {
@@ -350,10 +383,12 @@ export default function ModelCatalogSection({ t }: { t: TFunction }) {
 	const startProxy = async () => {
 		setBusy(true);
 		setListError(null);
+		stopRequested.current = false;
 		try {
 			setStatus(await api.request.modelSidecarStart());
 		} catch (err) {
-			toast.error(t("catalog.startError", { error: String(err) }), { source: "settings" });
+			// A start the user stopped on purpose did not fail.
+			if (!stopRequested.current) toast.error(t("catalog.startError", { error: String(err) }), { source: "settings" });
 			void refreshStatus();
 		} finally {
 			setBusy(false);
@@ -361,12 +396,13 @@ export default function ModelCatalogSection({ t }: { t: TFunction }) {
 	};
 
 	const stopProxy = async () => {
-		setBusy(true);
+		stopRequested.current = true;
+		setStopping(true);
 		try {
 			setStatus(await api.request.modelSidecarStop());
 			setAvailable(null);
 		} finally {
-			setBusy(false);
+			setStopping(false);
 		}
 	};
 
@@ -422,6 +458,8 @@ export default function ModelCatalogSection({ t }: { t: TFunction }) {
 						</StatusRow>
 					) : status?.starting ? (
 						<StatusRow tone="warning">{t("catalog.proxyStarting")}</StatusRow>
+					) : status?.restart ? (
+						<RestartingRow t={t} attempt={status.restart.attempt} inMs={status.restart.inMs ?? 0} />
 					) : (
 						<StatusRow tone="muted">{t("catalog.proxyStopped")}</StatusRow>
 					)}
@@ -434,8 +472,13 @@ export default function ModelCatalogSection({ t }: { t: TFunction }) {
 
 					<div className="flex flex-wrap items-center gap-3">
 						{status?.running ? (
-							<button type="button" onClick={stopProxy} disabled={busy} className={BUTTON_CLASS}>
+							<button type="button" onClick={stopProxy} disabled={busy || stopping} className={BUTTON_CLASS}>
 								{t("catalog.stopProxy")}
+							</button>
+						) : status?.restart || status?.starting ? (
+							// The whole retry cycle, the attempt in flight included, keeps a way out.
+							<button type="button" onClick={stopProxy} disabled={stopping} className={BUTTON_CLASS}>
+								{status.restart ? t("catalog.stopRetrying") : t("catalog.stopProxy")}
 							</button>
 						) : (
 							<Gated reason={startReason}>
@@ -500,7 +543,12 @@ export default function ModelCatalogSection({ t }: { t: TFunction }) {
 							columns={[t("catalog.providerKind"), t("catalog.providerLabel"), t("catalog.providerKey")]}
 							actionsLabel={t("catalog.colActions")}
 						>
-							{draft.providers.map((provider) => (
+							{draft.providers.map((provider) => {
+								// Where the key goes, spelled out: the same URL the monitor requests.
+								const usageUrl = provider.kind === "custom" && provider.usageSource && provider.baseUrl?.trim()
+									? kimiUsageUrl(provider.baseUrl)?.href ?? null
+									: null;
+								return (
 								<tr key={provider.id} className="border-b border-edge/50 last:border-b-0">
 									<td className={`${CELL_CLASS} w-48`}>
 										<Select
@@ -545,6 +593,31 @@ export default function ModelCatalogSection({ t }: { t: TFunction }) {
 													onChange={(value) => patchProvider(provider.id, { apiFormat: value as CustomApiFormat })}
 												/>
 												</div>
+												<div className="mt-1.5">
+												<Select
+													id={`provider-usage-${provider.id}`}
+													ariaLabel={t("catalog.usageSourceLabel")}
+													ariaDescribedBy={usageUrl ? `provider-usage-hint-${provider.id}` : undefined}
+													value={provider.usageSource ?? "none"}
+													options={[
+														{ value: "none", label: t("catalog.usageSource.none") },
+														...PROVIDER_USAGE_SOURCES.map((source) => ({
+															value: source,
+															label: t(`catalog.usageSource.${source}` as Parameters<TFunction>[0]),
+														})),
+													]}
+													onChange={(value) =>
+														patchProvider(provider.id, {
+															usageSource: value === "none" ? undefined : (value as ProviderUsageSource),
+														})
+													}
+												/>
+												{usageUrl ? (
+													<span id={`provider-usage-hint-${provider.id}`} className="block text-fg-3 text-xs mt-1 break-words">
+														{t("catalog.usageSourceHint", { url: usageUrl })}
+													</span>
+												) : null}
+												</div>
 											</>
 										) : null}
 										<span className="block text-fg-muted text-xs font-mono mt-1 truncate">
@@ -571,7 +644,8 @@ export default function ModelCatalogSection({ t }: { t: TFunction }) {
 										</button>
 									</td>
 								</tr>
-							))}
+							);
+							})}
 						</EditTable>
 					)}
 					<button type="button" onClick={addProvider} className={BUTTON_CLASS}>
@@ -682,7 +756,7 @@ export default function ModelCatalogSection({ t }: { t: TFunction }) {
 								type="button"
 								onClick={save}
 								disabled={busy || issues.length > 0}
-								className="px-3 py-1.5 rounded-lg bg-accent text-white text-sm hover:bg-accent-hover transition-colors disabled:opacity-50"
+								className="px-3 py-1.5 rounded-lg bg-accent-fill text-white text-sm hover:bg-accent-fill-hover transition-colors disabled:opacity-50"
 							>
 								{t("catalog.save")}
 							</button>

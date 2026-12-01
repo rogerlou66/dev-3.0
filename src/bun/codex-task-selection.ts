@@ -1,11 +1,13 @@
 import { stat } from "node:fs/promises";
 import { resolve } from "node:path";
 import type { CodingAgent, PaneSessionEntry, Project, Task } from "../shared/types";
+import { taskUsesWorktree } from "../shared/types";
 import { agentKey } from "../shared/agent-adapters/families";
 import * as agents from "./agents";
 import * as data from "./data";
 import * as git from "./git";
 import * as repoConfig from "./repo-config";
+import { rootProjectFor } from "./ops-worktree";
 import { codexAccountIdForHome } from "./agent-accounts";
 import { selectCodexConversations, type CodexSelectionIntent } from "./codex-resume-home";
 
@@ -22,7 +24,7 @@ export function isCodexPane(pane: PaneSessionEntry, allAgents: CodingAgent[]): b
 /** Where resume looks for a Codex conversation, besides the managed account stores. */
 export async function configuredCodexHomes(project: Project, task: Task, agent: CodingAgent | undefined, configId: string | null | undefined): Promise<string[]> {
 	const config = agent ? agents.findConfig(agent, configId) : undefined;
-	const projectEnv = await repoConfig.resolveProjectEnv(project, task.worktreePath!, { foreignCode: task.foreignCode });
+	const projectEnv = await repoConfig.resolveProjectEnv(rootProjectFor(project, task), task.worktreePath!, { foreignCode: task.foreignCode });
 	return [config?.envVars?.CODEX_HOME, projectEnv.CODEX_HOME, process.env.CODEX_HOME]
 		.filter((value): value is string => !!value)
 		.map((value) => resolve(task.worktreePath!, value));
@@ -30,11 +32,11 @@ export async function configuredCodexHomes(project: Project, task: Task, agent: 
 
 /**
  * The folder whose conversations may be scanned: only a git task's managed
- * worktree, whose path carries the task id. An Operations folder can be shared
- * by several tasks, so matching its cwd proves nothing.
+ * worktree, whose path carries the task id. An Operations folder or a project
+ * folder can be shared by several tasks, so matching its cwd proves nothing.
  */
 function scanWorktree(project: Project, task: Task): string | null {
-	if (project.kind === "virtual" || !task.worktreePath) return null;
+	if (!taskUsesWorktree(project, task) || !task.worktreePath) return null;
 	return task.worktreePath === `${git.taskDir(project, task)}/worktree` ? task.worktreePath : null;
 }
 
@@ -96,15 +98,16 @@ export async function chooseTaskCodexConversations(
 	selections.forEach((selection, i) => {
 		if (selection.kind === "selected") choices.set(codexIndices[i], { sessionId: selection.sessionId, codexHome: selection.codexHome });
 	});
-	if (options.persist) await claimChoices(project, task, options.onDisk ?? panes, panes, choices);
+	if (options.persist) await claimCodexChoices(project, task, options.onDisk ?? panes, panes, choices);
 	return choices;
 }
 
 /**
  * Record the chosen ids only if no pane changed since the snapshot, so a second
  * app instance choosing at the same time fails instead of doubling a conversation.
+ * A caller with refusals of its own chooses with `persist: false` and claims after them.
  */
-async function claimChoices(project: Project, task: Task, expected: PaneSessionEntry[], snapshot: PaneSessionEntry[], choices: Map<number, CodexPaneChoice>): Promise<void> {
+export async function claimCodexChoices(project: Project, task: Task, expected: PaneSessionEntry[], snapshot: PaneSessionEntry[], choices: Map<number, CodexPaneChoice>): Promise<void> {
 	const { result } = await data.updateTaskWith(project, task.id, (current) => {
 		const stored = current.sessionState?.panes ?? [];
 		const unchanged = stored.length === expected.length && expected.every((pane, i) => stored[i]?.sessionId === pane.sessionId);

@@ -594,6 +594,19 @@ describe("toast service", () => {
 		expect(screen.queryByText("Temporary")).not.toBeInTheDocument();
 	});
 
+	it("keeps an Infinity toast with no countdown bar until it is dismissed", () => {
+		vi.useFakeTimers();
+		render(<ToastHost />);
+		act(() => {
+			toast.warning("Waits for you", { durationMs: Infinity });
+		});
+		expect(document.querySelector("[data-toast-progress]")).toBeNull();
+		act(() => {
+			vi.advanceTimersByTime(24 * 60 * 60_000);
+		});
+		expect(screen.getByText("Waits for you")).toBeInTheDocument();
+	});
+
 	it("pauses a toast while the renderer is hidden and resumes its remaining time", () => {
 		vi.useFakeTimers();
 		render(<ToastHost />);
@@ -976,8 +989,8 @@ describe("ToastHost — the stack starts below the visible toolbars", () => {
 	// toasts back over its buttons on that screen only.
 	it.each([
 		["App.tsx", "<header ref={toastClearanceRef}"],
-		["components/TaskInfoPanel.tsx", "toastClearanceRef(node)"],
-		["components/TaskInfoPanel.tsx", "ref={setPanelRef}"],
+		["components/TaskHeader.tsx", "toastClearanceRef(node)"],
+		["components/TaskHeader.tsx", "ref={setPanelRef}"],
 		["components/ProjectTerminal.tsx", "ref={toastClearanceRef}"],
 	])("keeps %s registered as toast clearance (%s)", (file, wiring) => {
 		const source = readFileSync(resolve(__dirname, "..", file), "utf-8");

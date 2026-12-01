@@ -33,6 +33,8 @@ function makeTask(overrides?: Partial<Task>): Task {
 describe("lifecycleStateFromTask — completion ownership", () => {
 	it("reads the explicit flag for an ordinary task", () => {
 		expect(lifecycleStateFromTask(project, makeTask()).facts.manualCompletion).toBe(false);
+		// An agent-owned task is the agent's to close: a merge must not prompt the user.
+		expect(lifecycleStateFromTask(project, makeTask({ selfCompletion: true })).facts.manualCompletion).toBe(true);
 		expect(
 			lifecycleStateFromTask(project, makeTask({ manualCompletion: true })).facts.manualCompletion,
 		).toBe(true);
@@ -50,5 +52,15 @@ describe("lifecycleStateFromTask — completion ownership", () => {
 				makeTask({ taskType: "coordinator", manualCompletion: false }),
 			).facts.manualCompletion,
 		).toBe(true);
+	});
+});
+
+describe("lifecycleStateFromTask — teardown runtime", () => {
+	it("keeps a failed teardown marked failed, and a live one unmarked", () => {
+		const failed = makeTask({ runtimeState: { runtime: "tearing-down", stage: "cancelled", runId: "r1", failed: true, updatedAt: 1 } });
+		const live = makeTask({ runtimeState: { runtime: "tearing-down", stage: "completed", runId: "r2", updatedAt: 1 } });
+
+		expect(lifecycleStateFromTask(project, failed).runtime).toEqual({ phase: "tearing-down", targetStatus: "cancelled", runId: "r1", failed: true });
+		expect(lifecycleStateFromTask(project, live).runtime).toEqual({ phase: "tearing-down", targetStatus: "completed", runId: "r2" });
 	});
 });

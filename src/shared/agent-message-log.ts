@@ -27,9 +27,6 @@ export const AGENT_MESSAGE_LOG_VERSION = 1;
  */
 export const AGENT_MESSAGE_LOG_MAX_ROW_BYTES = 8_192;
 
-/** Days of history kept. Older day-files are deleted, not compacted. */
-export const AGENT_MESSAGE_LOG_RETENTION_DAYS = 30;
-
 /** Marker appended to a body clipped by {@link AGENT_MESSAGE_LOG_MAX_ROW_BYTES}. */
 export const AGENT_MESSAGE_LOG_TRUNCATION_MARK = "…[truncated by the message log]";
 
@@ -121,6 +118,23 @@ export interface AgentMessageLogRow {
 	status: AgentPromptDeliveryStatus;
 	reason?: string;
 	detail?: string;
+	/** How the message reached the agent, when not by typing. Set by the reader from a receipt. */
+	deliveredVia?: "hook";
+	/** When the receipt was written. Set by the reader from a receipt. */
+	deliveredAt?: string;
+}
+
+/**
+ * A delivery receipt: the agent's own tool hook took message `receiptFor`. It shares
+ * the day-file with the rows but has no recipient, seq or body, so a reader that
+ * predates receipts drops it as an untrusted line instead of listing an empty message.
+ */
+export interface AgentMessageLogReceipt {
+	v: typeof AGENT_MESSAGE_LOG_VERSION;
+	at: string;
+	receiptFor: string;
+	status: "delivered";
+	deliveredVia: "hook";
 }
 
 /** Everything needed to write a row, minus the version and the clock. */
@@ -136,8 +150,8 @@ export interface AgentMessageLogPage {
 	 * silence: everything before this day was deleted by the retention policy.
 	 */
 	oldestDay: string | null;
-	/** Days of history the retention policy keeps. */
-	retentionDays: number;
+	/** Days of history the retention policy keeps; null when it keeps everything. */
+	retentionDays: number | null;
 	/** True when `limit` cut the answer short and older rows still exist on disk. */
 	hasMore: boolean;
 }
@@ -170,6 +184,22 @@ export function serializeAgentMessageLogRow(input: AgentMessageLogInput): string
 	if (utf8Bytes(line) <= AGENT_MESSAGE_LOG_MAX_ROW_BYTES) return line;
 	const overhead = utf8Bytes(`${JSON.stringify({ ...row, body: "" })}\n`);
 	return `${JSON.stringify({ ...row, body: clampLogBody(row.body, overhead) })}\n`;
+}
+
+export function serializeAgentMessageLogReceipt(input: Omit<AgentMessageLogReceipt, "v">): string {
+	return `${JSON.stringify({ v: AGENT_MESSAGE_LOG_VERSION, ...input })}\n`;
+}
+
+/** A receipt line, or null for anything else (rows included). */
+export function parseAgentMessageLogReceipt(line: string): AgentMessageLogReceipt | null {
+	let parsed: Partial<AgentMessageLogReceipt> | null;
+	try {
+		parsed = JSON.parse(line.trim()) as Partial<AgentMessageLogReceipt> | null;
+	} catch {
+		return null;
+	}
+	if (!parsed || typeof parsed !== "object" || typeof parsed.receiptFor !== "string" || typeof parsed.at !== "string") return null;
+	return parsed.status === "delivered" && parsed.deliveredVia === "hook" ? parsed as AgentMessageLogReceipt : null;
 }
 
 /**

@@ -1,28 +1,18 @@
 import { useEffect, useLayoutEffect, useRef, useState, type Dispatch, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import type { Project, Task, TaskPriority, TaskStatus } from "../../shared/types";
-import { getTaskTitle, isTaskDisconnected } from "../../shared/types";
+import type { Project, Task } from "../../shared/types";
 import type { AppAction } from "../state";
-import { api } from "../rpc";
-import { confirm } from "../confirm";
-import { toast } from "../toast";
 import { useT } from "../i18n";
 import { useNarrowViewport } from "../hooks/useNarrowViewport";
 import { useOverlayLayer } from "../utils/useOverlayLayer";
-import { moveTaskToStatus } from "../utils/moveTaskToStatus";
-import { formatBytes } from "../utils/formatBytes";
+import { registerOverlayLayer } from "../utils/overlay-layers";
+import { computeMenuFlyoutPosition, MENU_FLYOUT_HOVER_MS } from "../utils/menuFlyout";
+import { getTaskMenuRegistry, TASK_MENU_GROUPS, type TaskMenuItem, type TaskMenuScope } from "../task-menu/registry";
+import { SlotErrorBoundary } from "../plugins/SlotHost";
+import { groupMenuRows, runMenuItem, useMenuSlotEntries, type MenuRow } from "../plugins/menu-rows";
 import BottomSheet from "./BottomSheet";
-import LabelPicker from "./LabelPicker";
-import MoveToProjectPicker from "./MoveToProjectPicker";
-import OpenInMenu from "./OpenInMenu";
-import PipelineDropdown from "./PipelineDropdown";
-import TaskBlockAction from "./TaskBlockAction";
-import PriorityPicker from "./PriorityPicker";
 import TaskDetailModal from "./TaskDetailModal";
 import { CAROUSEL_MAX_WIDTH } from "./MobileBoardCarousel";
-
-/** Which nested picker the menu handed off to, if any. */
-type SubSurface = "labels" | "priority" | "status" | "project" | "openIn";
 
 interface TaskContextMenuProps {
 	task: Task;
@@ -41,22 +31,10 @@ interface TaskContextMenuProps {
 	testId?: string;
 }
 
-interface MenuRow {
-	id: string;
-	label: string;
-	onSelect: () => void;
-	/** Opens a nested picker — gets the ▸ affordance. */
-	submenu?: boolean;
-	danger?: boolean;
-	disabled?: boolean;
-	/** Toggle state marker for Watch / Hidden. */
-	checked?: boolean;
-}
-
 /**
- * Right-click actions for one task, shared by the Kanban card and the Active
- * Tasks sidebar row. The menu itself only routes: every action it offers is the
- * existing picker, modal or RPC the object already had elsewhere.
+ * Right-click actions for one task, shared by the Kanban card, the Active Tasks
+ * sidebar row and every board view. The rows are the `taskMenu` slot's items;
+ * this host only lays them out and owns the menu's own state.
  */
 export default function TaskContextMenu({
 	onShowFamily,
@@ -71,254 +49,179 @@ export default function TaskContextMenu({
 }: TaskContextMenuProps) {
 	const t = useT();
 	const narrow = useNarrowViewport(CAROUSEL_MAX_WIDTH);
-	const [sub, setSub] = useState<SubSurface | null>(null);
+	const registry = getTaskMenuRegistry();
+	/** The item whose phone surface the sheet handed off to, if any. */
+	const [sheet, setSheet] = useState<string | null>(null);
+	// Every card and sidebar row keeps a closed menu mounted: only an open one listens to the slot.
+	const entries = useMenuSlotEntries(registry, !!pos || !!sheet);
+	const [flyout, setFlyout] = useState<string | null>(null);
+	// A flyout opened from the keyboard takes focus; one opened by hover leaves it be.
+	const [flyoutByKey, setFlyoutByKey] = useState(false);
+	const hoverTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+	useEffect(() => () => clearHoverTimer(), []);
+
+	// Cards keep this component mounted between openings, so a closed menu must
+	// not leave its flyout (or a pending hover swap) behind for the next one.
+	useEffect(() => {
+		if (pos) return;
+		clearHoverTimer();
+		setFlyout(null);
+		setFlyoutByKey(false);
+	}, [pos]);
+
+	function clearHoverTimer() {
+		if (hoverTimer.current !== null) clearTimeout(hoverTimer.current);
+		hoverTimer.current = null;
+	}
+
+	/**
+	 * Entering a row decides the open flyout after a dwell, so a pointer crossing
+	 * other rows on its way into a tall flyout does not swap it. Entering the open
+	 * flyout counts as entering its own row and cancels a pending swap.
+	 */
+	function hoverRow(id: string | null) {
+		clearHoverTimer();
+		hoverTimer.current = setTimeout(() => {
+			hoverTimer.current = null;
+			setFlyoutByKey(false);
+			setFlyout(id);
+		}, MENU_FLYOUT_HOVER_MS);
+	}
+
+	function openFlyoutNow(id: string, byKey: boolean) {
+		clearHoverTimer();
+		setFlyoutByKey(byKey);
+		setFlyout(id);
+	}
 	// Pickers anchor to an element, so the cursor point becomes a 0×0 one.
 	const [anchorPos, setAnchorPos] = useState({ x: 0, y: 0 });
 	const [anchorEl, setAnchorEl] = useState<HTMLDivElement | null>(null);
 	const [detailOpen, setDetailOpen] = useState(false);
 	const [autoRename, setAutoRename] = useState(false);
 
-	const labelIds = task.labelIds ?? [];
-	const disconnected = isTaskDisconnected(task);
-	const hasSession = !!task.worktreePath && !task.hibernated && !task.preparing && !task.shuttingDown && !disconnected;
-
-	function openSub(next: SubSurface) {
+	function openSheet(id: string) {
 		if (pos) setAnchorPos(pos);
 		setAnchorEl(null);
-		setSub(next);
+		setSheet(id);
 		onClose();
 	}
 
-	function closeSub() {
-		setSub(null);
+	function closeSheet() {
+		setSheet(null);
 		setAnchorEl(null);
 	}
 
-	function openDetails(rename: boolean) {
+	/** Ends a pick made from either the phone surface or a desktop flyout. */
+	function finishPick() {
+		closeSheet();
+		setFlyout(null);
 		onClose();
-		setAutoRename(rename);
-		if (onOpenDetails && !rename) {
-			onOpenDetails();
+	}
+
+	const scope: TaskMenuScope = {
+		task,
+		project,
+		dispatch,
+		t,
+		openTask: onOpenTask,
+		openDetails(rename) {
+			setAutoRename(rename);
+			if (onOpenDetails && !rename) {
+				onOpenDetails();
+				return;
+			}
+			setDetailOpen(true);
+		},
+		showFamily: onShowFamily,
+	};
+	const pick = { done: finishPick, close: closeSheet };
+
+	function select(item: TaskMenuItem) {
+		if (item.submenu) {
+			openSheet(item.id);
 			return;
 		}
-		setDetailOpen(true);
-	}
-
-	function copy(text: string) {
-		navigator.clipboard.writeText(text);
-		toast.success(t("taskMenu.copied"), { taskId: task.id });
 		onClose();
+		runMenuItem("taskMenu", item.id, item.run, scope);
 	}
 
-	async function handleToggleLabel(labelId: string) {
-		const next = labelIds.includes(labelId) ? labelIds.filter((id) => id !== labelId) : [...labelIds, labelId];
-		try {
-			const updated = await api.request.setTaskLabels({ taskId: task.id, projectId: project.id, labelIds: next });
-			dispatch({ type: "updateTask", task: updated });
-		} catch (err) {
-			toast.error(t("labels.failedSetLabels", { error: String(err) }), { taskId: task.id });
-		}
-	}
-
-	async function handlePriority(priority: TaskPriority) {
-		closeSub();
-		try {
-			const changed = await api.request.setTaskPriority({ taskId: task.id, projectId: project.id, priority });
-			for (const changedTask of changed) dispatch({ type: "updateTask", task: changedTask });
-		} catch (err) {
-			toast.error(t("priority.failedSet", { error: String(err) }), { taskId: task.id });
-		}
-	}
-
-	async function handleMove(newStatus: TaskStatus) {
-		closeSub();
-		await moveTaskToStatus({ task, project, newStatus, dispatch, t, onOpenTask });
-	}
-
-	async function handleMoveToCustomColumn(customColumnId: string) {
-		closeSub();
-		try {
-			const updated = await api.request.moveTaskToCustomColumn({ taskId: task.id, projectId: project.id, customColumnId });
-			dispatch({ type: "updateTask", task: updated });
-		} catch (err) {
-			toast.error(t("task.failedMove", { error: String(err) }), { taskId: task.id });
-		}
-	}
-
-	async function handleMoveToProject(target: Project) {
-		closeSub();
-		try {
-			await api.request.moveTaskToProject({ taskId: task.id, fromProjectId: project.id, toProjectId: target.id });
-			dispatch({ type: "removeTask", taskId: task.id, projectId: project.id });
-			toast.success(t("task.movedToProject", { project: target.name }));
-		} catch (err) {
-			toast.error(t("task.failedMoveToProject", { error: String(err) }), { taskId: task.id });
-		}
-	}
-
-	async function handleToggleWatch() {
-		onClose();
-		try {
-			const updated = await api.request.toggleTaskWatch({ taskId: task.id, projectId: project.id, watched: !task.watched });
-			dispatch({ type: "updateTask", task: updated });
-		} catch (err) {
-			toast.error(t("task.watchFailed", { error: String(err) }), { taskId: task.id });
-		}
-	}
-
-	async function handleToggleHidden() {
-		onClose();
-		try {
-			const changed = await api.request.setTaskHidden({ taskId: task.id, projectId: project.id, hidden: !task.hidden });
-			for (const changedTask of changed) dispatch({ type: "updateTask", task: changedTask });
-		} catch (err) {
-			toast.error(t("task.hiddenFailed", { error: String(err) }), { taskId: task.id });
-		}
-	}
-
-	async function handleToggleKeepAlive() {
-		onClose();
-		try {
-			const updated = await api.request.setTaskKeepAlive({ taskId: task.id, projectId: project.id, enabled: !task.keepAlive?.enabled });
-			dispatch({ type: "updateTask", task: updated });
-		} catch (err) {
-			toast.error(t("task.keepAliveFailed", { error: String(err) }), { taskId: task.id });
-		}
-	}
-
-	async function handleHibernate() {
-		onClose();
-		const paneCount = task.sessionState?.panes?.length ?? 0;
-		const confirmed = await confirm({
-			title: t("task.hibernateConfirmTitle"),
-			message:
-				paneCount > 1
-					? `${t("task.hibernateConfirmBody")}\n\n${t("task.hibernateConfirmMulti", { count: String(paneCount) })}`
-					: t("task.hibernateConfirmBody"),
-			confirmLabel: t("task.hibernateConfirmCta"),
-			danger: true,
-			info: { title: getTaskTitle(task) },
-		});
-		if (!confirmed) return;
-		try {
-			const { task: updated, freedRssBytes } = await api.request.hibernateTask({ taskId: task.id, projectId: project.id });
-			dispatch({ type: "updateTask", task: updated });
-			toast.success(
-				freedRssBytes ? t("task.hibernatedToastMem", { mem: formatBytes(freedRssBytes) }) : t("task.hibernatedToast"),
-				{ taskId: task.id },
-			);
-		} catch (err) {
-			toast.error(t("task.hibernateFailed", { error: String(err) }), { taskId: task.id });
-		}
-	}
-
-	async function handleDelete() {
-		onClose();
-		const confirmed = await confirm({
-			title: t("task.delete"),
-			message: t("task.confirmDelete", { title: getTaskTitle(task) }),
-			confirmLabel: t("task.deleteConfirmLabel"),
-			danger: true,
-		});
-		if (!confirmed) return;
-		try {
-			await api.request.deleteTask({ taskId: task.id, projectId: project.id });
-			dispatch({ type: "removeTask", taskId: task.id, projectId: project.id });
-		} catch (err) {
-			toast.error(t("task.failedDelete", { error: String(err) }), { taskId: task.id });
-		}
-	}
-
-	const groups: MenuRow[][] = [
-		[
-			{ id: "open", label: t("taskMenu.open"), onSelect: () => { onClose(); onOpenTask(); } },
-			{ id: "details", label: t("taskMenu.details"), onSelect: () => openDetails(false) },
-			...(onShowFamily ? [{ id: "family", label: t("task.lineage.showFamily"), onSelect: () => { onClose(); onShowFamily(); } }] : []),
-		],
-		[
-			{ id: "labels", label: t("taskMenu.labels"), onSelect: () => openSub("labels"), submenu: true },
-			{ id: "priority", label: t("taskMenu.priority"), onSelect: () => openSub("priority"), submenu: true },
-			{ id: "status", label: t("task.moveTo"), onSelect: () => openSub("status"), submenu: true },
-			{ id: "project", label: t("task.moveToProject"), onSelect: () => openSub("project") },
-			{ id: "rename", label: t("taskMenu.rename"), onSelect: () => openDetails(true) },
-		],
-		[
-			{
-				id: "openIn",
-				label: t("openIn.menuTitle"),
-				onSelect: () => openSub("openIn"),
-				submenu: true,
-				disabled: !task.worktreePath,
-			},
-			{
-				id: "copyBranch",
-				label: t("taskMenu.copyBranch"),
-				onSelect: () => copy(task.branchName ?? ""),
-				disabled: !task.branchName,
-			},
-			{
-				id: "copyPath",
-				label: t("taskMenu.copyPath"),
-				onSelect: () => copy(task.worktreePath ?? ""),
-				disabled: !task.worktreePath,
-			},
-		],
-		[
-			{
-				id: "watch",
-				label: task.watched ? t("task.unwatchTooltip") : t("task.watch"),
-				onSelect: handleToggleWatch,
-				checked: task.watched,
-			},
-			{
-				id: "hidden",
-				label: task.hidden ? t("task.showInSidebar") : t("task.hideFromSidebar"),
-				onSelect: handleToggleHidden,
-				checked: task.hidden,
-			},
-			{
-				// The label names the action it will perform, so a checkmark would be redundant.
-				id: "keepAlive",
-				label: task.keepAlive?.enabled ? t("task.keepAliveOff") : t("task.keepAliveOn"),
-				onSelect: handleToggleKeepAlive,
-			},
-			{ id: "hibernate", label: t("task.hibernate"), onSelect: handleHibernate, disabled: !hasSession },
-		],
-		[{ id: "delete", label: t("taskMenu.delete"), onSelect: handleDelete, danger: true }],
-	];
-
-	const rows: ReactNode[] = [];
-	groups.forEach((group, groupIndex) => {
-		if (groupIndex > 0) rows.push(<div key={`sep-${groupIndex}`} className="my-1 border-t border-edge" />);
-		for (const row of group) {
-			rows.push(
-				<button
-					key={row.id}
-					type="button"
-					role="menuitem"
-					disabled={row.disabled}
-					data-testid={`task-menu-${row.id}`}
-					onClick={(e) => {
-						e.stopPropagation();
-						row.onSelect();
-					}}
-					className={`flex w-full items-center gap-2 px-3 text-left transition-colors disabled:opacity-40 disabled:pointer-events-none ${
-						narrow ? "py-3 text-sm-plus" : "py-1.5 text-sm"
-					} ${row.danger ? "text-danger hover:bg-danger/10" : "text-fg-2 hover:bg-overlay-hover hover:text-fg"}`}
-				>
-					<span aria-hidden className="w-3 flex-shrink-0 text-center text-xs leading-none text-accent">
-						{row.checked ? "✓" : ""}
+	function renderRow(row: MenuRow<TaskMenuItem>) {
+		const { item } = row;
+		const hasFlyout = !!item.submenu && !narrow;
+		const open = hasFlyout && flyout === item.id;
+		const button = (
+			<button
+				key={item.id}
+				type="button"
+				role="menuitem"
+				disabled={row.disabled}
+				data-menu-row=""
+				data-testid={`task-menu-${row.key}`}
+				aria-haspopup={hasFlyout ? "menu" : undefined}
+				aria-expanded={hasFlyout ? open : undefined}
+				onClick={(e) => {
+					e.stopPropagation();
+					// Hover has often opened it already; a click must not toggle it shut.
+					if (hasFlyout) openFlyoutNow(item.id, false);
+					else select(item);
+				}}
+				onKeyDown={(e) => {
+					if (hasFlyout && (e.key === "ArrowRight" || e.key === "Enter" || e.key === " ")) {
+						e.preventDefault();
+						openFlyoutNow(item.id, true);
+					}
+				}}
+				className={`flex w-full items-center gap-2 px-3 text-left transition-colors disabled:opacity-40 disabled:pointer-events-none ${
+					narrow ? "py-3 text-sm-plus" : "py-1.5 text-sm"
+				} ${
+					item.danger
+						? "text-danger hover:bg-danger/10"
+						: `text-fg-2 hover:bg-overlay-hover hover:text-fg ${open ? "bg-overlay-hover text-fg" : ""}`
+				}`}
+			>
+				<span aria-hidden className="w-3 flex-shrink-0 text-center text-xs leading-none text-accent">
+					{row.checked ? "✓" : ""}
+				</span>
+				<span className="min-w-0 flex-1 truncate">{row.label}</span>
+				{item.submenu && (
+					<span aria-hidden className="flex-shrink-0 text-xs leading-none text-fg-muted">
+						{"▸"}
 					</span>
-					<span className="min-w-0 flex-1 truncate">{row.label}</span>
-					{row.submenu && (
-						<span aria-hidden className="flex-shrink-0 text-xs leading-none text-fg-muted">
-							{"▸"}
-						</span>
-					)}
-				</button>,
-			);
-		}
-	});
+				)}
+			</button>
+		);
+		if (narrow) return button;
+		return (
+			<div key={item.id} onMouseEnter={() => hoverRow(hasFlyout && !row.disabled ? item.id : null)}>
+				{button}
+				{open && (
+					<Flyout
+						width={item.submenu?.width}
+						testId={`task-menu-flyout-${row.key}`}
+						label={row.label}
+						autoFocus={flyoutByKey}
+						onBack={(rowEl, refocus) => {
+							clearHoverTimer();
+							setFlyout(null);
+							if (refocus) rowEl.querySelector<HTMLButtonElement>("[data-menu-row]")?.focus();
+						}}
+					>
+						{item.submenu && <GuardedSubmenu id={item.id} render={() => item.submenu!.flyout(scope, pick)} />}
+					</Flyout>
+				)}
+			</div>
+		);
+	}
+
+	// Rows are resolved only while the menu is open: a long-lived card must not run every item each render.
+	const rows: ReactNode[] = [];
+	if (pos) {
+		groupMenuRows("taskMenu", entries, scope, TASK_MENU_GROUPS).forEach((group, groupIndex) => {
+			if (groupIndex > 0) rows.push(<div key={`sep-${groupIndex}`} className="my-1 border-t border-edge" />);
+			for (const row of group) rows.push(renderRow(row));
+		});
+	}
 
 	const menu = pos ? (
 		narrow ? (
@@ -334,81 +237,17 @@ export default function TaskContextMenu({
 		)
 	) : null;
 
+	const sheetItem = sheet ? registry.get(sheet)?.def : undefined;
+
 	return (
 		<>
 			{menu}
-			{sub &&
+			{sheet &&
 				createPortal(
 					<div ref={setAnchorEl} className="fixed h-0 w-0" style={{ top: anchorPos.y, left: anchorPos.x }} />,
 					document.body,
 				)}
-			{sub === "labels" && anchorEl && (
-				<LabelPicker
-					project={project}
-					dispatch={dispatch}
-					taskId={task.id}
-					anchorEl={anchorEl}
-					selectedIds={labelIds}
-					onToggle={handleToggleLabel}
-					onClose={closeSub}
-				/>
-			)}
-			{sub === "priority" && anchorEl && (
-				<PriorityPicker selected={task.priority} anchorEl={anchorEl} onSelect={handlePriority} onClose={closeSub} />
-			)}
-			{sub === "project" && anchorEl && (
-				<MoveToProjectPicker
-					currentProjectId={project.id}
-					anchorEl={anchorEl}
-					onSelect={handleMoveToProject}
-					onClose={closeSub}
-				/>
-			)}
-			{sub === "openIn" && task.worktreePath && (
-				<OpenInMenu
-					position={{ top: anchorPos.y, left: anchorPos.x }}
-					path={task.worktreePath}
-					taskId={task.id}
-					onClose={closeSub}
-				/>
-			)}
-			{sub === "status" &&
-				(narrow ? (
-					<BottomSheet open onClose={closeSub} title={t("task.moveTo")} testId={`task-menu-status-sheet-${task.id}`}>
-						<TaskBlockAction task={task} dispatch={dispatch} onClose={closeSub} />
-						<PipelineDropdown
-							currentStatus={task.status}
-							onMove={handleMove}
-							onMoveToCustomColumn={handleMoveToCustomColumn}
-							customColumns={project.customColumns}
-							currentCustomColumnId={task.customColumnId}
-							project={project}
-							size="touch"
-							hideHeader
-						/>
-					</BottomSheet>
-				) : (
-					createPortal(
-						<div
-							className="fixed z-[10000] min-w-[11.25rem] rounded-xl border border-edge-active bg-overlay py-1.5 shadow-2xl shadow-black/40"
-							style={clampToViewport(anchorPos)}
-							onClick={(e) => e.stopPropagation()}
-						>
-							<TaskBlockAction task={task} dispatch={dispatch} onClose={closeSub} />
-						<PipelineDropdown
-								currentStatus={task.status}
-								onMove={handleMove}
-								onMoveToCustomColumn={handleMoveToCustomColumn}
-								customColumns={project.customColumns}
-								currentCustomColumnId={task.customColumnId}
-								project={project}
-							/>
-							{/* Click-outside for a panel with no anchor of its own. */}
-							<div className="fixed inset-0 -z-10" onClick={closeSub} onContextMenu={closeSub} />
-						</div>,
-						document.body,
-					)
-				))}
+			{sheetItem?.submenu && <GuardedSubmenu id={sheetItem.id} onCrash={closeSheet} render={() => sheetItem.submenu!.sheet(scope, { ...pick, anchorEl, anchorPos })} />}
 			{/* Portalled: the sidebar column clips a modal rendered in place. */}
 			{detailOpen &&
 				createPortal(
@@ -460,11 +299,13 @@ function MenuPanel({
 	}, [measured]);
 
 	function items(): HTMLButtonElement[] {
-		return [...(panelRef.current?.querySelectorAll<HTMLButtonElement>("button:not([disabled])") ?? [])];
+		return [...(panelRef.current?.querySelectorAll<HTMLButtonElement>("[data-menu-row]:not([disabled])") ?? [])];
 	}
 
 	function onKeyDown(e: React.KeyboardEvent) {
 		if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
+		// Keys typed inside a flyout (a search field, its own list) are the flyout's.
+		if (!(e.target as HTMLElement).hasAttribute?.("data-menu-row")) return;
 		e.preventDefault();
 		const all = items();
 		const at = all.indexOf(document.activeElement as HTMLButtonElement);
@@ -512,10 +353,98 @@ function MenuPanel({
 	);
 }
 
-/** Keeps a cursor-positioned panel inside the window; measured panels clamp again themselves. */
-function clampToViewport(pos: { x: number; y: number }): { top: number; left: number } {
-	const pad = 8;
-	const maxLeft = Math.max(pad, window.innerWidth - 240 - pad);
-	const maxTop = Math.max(pad, window.innerHeight - 360 - pad);
-	return { top: Math.min(pos.y, maxTop), left: Math.min(pos.x, maxLeft) };
+/** Calls a submenu's render function as a component, so its throw stays inside its own boundary. */
+function SubmenuContent({ render }: { render: () => ReactNode }) {
+	return <>{render()}</>;
+}
+
+/** Runs `onCrash` once the fallback is on screen: never a state update during render. */
+function CrashedSubmenu({ onCrash }: { onCrash?: () => void }) {
+	useEffect(() => onCrash?.(), [onCrash]);
+	return null;
+}
+
+/** One item's submenu; a crash leaves it empty (logged) instead of taking the menu and its host down. */
+function GuardedSubmenu({ id, render, onCrash }: { id: string; render: () => ReactNode; onCrash?: () => void }) {
+	return (
+		<SlotErrorBoundary slot="taskMenu" resetKey={id} fallback={() => <CrashedSubmenu onCrash={onCrash} />}>
+			<SubmenuContent render={render} />
+		</SlotErrorBoundary>
+	);
+}
+
+/**
+ * A submenu panel beside its row, placed by the shared menu-flyout geometry
+ * (right of the menu, flipping left near the window edge). It stays inside the
+ * menu's DOM, so the menu's click-outside and focus-out treat it as inside.
+ */
+function Flyout({
+	width,
+	testId,
+	label,
+	autoFocus,
+	onBack,
+	children,
+}: {
+	width?: number;
+	testId: string;
+	label: string;
+	autoFocus: boolean;
+	/** Close the flyout; `refocus` moves focus back to its row. */
+	onBack: (rowEl: HTMLElement, refocus: boolean) => void;
+	children: ReactNode;
+}) {
+	const ref = useRef<HTMLDivElement>(null);
+	const [pos, setPos] = useState<{ top: number; left: number } | null>(null);
+	const onBackRef = useRef(onBack);
+	onBackRef.current = onBack;
+
+	// An overlay layer of its own, so Escape closes the flyout before the menu.
+	useEffect(() => {
+		const el = ref.current;
+		if (!el) return;
+		return registerOverlayLayer(el, () => {
+			if (el.parentElement) onBackRef.current(el.parentElement, el.contains(document.activeElement));
+		});
+	}, []);
+
+	useLayoutEffect(() => {
+		const el = ref.current;
+		const row = el?.parentElement;
+		if (!el || !row) return;
+		const place = () => setPos(computeMenuFlyoutPosition(row, { width: el.offsetWidth, height: el.offsetHeight }, "right"));
+		place();
+		// The label search and the async project list change the height after mount.
+		if (typeof ResizeObserver === "undefined") return;
+		const observer = new ResizeObserver(place);
+		observer.observe(el);
+		return () => observer.disconnect();
+	}, []);
+
+	// Waits for the measured position: a browser ignores focus() inside the hidden first frame.
+	const placed = pos !== null;
+	useEffect(() => {
+		const el = ref.current;
+		if (!autoFocus || !placed || !el || el.contains(document.activeElement)) return;
+		const start = el.querySelector<HTMLElement>('[aria-checked="true"]') ?? el.querySelector<HTMLElement>("input, button:not([disabled])");
+		start?.focus();
+	}, [autoFocus, placed]);
+
+	return (
+		<div
+			ref={ref}
+			role="menu"
+			aria-label={label}
+			data-testid={testId}
+			className="fixed z-10 overflow-hidden rounded-xl border border-edge-active bg-overlay shadow-2xl shadow-black/40"
+			style={pos ? { top: pos.top, left: pos.left, width } : { top: 0, left: 0, width, visibility: "hidden" }}
+			onKeyDown={(e) => {
+				if (e.key !== "ArrowLeft" || (e.target as HTMLElement).tagName === "INPUT") return;
+				e.preventDefault();
+				if (ref.current?.parentElement) onBack(ref.current.parentElement, true);
+			}}
+		>
+			{children}
+		</div>
+	);
 }

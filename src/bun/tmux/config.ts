@@ -14,7 +14,8 @@ import { DEV3_HOME } from "../paths";
 import { dev3TempPath } from "../temp-paths";
 import { SHELL_INIT_DIR, posixShellPromptEnv, writeShellInit } from "../shell-init";
 import { getUserShell } from "../shell-env";
-import { CATPPUCCIN_PLUGIN_DIR, NEW_WINDOW_STATUS_RANGE, PANE_ID_BADGE, STATUS_FORMAT, writeCatppuccinPlugin } from "./themes";
+import { CATPPUCCIN_PLUGIN_DIR, NEW_WINDOW_STATUS_RANGE, PANE_ID_BADGE, STATUS_FORMAT, catppuccinBeige, writeCatppuccinPlugin } from "./themes";
+import { clampBeigeTone, DEFAULT_BEIGE_TONE, type BeigeTone } from "../../shared/beige-palette";
 import { TMUX_AGENT_PANE_OPTION } from "./constants";
 
 /**
@@ -59,11 +60,23 @@ export const TMUX_LAST_AGENT_PANE_OPTION = "@dev3_last_agent_pane";
  * shared files at import, and a name that ignored them let another process's
  * default overwrite the file this app later sources into the shared server.
  */
-export function tmuxConfigPath(theme: "dark" | "light" | "cmux", dimmed: boolean, titled = false): string {
-	return dev3TempPath(`dev3-tmux-${theme}-${dimmed ? "dimmed" : "undimmed"}${titled ? "-titled" : ""}.conf`);
+/** `beige` is its own tmux palette even though the app resolves it to `light`. */
+export type TmuxTheme = "dark" | "light" | "beige" | "cmux";
+
+export function tmuxThemeFor(preference: string | undefined, resolved: "dark" | "light"): TmuxTheme {
+	return preference === "beige" || preference === "cmux" ? preference : preference === "clarity" ? "dark" : resolved;
 }
 
-let activeTheme: "dark" | "light" | "cmux" = "dark";
+export function tmuxConfigPath(theme: TmuxTheme, dimmed: boolean, titled = false): string {
+	// Beige bakes in its tone, so the tone is in the name for the same reason as the toggles.
+	const flavor = theme === "beige" ? `beige${Math.round(beigeTone.depth * 100)}-${Math.round(beigeTone.warmth * 100)}` : theme;
+	return dev3TempPath(`dev3-tmux-${flavor}-${dimmed ? "dimmed" : "undimmed"}${titled ? "-titled" : ""}.conf`);
+}
+
+let activeTheme: TmuxTheme = "dark";
+
+/** Beige tone baked into the beige config; pushed in like the pane preferences below. */
+let beigeTone: BeigeTone = DEFAULT_BEIGE_TONE;
 
 /**
  * The `dimInactivePanes` preference, pushed in by the host at startup and on
@@ -83,7 +96,7 @@ export function activeTmuxConfigPath(): string {
 }
 
 /** Switch the active themed config and return its path. */
-export function setActiveTmuxTheme(theme: "dark" | "light", appearancePreset: "default" | "cmux" | "clarity" = "default"): string {
+export function setActiveTmuxTheme(theme: TmuxTheme, appearancePreset: "default" | "cmux" | "clarity" = "default"): string {
 	activeTheme = appearancePreset === "cmux" ? "cmux" : theme;
 	return activeTmuxConfigPath();
 }
@@ -140,10 +153,14 @@ setw -g automatic-rename on
 set -g renumber-windows on
 
 # Intuitive splits (open in same directory; fall back to the session's
-# start dir — the task worktree — when pane_current_path is unreadable)
-bind | split-window -h -c "${PANE_CWD_FORMAT}"
-bind \\ split-window -h -c "${PANE_CWD_FORMAT}"
-bind - split-window -v -c "${PANE_CWD_FORMAT}"
+# start dir — the task worktree — when pane_current_path is unreadable).
+# tmux expands aliases when bind runs, before the aliases below exist on a
+# fresh server, so -d is explicit and the select-pane focuses the new pane.
+bind | split-window -d -h -c "${PANE_CWD_FORMAT}" \; select-pane -R
+bind \\ split-window -d -h -c "${PANE_CWD_FORMAT}" \; select-pane -R
+bind - split-window -d -v -c "${PANE_CWD_FORMAT}" \; select-pane -D
+bind '"' split-window -d -v -c "${PANE_CWD_FORMAT}" \; select-pane -D
+bind % split-window -d -h -c "${PANE_CWD_FORMAT}" \; select-pane -R
 
 # Alt+Shift+arrow pane switching (no prefix required). Plain Alt+arrow is
 # deliberately NOT bound: the shell and agent TUIs use modifier+arrow for word
@@ -188,6 +205,11 @@ set -s set-clipboard on
 # Explicit bindings also replace old copy-and-cancel on running servers.
 bind -T copy-mode MouseDragEnd1Pane if-shell -F '#{>:#{scroll_position},0}' 'send-keys -X copy-pipe' 'send-keys -X copy-pipe-and-cancel'
 bind -T copy-mode-vi MouseDragEnd1Pane if-shell -F '#{>:#{scroll_position},0}' 'send-keys -X copy-pipe' 'send-keys -X copy-pipe-and-cancel'
+# Double- and triple-click selections (a word, a line) copy under the same rule.
+bind -T copy-mode DoubleClick1Pane select-pane \; send-keys -X select-word \; run-shell -d 0.3 \; if-shell -F '#{>:#{scroll_position},0}' 'send-keys -X copy-pipe' 'send-keys -X copy-pipe-and-cancel'
+bind -T copy-mode-vi DoubleClick1Pane select-pane \; send-keys -X select-word \; run-shell -d 0.3 \; if-shell -F '#{>:#{scroll_position},0}' 'send-keys -X copy-pipe' 'send-keys -X copy-pipe-and-cancel'
+bind -T copy-mode TripleClick1Pane select-pane \; send-keys -X select-line \; run-shell -d 0.3 \; if-shell -F '#{>:#{scroll_position},0}' 'send-keys -X copy-pipe' 'send-keys -X copy-pipe-and-cancel'
+bind -T copy-mode-vi TripleClick1Pane select-pane \; send-keys -X select-line \; run-shell -d 0.3 \; if-shell -F '#{>:#{scroll_position},0}' 'send-keys -X copy-pipe' 'send-keys -X copy-pipe-and-cancel'
 
 # Bell pass-through
 set -g visual-bell off
@@ -279,12 +301,18 @@ set-hook -gu window-unlinked
 set-hook -gu client-attached
 set-hook -gu client-session-changed
 
-# A new window never takes the screen on its own: an agent or a script opening
-# one must not hide the agent. Explicit user actions switch on purpose — the app
-# selects the window it created, and ⌃B c selects the new last window itself.
-# Decision: decisions/2026/10/03/new-tmux-windows-open-in-background.md
+# A new window or pane never takes focus on its own: an agent or a script opening
+# one must not pull the user off the agent. Explicit user actions focus on purpose —
+# the app selects what it created, and ⌃B c / | \\ - select the new window or pane.
+# Decision: decisions/2026/11/17/auto-opened-panes-open-in-background.md
 set -s command-alias[90] 'new-window=new-window -d'
 set -s command-alias[91] 'neww=new-window -d'
+set -s command-alias[92] 'split-window=split-window -d'
+set -s command-alias[93] 'splitw=split-window -d'
+# tmux's built-in split-pane/splitp aliases (indexes 0 and 1) expand to a plain split-window, and
+# aliases do not recurse, so they would bypass the -d above; override them.
+set -s command-alias[0] 'split-pane=split-window -d'
+set -s command-alias[1] 'splitp=split-window -d'
 bind c new-window -c "${PANE_CWD_FORMAT}" \\; select-window -t "{end}"
 `;
 
@@ -368,13 +396,14 @@ function paneTitlesConfig(defaultOn: boolean): string {
 	].join("\n");
 }
 
-export function buildThemeConfig(flavor: "mocha" | "latte", dimInactivePanes = true, paneTitles = false, appearancePreset: "default" | "cmux" | "clarity" = "default"): string {
+export function buildThemeConfig(flavor: "mocha" | "latte" | "beige", dimInactivePanes = true, paneTitles = false, appearancePreset: "default" | "cmux" | "clarity" = "default"): string {
 	const pluginDir = CATPPUCCIN_PLUGIN_DIR;
 	return [
 		`# dev3 tmux config — Catppuccin ${flavor}`,
 		`set -g @catppuccin_flavor "${flavor}"`,
 		// Source palette DIRECTLY (source -F with #{d:current_file} is unreliable)
-		`source "${pluginDir}/themes/catppuccin_${flavor}_tmux.conf"`,
+		// Beige is generated from its tone sliders, so it is inlined rather than a fixed file.
+		flavor === "beige" ? catppuccinBeige(beigeTone) : `source "${pluginDir}/themes/catppuccin_${flavor}_tmux.conf"`,
 		appearancePreset === "cmux" ? CMUX_PALETTE : "",
 		`source "${pluginDir}/catppuccin_options_tmux.conf"`,
 		`source "${pluginDir}/catppuccin_tmux.conf"`,
@@ -386,6 +415,10 @@ export function buildThemeConfig(flavor: "mocha" | "latte", dimInactivePanes = t
 	].join("\n");
 }
 
+export function setTmuxBeigeTone(tone: Partial<BeigeTone>): void {
+	beigeTone = clampBeigeTone(tone);
+}
+
 export function setTmuxPaneDimming(enabled: boolean): void {
 	dimInactivePanes = enabled;
 }
@@ -395,9 +428,10 @@ export function setTmuxPaneTitles(enabled: boolean): void {
 }
 
 /** Hand the saved pane preferences to this module at boot, before any pane spawns. */
-export function applySavedTmuxPanePreferences(settings: { dimInactivePanes?: boolean; paneTitles?: boolean }): void {
+export function applySavedTmuxPanePreferences(settings: { dimInactivePanes?: boolean; paneTitles?: boolean; beigeDepth?: number; beigeWarmth?: number }): void {
 	setTmuxPaneDimming(settings.dimInactivePanes !== false);
 	setTmuxPaneTitles(settings.paneTitles === true);
+	setTmuxBeigeTone({ depth: settings.beigeDepth, warmth: settings.beigeWarmth });
 }
 
 /**
@@ -412,6 +446,7 @@ export function writeTmuxConfigs(): void {
 			writeFileSync(tmuxConfigPath("dark", dimmed, titled), buildThemeConfig("mocha", dimmed, titled));
 			writeFileSync(tmuxConfigPath("light", dimmed, titled), buildThemeConfig("latte", dimmed, titled));
 			writeFileSync(tmuxConfigPath("cmux", dimmed, titled), buildThemeConfig("mocha", dimmed, titled, "cmux"));
+			writeFileSync(tmuxConfigPath("beige", dimmed, titled), buildThemeConfig("beige", dimmed, titled));
 		}
 	}
 }

@@ -1,8 +1,12 @@
-import type { ReviewedPullRequest, AgentCancellationRequest, AgentCompletionRequest, AgentLaunchChoice, LaunchVariant, NativeTerminalAvailability, Project, Task, TaskOrigin, TaskPriority, TaskResetConsent, TaskResetResult, TaskStatus, TaskTerminalBackendInfo, TaskType } from "../../shared/types";
+import type { TaskCompletionOwner, AgentFamily, ReviewedPullRequest, AgentCancellationRequest, AgentCompletionRequest, AgentLaunchChoice, LaunchAfterUntil, LaunchVariant, NativeTerminalAvailability, Project, Task, TaskOrigin, TaskPriority, TaskResetConsent, TaskResetResult, TaskStatus, TaskTerminalBackendInfo, TaskType } from "../../shared/types";
+import { rememberVariantBedrockProfile } from "../bedrock-profile-pref";
 import type { TerminalBackendIdentity } from "../../shared/terminal-backend-identity";
 import { isTaskSoundEnabled } from "../../shared/task-sound-statuses";
-import { ACTIVE_STATUSES, BUILTIN_OPS_BOARD_NAME, DRAFT_TASK_ACTIVATION_ERROR, normalizeTaskType, reviewTaskTitle } from "../../shared/types";
+import { ACTIVE_STATUSES, BUILTIN_OPS_BOARD_NAME, DRAFT_TASK_ACTIVATION_ERROR, LAUNCH_AFTER_UNTIL, hasGitWorkflow, normalizeTaskType, OWN_WORKTREE_NOT_A_REPO_ERROR, reviewTaskTitle, taskUsesWorktree } from "../../shared/types";
+import { armLaunchAfter, clearLaunchAfter, startLaunchAfterNow } from "../launch-after";
 import * as data from "../data";
+import { resolveTaskAgentHooks } from "../agent-hooks-refresh";
+import { getAgentAdapter } from "../../shared/agent-adapters/registry";
 import { loadTaskLineage } from "../task-lineage";
 import { epicForNewTask } from "../task-epics";
 import * as git from "../git";
@@ -13,12 +17,13 @@ import { emitTaskSound, takeResetBranchOutcome } from "../lifecycle/executor";
 import { getPushMessage, isActive, log, pushCliAttention } from "./shared";
 import { autoLaunchDeferral } from "../account-router";
 import { dispatchLifecycleEvent, removeLifecycleActor } from "../lifecycle/service";
-import { assertKnownLabelIds } from "../board-operations/labels";
+import { assertKnownLabelIds, labelPatch } from "../board-operations/labels";
 import { isScratchPlaceholderDescription, planTitleAndDescription, updateTaskMetadata, withoutUnchanged } from "../board-operations/task-metadata";
 import { nextKeepAliveState } from "../../shared/keep-alive";
 import { boardPorts } from "../board-operations/runtime";
 import { USER_ACTOR } from "../board-operations/types";
 import { getResourceUsage } from "../resource-monitor";
+import { isInsideOpsDir } from "../ops-worktree";
 import { assertLaunchAgentsInstalled, routableLaunchKind } from "../agent-launch-availability";
 import {
 	nativeTerminalAvailability,
@@ -127,6 +132,14 @@ function draftPlaceholderTitle(now: Date = new Date()): string {
 	return `Draft — ${hh}:${mm}`;
 }
 
+/** The main pane names the agent that really launched, even when the task follows the default agent. */
+async function bellAgentOf(task: Task): Promise<{ baseCommand: string; family?: AgentFamily } | null> {
+	const panes = task.sessionState?.panes ?? [];
+	const main = panes.find((pane) => pane.main) ?? panes[0];
+	if (main?.agentCmd) return { baseCommand: main.agentCmd, family: main.agentFamily ?? undefined };
+	return resolveTaskAgentHooks(task);
+}
+
 export async function handleBellAutoStatus(taskId: string): Promise<void> {
 	try {
 		const projects = [...await data.loadProjects(), ...await data.loadVirtualProjects()];
@@ -134,6 +147,9 @@ export async function handleBellAutoStatus(taskId: string): Promise<void> {
 			const tasks = await data.loadTasks(project);
 			const task = tasks.find((candidate) => candidate.id === taskId);
 			if (!task) continue;
+			// Its hooks already report this wait, and a turn-end BEL can land before Stop.
+			const agent = await bellAgentOf(task);
+			if (agent && getAgentAdapter(agent.baseCommand, agent.family).hooksReportPermissionWaits) return;
 			log.info("Bell auto-transition requested", { taskId: taskId.slice(0, 8) });
 			await dispatchLifecycleEvent(project.id, task.id, {
 				type: "moveRequested",
@@ -145,20 +161,6 @@ export async function handleBellAutoStatus(taskId: string): Promise<void> {
 	} catch (err) {
 		log.error("handleBellAutoStatus failed", { taskId: taskId.slice(0, 8), error: String(err) });
 	}
-}
-
-export async function isTaskInProgress(taskId: string): Promise<boolean> {
-	try {
-		const projects = [...await data.loadProjects(), ...await data.loadVirtualProjects()];
-		for (const project of projects) {
-			const tasks = await data.loadTasks(project);
-			const task = tasks.find((candidate) => candidate.id === taskId);
-			if (task) return task.status === "in-progress";
-		}
-	} catch (err) {
-		log.error("isTaskInProgress failed", { taskId: taskId.slice(0, 8), error: String(err) });
-	}
-	return false;
 }
 
 async function getTasks(params: { projectId: string }): Promise<Task[]> {
@@ -209,11 +211,41 @@ async function getWorkspaceBoardTasks(): Promise<{ projectId: string; tasks: Tas
 }
 
 /**
+ * The repo an Operations task's folder belongs to, shared by createTask and editTask. The
+ * default branch is detected once and stored; a worktree needs it, so that case surfaces the error.
+ */
+async function resolveOpsRepo(project: Project, opsWorkDir?: string | null, wantWorktree?: boolean): Promise<{
+	attachedRepo: string | null;
+	opsWorktree: boolean;
+	baseBranch: string | null;
+}> {
+	const found = project.kind === "virtual" && opsWorkDir ? await git.getRepoTopLevel(opsWorkDir) : null;
+	// A repo inside another task's managed dir goes with that task: keep the folder, attach nothing.
+	const attachedRepo = found && !isInsideOpsDir(found) ? found : null;
+	const opsWorktree = !!attachedRepo && wantWorktree === true;
+	const baseBranch = attachedRepo
+		? opsWorktree ? await git.getDefaultBranch(attachedRepo, { local: true }) : await git.getDefaultBranch(attachedRepo, { local: true }).catch(() => null)
+		: null;
+	return { attachedRepo, opsWorktree, baseBranch };
+}
+
+/**
  * The one place a task is born. The CLI (`dev3 task create`) routes through it
  * too — a second creation path is how `foreignCode` came to be set in the GUI
  * and nowhere else.
  */
-export async function createTask(params: { projectId: string; description: string; title?: string; status?: TaskStatus; existingBranch?: string; scratch?: boolean; draft?: boolean; opsWorkDir?: string; priority?: TaskPriority; taskType?: TaskType; reservationId?: string; origin?: TaskOrigin; epicId?: string }): Promise<Task> {
+/**
+ * Whether a task of this project may take {@link Task.ownWorktree}: only a git
+ * project with the git workflow off, and only when its folder is a repository.
+ * Throws when the caller asked for one the folder cannot give.
+ */
+async function resolveOwnWorktree(project: Project, requested: boolean | undefined): Promise<boolean> {
+	if (requested !== true || project.kind === "virtual" || hasGitWorkflow(project)) return false;
+	if (!(await git.isGitRepo(project.path))) throw new Error(OWN_WORKTREE_NOT_A_REPO_ERROR);
+	return true;
+}
+
+export async function createTask(params: { projectId: string; description: string; title?: string; status?: TaskStatus; existingBranch?: string; scratch?: boolean; draft?: boolean; opsWorkDir?: string; opsWorktree?: boolean; priority?: TaskPriority; taskType?: TaskType; reservationId?: string; origin?: TaskOrigin; epicId?: string; ownWorktree?: boolean }): Promise<Task> {
 	log.info("→ createTask", {
 		projectId: params.projectId,
 		requestedStatus: params.status ?? "todo",
@@ -222,6 +254,7 @@ export async function createTask(params: { projectId: string; description: strin
 		descriptionLength: params.description.length,
 		hasExistingBranch: Boolean(params.existingBranch),
 		hasOpsWorkDir: Boolean(params.opsWorkDir),
+		ownWorktree: params.ownWorktree === true,
 		priority: params.priority,
 		taskType: params.taskType,
 		origin: params.origin?.kind ?? "user",
@@ -248,17 +281,20 @@ export async function createTask(params: { projectId: string; description: strin
 	// not run that branch's own config (see Task.foreignCode). Asked now rather than at
 	// each launch because a merged pull request's branch disappears upstream, and a
 	// later check would silently promote the task back to "my own work".
-	const foreignCode = project.kind === "virtual"
+	const ownWorktree = await resolveOwnWorktree(project, params.ownWorktree);
+	const usesWorktree = taskUsesWorktree(project, { ownWorktree });
+	const foreignCode = !usesWorktree
 		? false
 		: await git.isForeignBranchRef(project.path, params.existingBranch);
 	// A review task's draft identity beats a title derived from the description: the
 	// description leads with the review preamble, so every review card otherwise
 	// reads the same. A title the USER typed still wins — the modal sends that as
 	// `customTitle` after creation, which getTaskTitle prefers over this one.
-	const reviewIdentity = params.taskType === "pr-review" && params.existingBranch && project.kind !== "virtual" && !isScratch
+	const reviewIdentity = params.taskType === "pr-review" && params.existingBranch && usesWorktree && !isScratch
 		? await reviewIdentityForBranch(project, params.existingBranch)
 		: null;
 	const reviewTitle = reviewIdentity?.title ?? "";
+	const { attachedRepo, opsWorktree, baseBranch } = await resolveOpsRepo(project, params.opsWorkDir, params.opsWorktree);
 	const extras: Parameters<typeof data.addTask>[3] = {
 		...(params.reservationId ? { reservationId: params.reservationId } : {}),
 		...(params.existingBranch ? { existingBranch: params.existingBranch } : {}),
@@ -272,7 +308,12 @@ export async function createTask(params: { projectId: string; description: strin
 		...(reviewTitle
 			? { title: reviewTitle }
 			: !isScratch && params.title?.trim() ? { title: params.title.trim() } : {}),
-		...(params.opsWorkDir ? { opsWorkDir: params.opsWorkDir } : {}),
+		...(params.opsWorkDir && !opsWorktree ? { opsWorkDir: params.opsWorkDir } : {}),
+		...(ownWorktree ? { ownWorktree: true } : {}),
+		...(attachedRepo ? { attachedRepo } : {}),
+		// The work dir of a worktree-mode task is managed, and its branch starts from the repo's default.
+		...(opsWorktree ? { opsWorktree: true } : {}),
+		...(attachedRepo && baseBranch ? { baseBranch } : {}),
 		...(params.priority ? { priority: params.priority } : {}),
 		...(params.taskType ? { taskType: params.taskType } : {}),
 		...(reviewIdentity?.reviewedPr ? { reviewedPr: reviewIdentity.reviewedPr } : {}),
@@ -329,6 +370,9 @@ function getSourceTaskBranch(task: Task, project: Project): string | undefined {
 		return task.existingBranch;
 	}
 
+	// An Operations task stores the repo's own base; it is never a checkout ref.
+	if (project.kind === "virtual") return undefined;
+
 	const projectBaseBranch = project.defaultBaseBranch || "main";
 	if (task.baseBranch && task.baseBranch !== projectBaseBranch) {
 		return task.baseBranch;
@@ -346,6 +390,10 @@ export async function moveTask(params: {
 	ifStatus?: string;
 	ifStatusNot?: string;
 	clientPlayedSound?: boolean;
+	/** The attached repo the user's dialog checked — see the event field of the same name. */
+	approvedAttachedRepo?: string | null;
+	/** The move raises no questions badge: the caller raises its own, or the user just acted. */
+	skipQuestionsBadge?: boolean;
 	enforceAllowedTransition?: boolean;
 	clearBlocked?: boolean;
 	/** A deliberate start from outside the task — see `explicitLaunch` on the event. */
@@ -364,7 +412,9 @@ export async function moveTask(params: {
 			...(params.ifStatusNot ? { ifStatusNot: params.ifStatusNot } : {}),
 		},
 		force: params.force,
+		approvedAttachedRepo: params.approvedAttachedRepo,
 		clientPlayedSound: params.clientPlayedSound,
+		skipQuestionsBadge: params.skipQuestionsBadge,
 		enforceAllowedTransition: params.enforceAllowedTransition,
 		...(params.clearBlocked ? { taskPatch: { blocked: false } } : {}),
 		explicitLaunch: params.explicitLaunch,
@@ -420,7 +470,8 @@ export async function launchTaskWithAgentChoice(params: {
 	const first = variants[0];
 	if (!first) throw new Error("At least one variant is required");
 	if (isActive(params.targetStatus)) await assertLaunchAgentsInstalled(variants);
-	const { agentId, configId, accountId } = first;
+	const { agentId, configId, accountId, bedrockProfile } = first;
+	rememberVariantBedrockProfile(params.projectId, variants);
 
 	// Priority lands before the move so the card never appears in the wrong sort
 	// band, and goes through the dedicated setter rather than `taskPatch`.
@@ -456,6 +507,7 @@ export async function launchTaskWithAgentChoice(params: {
 			agentId,
 			configId,
 			accountId,
+			bedrockProfile,
 			existingBranch,
 			worktreePath: null,
 			branchName: null,
@@ -584,6 +636,7 @@ async function spawnVariants(params: {
 	variants: LaunchVariant[];
 }): Promise<Task[]> {
 	log.info("→ spawnVariants", { taskId: params.taskId, count: params.variants.length });
+	rememberVariantBedrockProfile(params.projectId, params.variants);
 	const project = await data.getProject(params.projectId);
 	const sourceTask = await data.getTask(project, params.taskId);
 
@@ -627,6 +680,7 @@ async function spawnVariants(params: {
 			agentId: firstVariant.agentId,
 			configId: firstVariant.configId,
 			accountId: firstVariant.accountId,
+			bedrockProfile: firstVariant.bedrockProfile,
 			existingBranch: srcBranch,
 			worktreePath: null,
 			branchName: null,
@@ -667,6 +721,7 @@ async function spawnVariants(params: {
 				agentId: variant.agentId,
 				configId: variant.configId,
 				accountId: variant.accountId,
+				bedrockProfile: variant.bedrockProfile,
 				seq: sharedSeq,
 				existingBranch: srcBranch,
 				// Whose code the group is about is a property of the branch, so every
@@ -685,6 +740,7 @@ async function spawnVariants(params: {
 				// Sibling variants share the labels the user picked in the
 				// Create-Task modal (labels belong to the whole variant group).
 				labelIds: sourceTask.labelIds,
+				userLabelIds: sourceTask.userLabelIds,
 				// Copy notes + overview accumulated while the task sat in To Do:
 				// each variant's agent reads its OWN task, so without the copy
 				// variants 2..N would launch blind to that pre-launch context.
@@ -702,6 +758,8 @@ async function spawnVariants(params: {
 				// each variant so the worktree-less launch path targets it instead
 				// of falling back to a managed dir.
 				...(sourceTask.opsWorkDir ? { opsWorkDir: sourceTask.opsWorkDir } : {}),
+				...(sourceTask.attachedRepo ? { attachedRepo: sourceTask.attachedRepo, baseBranch: sourceTask.baseBranch } : {}),
+				...(sourceTask.opsWorktree ? { opsWorktree: true } : {}),
 			},
 		);
 
@@ -728,6 +786,7 @@ async function spawnVariants(params: {
 				agentId: variant.agentId,
 				configId: variant.configId,
 				accountId: variant.accountId,
+				bedrockProfile: variant.bedrockProfile,
 				existingBranch: srcBranch,
 				scheduledLaunch: null,
 				preparationError: null,
@@ -763,6 +822,7 @@ async function addAttempts(params: {
 	variants: LaunchVariant[];
 }): Promise<Task[]> {
 	log.info("→ addAttempts", { taskId: params.taskId, count: params.variants.length });
+	rememberVariantBedrockProfile(params.projectId, params.variants);
 	const project = await data.getProject(params.projectId);
 	const sourceTask = await data.getTask(project, params.taskId);
 	await assertLaunchAgentsInstalled(params.variants);
@@ -805,6 +865,7 @@ async function addAttempts(params: {
 				agentId: variant.agentId,
 				configId: variant.configId,
 				accountId: variant.accountId,
+				bedrockProfile: variant.bedrockProfile,
 				seq: sharedSeq,
 				existingBranch: srcBranch,
 				// Whose code the group is about is a property of the branch, so every
@@ -822,12 +883,16 @@ async function addAttempts(params: {
 				titleEditedByUser: sourceTask.titleEditedByUser,
 				// Attempts share the source task's labels (same group).
 				labelIds: sourceTask.labelIds,
+				userLabelIds: sourceTask.userLabelIds,
 				// Attempts start at the source task's priority, otherwise re-running a
 				// P0 task spawns a P3 sibling. Each changes independently after.
 				priority: sourceTask.priority,
 				// Same parent as the original — an attempt is never a child of it.
 				origin: sourceTask.origin,
 				epicId: sourceTask.epicId,
+				...(sourceTask.opsWorkDir ? { opsWorkDir: sourceTask.opsWorkDir } : {}),
+				...(sourceTask.attachedRepo ? { attachedRepo: sourceTask.attachedRepo, baseBranch: sourceTask.baseBranch } : {}),
+				...(sourceTask.opsWorktree ? { opsWorktree: true } : {}),
 				// NOTE: notes/overview are intentionally NOT copied here — addAttempts
 				// keeps the source task (returns it alongside the new attempts), so its
 				// notes are not lost; copying them would duplicate them across siblings.
@@ -870,6 +935,7 @@ async function addAttempts(params: {
 				agentId: variant.agentId,
 				configId: variant.configId,
 				accountId: variant.accountId,
+				bedrockProfile: variant.bedrockProfile,
 				existingBranch: task.existingBranch ?? srcBranch,
 				preparationError: null,
 			},
@@ -907,8 +973,11 @@ async function editTask(params: {
 	existingBranch?: string | null;
 	draft?: boolean;
 	taskType?: TaskType | null;
+	ownWorktree?: boolean;
+	opsWorkDir?: string | null;
+	opsWorktree?: boolean;
 }): Promise<Task> {
-	log.info("→ editTask", { taskId: params.taskId, draft: params.draft });
+	log.info("→ editTask", { taskId: params.taskId, draft: params.draft, ownWorktree: params.ownWorktree });
 	const project = await data.getProject(params.projectId);
 	const task = await data.getTask(project, params.taskId);
 	if (task.status !== "todo") {
@@ -926,6 +995,12 @@ async function editTask(params: {
 	if (params.taskType != null && normalizeTaskType(params.taskType) !== params.taskType) {
 		throw new Error(`Invalid task type "${params.taskType}"`);
 	}
+	const ownWorktree = params.ownWorktree === undefined ? undefined : await resolveOwnWorktree(project, params.ownWorktree);
+
+	// An Operations folder choice is resolved exactly as createTask does it.
+	const opsRepo = project.kind === "virtual" && params.opsWorkDir !== undefined
+		? await resolveOpsRepo(project, params.opsWorkDir, params.opsWorktree)
+		: null;
 
 	const { task: updated, result: applied } = await data.updateTaskWith(project, task.id, (current) => {
 		// Only the UI reaches this RPC, so a typed title is a real user edit and
@@ -937,13 +1012,28 @@ async function editTask(params: {
 		const customTitle = params.customTitle === undefined ? current.customTitle : params.customTitle;
 		if (!customTitle && params.title?.trim()) updates.title = params.title.trim();
 		if (params.priority !== undefined) updates.priority = params.priority;
-		if (params.labelIds !== undefined) updates.labelIds = params.labelIds;
+		if (params.labelIds !== undefined) Object.assign(updates, labelPatch(current, params.labelIds, USER_ACTOR));
 		if (params.existingBranch !== undefined) {
 			updates.existingBranch = params.existingBranch;
-			updates.baseBranch = data.deriveTaskBaseBranch(project, params.existingBranch);
+			// An Operations task's base is the attached repo's, never derived from a branch.
+			if (project.kind !== "virtual") updates.baseBranch = data.deriveTaskBaseBranch(project, params.existingBranch);
+		}
+		if (opsRepo) {
+			updates.opsWorkDir = params.opsWorkDir && !opsRepo.opsWorktree ? params.opsWorkDir : null;
+			updates.attachedRepo = opsRepo.attachedRepo;
+			updates.opsWorktree = opsRepo.opsWorktree || undefined;
+			updates.baseBranch = opsRepo.baseBranch ?? data.deriveTaskBaseBranch(project);
 		}
 		if (params.draft !== undefined) updates.draft = params.draft;
 		if (params.taskType !== undefined) updates.taskType = params.taskType;
+		if (ownWorktree !== undefined) {
+			updates.ownWorktree = ownWorktree || undefined;
+			// A shared-folder task has no branch to start on.
+			if (!ownWorktree && !hasGitWorkflow(project)) {
+				updates.existingBranch = null;
+				updates.baseBranch = data.deriveTaskBaseBranch(project, null);
+			}
+		}
 		const changed = withoutUnchanged(current, updates);
 		return { updates: changed, result: Object.keys(changed).length > 0 };
 	});
@@ -1009,6 +1099,15 @@ async function setTaskManualCompletion(params: { taskId: string; projectId: stri
 	return task;
 }
 
+async function setTaskCompletionOwner(params: { taskId: string; projectId: string; owner: TaskCompletionOwner }): Promise<Task> {
+	log.info("→ setTaskCompletionOwner", { taskId: params.taskId, owner: params.owner });
+	const project = await data.getProject(params.projectId);
+	const change = { manualCompletion: params.owner === "user", selfCompletion: params.owner === "agent" };
+	const { task, verdict } = await updateTaskMetadata(boardPorts, project, params.taskId, change, USER_ACTOR);
+	log.info("← setTaskCompletionOwner done", { taskId: task.id, verdict });
+	return task;
+}
+
 async function setTaskKeepAlive(params: { taskId: string; projectId: string; enabled: boolean }): Promise<Task> {
 	log.info("→ setTaskKeepAlive", { taskId: params.taskId, enabled: params.enabled });
 	const project = await data.getProject(params.projectId);
@@ -1030,11 +1129,13 @@ async function listPendingCompletionRequests(): Promise<AgentCompletionRequest[]
 		projectId: r.projectId,
 		taskTitle: r.dialog.taskTitle,
 		subject: r.dialog.subject,
+		...(r.dialog.reason ? { reason: r.dialog.reason } : {}),
+		...(r.dialog.noTaskView ? { noTaskView: true } : {}),
 	}));
 }
 
-async function respondToAgentCompletionRequest(params: { requestId: string; approved: boolean }): Promise<void> {
-	const known = resolveAgentRequest(params.requestId, { approved: params.approved }, "complete");
+async function respondToAgentCompletionRequest(params: { requestId: string; approved: boolean; attachedRepo?: string | null }): Promise<void> {
+	const known = resolveAgentRequest(params.requestId, { approved: params.approved, attachedRepo: params.attachedRepo ?? null }, "complete");
 	if (!known) {
 		log.debug("respondToAgentCompletionRequest: request expired or unknown", { requestId: params.requestId });
 	}
@@ -1048,11 +1149,12 @@ async function listPendingCancellationRequests(): Promise<AgentCancellationReque
 		projectId: r.projectId,
 		taskTitle: r.dialog.taskTitle,
 		subject: r.dialog.subject,
+		...(r.dialog.reason ? { reason: r.dialog.reason } : {}),
 	}));
 }
 
-async function respondToAgentCancellationRequest(params: { requestId: string; approved: boolean }): Promise<void> {
-	const known = resolveAgentRequest(params.requestId, { approved: params.approved }, "cancel");
+async function respondToAgentCancellationRequest(params: { requestId: string; approved: boolean; attachedRepo?: string | null }): Promise<void> {
+	const known = resolveAgentRequest(params.requestId, { approved: params.approved, attachedRepo: params.attachedRepo ?? null }, "cancel");
 	if (!known) {
 		log.debug("respondToAgentCancellationRequest: request expired or unknown", { requestId: params.requestId });
 	}
@@ -1066,11 +1168,13 @@ async function listPendingResetRequests(): Promise<AgentCancellationRequest[]> {
 		projectId: r.projectId,
 		taskTitle: r.dialog.taskTitle,
 		subject: r.dialog.subject,
+		...(r.dialog.reason ? { reason: r.dialog.reason } : {}),
+		...(r.dialog.branchKept ? { branchKept: true } : {}),
 	}));
 }
 
-async function respondToAgentResetRequest(params: { requestId: string; approved: boolean }): Promise<void> {
-	const known = resolveAgentRequest(params.requestId, { approved: params.approved }, "reset");
+async function respondToAgentResetRequest(params: { requestId: string; approved: boolean; attachedRepo?: string | null }): Promise<void> {
+	const known = resolveAgentRequest(params.requestId, { approved: params.approved, attachedRepo: params.attachedRepo ?? null }, "reset");
 	if (!known) {
 		log.debug("respondToAgentResetRequest: request expired or unknown", { requestId: params.requestId });
 	}
@@ -1196,7 +1300,7 @@ async function openQuickShellInner(): Promise<Task> {
  */
 export async function createAutomationTask(
 	project: Project,
-	automation: { id: string; name: string; prompt: string; agentId: string | null; configId: string | null },
+	automation: { id: string; name: string; prompt: string; agentId: string | null; configId: string | null; selfCompletion?: boolean },
 ): Promise<Task> {
 	const now = new Date();
 	const createdTask = await data.addTask(project, automation.prompt, "todo", {
@@ -1205,6 +1309,7 @@ export async function createAutomationTask(
 		automationId: automation.id,
 		origin: { kind: "automation" },
 		customTitle: `${automation.name} · ${now.toISOString().slice(0, 10)}`,
+		...(automation.selfCompletion === true ? { selfCompletion: true } : {}),
 	});
 	const task = { ...createdTask, status: "todo" as const };
 	log.info("Automation task created, preparing in background", {
@@ -1249,6 +1354,10 @@ async function scheduleTaskLaunch(params: {
 	// Refused here as well as in the lifecycle machine: a draft must never carry a
 	// pending scheduledLaunch that would fire while the user is away.
 	if (task.draft === true) throw new Error(DRAFT_TASK_ACTIVATION_ERROR);
+	// The mirror of launchAfterRefusal's "Start in" check: a task waits on one condition, never two.
+	if (task.launchAfter) {
+		throw new Error(`This task already starts after task #${task.launchAfter.seq}. Remove that start condition first.`);
+	}
 	if (params.variants.length === 0) {
 		throw new Error("Scheduled launch needs at least one variant");
 	}
@@ -1307,6 +1416,37 @@ async function startScheduledLaunchNow(params: { taskId: string; projectId: stri
 	const project = await data.getProject(params.projectId);
 	const task = await data.getTask(project, params.taskId);
 	return fireScheduledLaunch(project, task);
+}
+
+/** Arm a "start after" condition from the board's launch modal. A person at the board: no requester is recorded. */
+async function setTaskLaunchAfter(params: {
+	taskId: string;
+	projectId: string;
+	prerequisiteTaskId: string;
+	until: LaunchAfterUntil;
+	variant: LaunchVariant | null;
+}): Promise<Task> {
+	log.info("→ setTaskLaunchAfter", { taskId: params.taskId, prerequisite: params.prerequisiteTaskId, until: params.until });
+	if (!LAUNCH_AFTER_UNTIL.includes(params.until)) throw new Error(`Unknown start condition "${String(params.until)}"`);
+	const project = await data.getProject(params.projectId);
+	const tasks = await data.loadTasks(project);
+	const task = tasks.find((t) => t.id === params.taskId);
+	const prereq = tasks.find((t) => t.id === params.prerequisiteTaskId);
+	if (!task) throw new Error("Task not found");
+	if (!prereq) throw new Error("The task to wait for no longer exists");
+	return armLaunchAfter(project, task, prereq, params.until, params.variant, null);
+}
+
+async function clearTaskLaunchAfter(params: { taskId: string; projectId: string }): Promise<Task> {
+	log.info("→ clearTaskLaunchAfter", { taskId: params.taskId });
+	const project = await data.getProject(params.projectId);
+	return clearLaunchAfter(project, await data.getTask(project, params.taskId));
+}
+
+async function startTaskLaunchAfterNow(params: { taskId: string; projectId: string }): Promise<void> {
+	log.info("→ startTaskLaunchAfterNow", { taskId: params.taskId });
+	const project = await data.getProject(params.projectId);
+	await startLaunchAfterNow(project, await data.getTask(project, params.taskId));
 }
 
 /**
@@ -1388,10 +1528,14 @@ export const taskLifecycleHandlers = {
 	setTaskForeignCode,
 	resolveReviewedPr,
 	setTaskManualCompletion,
+	setTaskCompletionOwner,
 	setTaskKeepAlive,
 	scheduleTaskLaunch,
 	cancelScheduledLaunch,
 	startScheduledLaunchNow,
+	setTaskLaunchAfter,
+	clearTaskLaunchAfter,
+	startTaskLaunchAfterNow,
 	listPendingCompletionRequests,
 	respondToAgentCompletionRequest,
 	listPendingCancellationRequests,
@@ -1409,4 +1553,8 @@ export const taskLifecycleHandlers = {
 	getNativeTerminalAvailability,
 	getNewTaskTerminalBackend,
 	setNewTaskTerminalBackend,
+	getRememberedBedrockProfile: async (params: { projectId: string }) => {
+		const profile = await data.getRememberedBedrockProfile(params.projectId);
+		return profile === undefined ? null : { profile };
+	},
 };

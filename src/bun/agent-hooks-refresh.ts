@@ -18,24 +18,27 @@
  * dev3 app that preserves its terminal.
  */
 
+import { excludeTaskClaudeSettings } from "./claude-config-git";
 import type { AgentFamily, Task } from "../shared/types";
 import { getPrimaryStopTarget } from "../shared/types";
 import { createLogger } from "./logger";
+import { taskRunningAgentIds } from "../shared/task-running-agent";
 import { getAgentAdapter } from "../shared/agent-adapters/registry";
-import { writeClaudeHooks } from "../shared/agent-hooks";
+import { isDev3OwnedFolder, writeClaudeHooks } from "../shared/agent-hooks";
 import { findConfig, getAllAgents } from "./agents";
 import { getProject } from "./data";
 
 const log = createLogger("agent-hooks-refresh");
 
 /** The base command + declared CLI family of the task's agent, or null if unknown. */
-async function resolveTaskAgentHooks(
+export async function resolveTaskAgentHooks(
 	task: Task,
 ): Promise<{ baseCommand: string; family?: AgentFamily } | null> {
-	if (!task.agentId) return null;
-	const agent = (await getAllAgents()).find((a) => a.id === task.agentId);
+	const { agentId, configId } = taskRunningAgentIds(task);
+	if (!agentId) return null;
+	const agent = (await getAllAgents()).find((a) => a.id === agentId);
 	if (!agent) return null;
-	const baseCommand = findConfig(agent, task.configId)?.baseCommandOverride || agent.baseCommand;
+	const baseCommand = findConfig(agent, configId)?.baseCommandOverride || agent.baseCommand;
 	if (!baseCommand) return null;
 	return { baseCommand, family: agent.agentFamily };
 }
@@ -46,7 +49,9 @@ async function resolveTaskAgentHooks(
  */
 export async function refreshClaudeHooksForTask(task: Task): Promise<void> {
 	try {
-		if (!task.worktreePath) return;
+		// A folder dev3 does not own gets its hooks through `--settings`, which no
+		// rewrite of the folder's settings file can drop.
+		if (!task.worktreePath || !isDev3OwnedFolder(task.worktreePath)) return;
 
 		const resolved = await resolveTaskAgentHooks(task);
 		if (!resolved) return;
@@ -58,6 +63,7 @@ export async function refreshClaudeHooksForTask(task: Task): Promise<void> {
 		const { written } = writeClaudeHooks(task.worktreePath, {
 			stopTarget: getPrimaryStopTarget(project.autoReviewEnabled, task.taskType),
 		});
+		excludeTaskClaudeSettings(task.worktreePath);
 		if (written) {
 			log.info("Claude hooks were missing before a prompt and got reinstalled", {
 				taskId: task.id,

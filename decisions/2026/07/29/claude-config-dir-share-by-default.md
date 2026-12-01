@@ -1,3 +1,5 @@
+> Amended on 2026-11-23 by `decisions/2026/11/23/claude-account-private-runtime-state.md`: the deny-list now also covers per-login runtime state; stale shared links to those entries are removed.
+
 # 180 — Per-account Claude config dirs share ~/.claude by default, deny-list only
 
 ## Context
@@ -23,7 +25,7 @@ Nothing about that is per-account.
 
 Claude rate-limit attribution does not read inside the account dir either — the statusline
 wrapper writes per-account dumps into `~/.dev3.0/data/rate-limits/claude/<id>.json`, keyed by
-`DEV3_AGENT_ACCOUNT_ID_ENV` (`rate-limit-monitor.ts`). Only Codex reads per-account sessions.
+the account dir `CLAUDE_CONFIG_DIR` names (see `decisions/2026/11/05/claude-usage-owner-from-config-dir.md`). Only Codex reads per-account sessions.
 
 ## Decision
 

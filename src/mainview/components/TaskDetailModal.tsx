@@ -1,19 +1,19 @@
-import { useState, useEffect, useRef, useCallback, type Dispatch } from "react";
+import { useState, useEffect, useRef, useCallback, useMemo, type Dispatch } from "react";
+import { TaskDescriptionMarkdown } from "./pr-review/markdown";
 import { toast } from "../toast";
 import TaskOriginRow from "./TaskOriginRow";
 import TaskEpicRow from "./TaskEpicRow";
 import { useEscapeKey } from "../hooks/useEscapeKey";
 import type { Project, Task, TaskStatus } from "../../shared/types";
 import { titleFromDescription, getAllowedTransitions, getTaskTitle, taskOrigin } from "../../shared/types";
-import { allPullRequests } from "../../shared/task-pull-requests";
 import { useStatusColors } from "../hooks/useStatusColors";
 import LabelChip from "./LabelChip";
 import LabelPicker from "./LabelPicker";
 import MoveToProjectPicker from "./MoveToProjectPicker";
 import PriorityBadge from "./PriorityBadge";
-import { NoteItem, formatDate } from "./NoteItem";
 import { ImageAttachmentsStrip } from "./ImageAttachmentsStrip";
-import SharedOutputsList from "./SharedOutputsList";
+import { TaskDetailNoteActionsContext } from "../task-detail-sections/builtins";
+import { TaskDetailMain, TaskDetailMeta, useTaskDetailEntries } from "../task-detail-sections/TaskDetailSections";
 import TaskArtifacts from "./task-info-panel/TaskArtifacts";
 import TaskSharedImages from "./task-info-panel/TaskSharedImages";
 import TaskTerminalBackendRow from "./TaskTerminalBackendRow";
@@ -21,6 +21,7 @@ import type { AppAction, Route } from "../state";
 import { api } from "../rpc";
 import { confirm } from "../confirm";
 import { useT } from "../i18n";
+import { createProjectLabel } from "../utils/createProjectLabel";
 import HelpSpot from "./HelpSpot";
 import { getStatusLabel } from "../utils/statusLabel";
 import { isTaskBlocked } from "../../shared/task-blocking";
@@ -29,8 +30,8 @@ import { useFocusTrap } from "../utils/useFocusTrap";
 import { useClipboardPaste } from "../hooks/useClipboardPaste";
 import { useFileDrop } from "../hooks/useFileDrop";
 import { removeImagePath } from "../utils/imageAttachments";
-import { prDisplayState, prStateTone } from "../utils/prStateTone";
 import { PlayIcon } from "./TaskIcons";
+import { isTouchPrimary, modifierLabel } from "../utils/platform";
 
 interface TaskDetailModalProps {
 	task: Task;
@@ -90,7 +91,12 @@ function TaskDetailModal({ task, project, dispatch, onClose, onOpenTask, onLaunc
 
 	useEffect(() => {
 		if (isEditing) {
-			setTimeout(() => textareaRef.current?.focus(), 0);
+			setTimeout(() => {
+				const el = textareaRef.current;
+				if (!el) return;
+				el.focus();
+				el.setSelectionRange(el.value.length, el.value.length);
+			}, 0);
 		}
 	}, [isEditing]);
 
@@ -170,16 +176,24 @@ function TaskDetailModal({ task, project, dispatch, onClose, onOpenTask, onLaunc
 		setTimeout(() => renameInputRef.current?.focus(), 0);
 	}
 
+	/** An auto title is the description's first line, so on a todo task clicking it edits the
+	 *  description the agent receives; the pencil still sets a custom title. */
+	function handleTitleClick() {
+		if (isTodo && !task.customTitle) handleStartEdit();
+		else handleStartRename();
+	}
+
 	// Opened from "Rename…": land in the title editor, not on the modal body.
 	useEffect(() => {
 		if (autoRename) handleStartRename();
 	}, [autoRename]);
 
-	async function handleRenameSave() {
+	/** Resolves to false when saving failed, so callers can keep the editor open. */
+	async function handleRenameSave(): Promise<boolean> {
 		const trimmed = renameValue.trim();
 		if (!trimmed || trimmed === getTaskTitle(task)) {
 			setIsRenaming(false);
-			return;
+			return true;
 		}
 		setRenameSaving(true);
 		try {
@@ -190,10 +204,13 @@ function TaskDetailModal({ task, project, dispatch, onClose, onOpenTask, onLaunc
 			});
 			dispatch({ type: "updateTask", task: updated });
 			setIsRenaming(false);
+			return true;
 		} catch (err) {
 			toast.error(t("task.failedRename", { error: String(err) }), { taskId: task.id });
+			return false;
+		} finally {
+			setRenameSaving(false);
 		}
-		setRenameSaving(false);
 	}
 
 	async function handleResetTitle() {
@@ -273,6 +290,13 @@ function TaskDetailModal({ task, project, dispatch, onClose, onOpenTask, onLaunc
 		if (!launchTask) return;
 		onClose();
 		onLaunchVariants(launchTask, "in-progress");
+	}
+
+	/** The close button saves an open title or description edit first; a failed save keeps the modal open. */
+	async function handleCloseButton() {
+		if (isRenaming && !(await handleRenameSave())) return;
+		if (isEditing && !(await handleSave())) return;
+		onClose();
 	}
 
 	async function handleDelete() {
@@ -387,6 +411,10 @@ function TaskDetailModal({ task, project, dispatch, onClose, onOpenTask, onLaunc
 
 	const color = statusColors[task.status];
 	const generatedTitle = editValue.trim() ? titleFromDescription(editValue) : "";
+	const descriptionDirty = isEditing && !!editValue.trim() && editValue.trim() !== task.description.trim();
+	// Touch has no Esc, so it keeps an explicit way to throw an edit away.
+	const touch = isTouchPrimary();
+	const runLabel = descriptionDirty ? t("task.saveAndRun") : t("task.run");
 	const assignedLabels = (task.labelIds ?? [])
 		.map((id) => (project.labels ?? []).find((l) => l.id === id))
 		.filter(Boolean) as NonNullable<typeof project.labels>[number][];
@@ -442,7 +470,7 @@ function TaskDetailModal({ task, project, dispatch, onClose, onOpenTask, onLaunc
 						<HelpSpot topicId="modal.task-detail" />
 					</div>
 					<button
-						onClick={onClose}
+						onClick={handleCloseButton}
 						className="w-7 h-7 flex items-center justify-center rounded-lg text-fg-3 hover:text-fg hover:bg-fg/8 transition-colors"
 						title={t("task.close")}
 					>
@@ -453,7 +481,7 @@ function TaskDetailModal({ task, project, dispatch, onClose, onOpenTask, onLaunc
 				</div>
 
 				{/* Content */}
-				<div className="px-6 pb-5 overflow-y-auto flex-1">
+				<div className={`px-6 overflow-y-auto flex-1 ${isEditing ? "" : "pb-5"}`}>
 					<div className="mb-3 grid grid-cols-[auto_1fr] items-center gap-x-4 gap-y-1.5 text-xs">
 						{taskOrigin(task).kind !== "user" && <TaskOriginRow task={task} testId="task-detail-origin" navigate={navigateAway} />}
 						<TaskEpicRow task={task} testId="task-detail-epic" />
@@ -471,8 +499,17 @@ function TaskDetailModal({ task, project, dispatch, onClose, onOpenTask, onLaunc
 								disabled={renameSaving}
 							/>
 							<div className="flex items-center justify-between">
-								<span className="text-xs text-fg-muted">Enter to save · Esc to cancel</span>
+								<span className="text-xs text-fg-muted">{touch ? t("task.closingSavesHint") : t("task.renameHint")}</span>
 								<div className="flex gap-1.5">
+									{touch && (
+										<button
+											onClick={() => setIsRenaming(false)}
+											className="text-xs px-2.5 py-1 rounded-lg text-fg-2 hover:bg-fg/8 transition-colors"
+											disabled={renameSaving}
+										>
+											{t("task.editCancel")}
+										</button>
+									)}
 									{task.customTitle && (
 										<button
 											onClick={handleResetTitle}
@@ -482,20 +519,6 @@ function TaskDetailModal({ task, project, dispatch, onClose, onOpenTask, onLaunc
 											{t("task.resetTitle")}
 										</button>
 									)}
-									<button
-										onClick={() => setIsRenaming(false)}
-										className="text-xs px-2.5 py-1 rounded-lg text-fg-2 hover:bg-fg/8 transition-colors"
-										disabled={renameSaving}
-									>
-										{t("task.editCancel")}
-									</button>
-									<button
-										onClick={handleRenameSave}
-										className="text-xs px-2.5 py-1 rounded-lg bg-accent-fill text-white hover:bg-accent-fill-hover font-semibold transition-colors disabled:opacity-50"
-										disabled={renameSaving || !renameValue.trim()}
-									>
-										{t("task.editSave")}
-									</button>
 								</div>
 							</div>
 						</div>
@@ -504,9 +527,10 @@ function TaskDetailModal({ task, project, dispatch, onClose, onOpenTask, onLaunc
 							<div
 								id="task-detail-title"
 								className={`text-fg text-base font-semibold leading-relaxed flex-1 ${!isEditing ? "cursor-pointer hover:text-fg-2" : ""}`}
-								onClick={!isEditing ? handleStartRename : undefined}
+								onClick={!isEditing ? handleTitleClick : undefined}
+								title={!isEditing && isTodo && !task.customTitle ? t("task.autoTitleEditsDescription") : undefined}
 							>
-								{isEditing ? (generatedTitle || getTaskTitle(task)) : getTaskTitle(task)}
+								{isEditing && !task.customTitle ? (generatedTitle || task.title) : getTaskTitle(task)}
 							</div>
 							{!isEditing && (
 								<button
@@ -528,7 +552,7 @@ function TaskDetailModal({ task, project, dispatch, onClose, onOpenTask, onLaunc
 							<span className="text-fg-3 text-xs font-medium uppercase tracking-wider">
 								{t("task.descriptionLabel")}
 							</span>
-							{isTodo && !isEditing && (
+							{isTodo && !isEditing && !isRenaming && (
 								<button
 									onClick={handleStartEdit}
 									className="text-xs text-accent hover:text-accent-emphasis transition-colors font-medium"
@@ -572,36 +596,31 @@ function TaskDetailModal({ task, project, dispatch, onClose, onOpenTask, onLaunc
 									<span className="text-micro text-accent animate-pulse">{t(pasteKind === "text" ? "paste.savingText" : "images.pasting")}</span>
 								)}
 								<ImageAttachmentsStrip text={editValue} onRemovePath={handleRemovePath} />
-								{generatedTitle && generatedTitle !== editValue.trim() && (
+								{!task.customTitle && generatedTitle && generatedTitle !== editValue.trim() && (
 									<div className="text-fg-3 text-xs">
 										{t("createTask.generatedTitle")}{" "}
 										<span className="text-fg-2 font-medium">{generatedTitle}</span>
 									</div>
 								)}
-								<div className="flex items-center justify-between">
-									<span className="text-xs text-fg-muted">{t("task.editHint")}</span>
-									<div className="flex gap-1.5">
+								{/* Pinned to the scroll area's bottom edge so the hint stays in view. Spans the full scroll
+								    width so it covers the textarea's focus outline, and owns the area's pb-5. */}
+								<div className="sticky bottom-0 -mx-6 px-6 pb-5 pt-2 bg-overlay flex items-center" data-testid="description-edit-hint">
+									<span className="text-xs text-fg-muted">
+										{touch ? t("task.closingSavesHint") : t("task.editHint", { mod: modifierLabel() })}
+									</span>
+									{touch && (
 										<button
 											onClick={() => setIsEditing(false)}
-											className="text-xs px-2.5 py-1 rounded-lg text-fg-2 hover:bg-fg/8 transition-colors"
+											className="ml-auto text-xs px-2.5 py-1 rounded-lg text-fg-2 hover:bg-fg/8 transition-colors"
 											disabled={saving}
 										>
 											{t("task.editCancel")}
 										</button>
-										<button
-											onClick={handleSave}
-											className="text-xs px-2.5 py-1 rounded-lg bg-accent-fill text-white hover:bg-accent-fill-hover font-semibold transition-colors disabled:opacity-50"
-											disabled={saving || !editValue.trim()}
-										>
-											{t("task.editSave")}
-										</button>
-									</div>
+									)}
 								</div>
 							</div>
 						) : (
-							<div className="text-fg-2 text-sm leading-relaxed whitespace-pre-wrap break-words">
-								{task.description}
-							</div>
+							<TaskDescriptionMarkdown body={task.description} projectId={task.projectId} taskId={task.id} />
 						)}
 					</div>
 
@@ -635,8 +654,7 @@ function TaskDetailModal({ task, project, dispatch, onClose, onOpenTask, onLaunc
 							{pickerOpen && pickerAnchorRef.current && (
 								<LabelPicker
 									project={project}
-									dispatch={dispatch}
-									taskId={task.id}
+									onCreateLabel={(name) => createProjectLabel({ project, name, dispatch, t, taskId: task.id })}
 									onClose={() => setPickerOpen(false)}
 									anchorEl={pickerAnchorRef.current}
 									selectedIds={task.labelIds ?? []}
@@ -681,10 +699,10 @@ function TaskDetailModal({ task, project, dispatch, onClose, onOpenTask, onLaunc
 									onClick={handleRun}
 									disabled={deleting || moving || saving || (isEditing && !editValue.trim())}
 									className="task-anim flex items-center gap-1.5 rounded-lg bg-green-600 px-4 py-2 text-sm font-semibold text-white shadow-sm shadow-green-900/30 transition-colors hover:bg-green-500 disabled:opacity-50"
-									title={t("task.run")}
+									title={runLabel}
 								>
 									<PlayIcon className="h-3.5 w-3.5" />
-									{t("task.run")}
+									{runLabel}
 								</button>
 							)}
 						</div>
@@ -724,7 +742,9 @@ function ArchivedView({
 	const statusColors = useStatusColors();
 	const menuRef = useRef<HTMLDivElement>(null);
 	const trapRef = useFocusTrap<HTMLDivElement>();
-	const pullRequests = allPullRequests(task);
+	const entries = useTaskDetailEntries();
+	const scope = useMemo(() => ({ task, project, navigate }), [task, project, navigate]);
+	const noteActions = useMemo(() => ({ onAddNote, onUpdateNote, onDeleteNote }), [onAddNote, onUpdateNote, onDeleteNote]);
 
 	// Close status menu on click outside
 	useEffect(() => {
@@ -743,6 +763,7 @@ function ArchivedView({
 		.filter(Boolean) as NonNullable<typeof project.labels>[number][];
 
 	return (
+		<TaskDetailNoteActionsContext.Provider value={noteActions}>
 		<div
 			className="fixed inset-0 z-50 flex items-center justify-center bg-black/60"
 			data-testid="archived-task-modal"
@@ -838,140 +859,50 @@ function ArchivedView({
 						<TaskSharedImages task={task} projectId={project.id} />
 					</div>
 
-					<button
-						onClick={onClose}
-						className="w-7 h-7 flex items-center justify-center rounded-lg text-fg-3 hover:text-fg hover:bg-fg/8 transition-colors"
-						title={t("task.close")}
-					>
-						<svg className="w-4 h-4" fill="none" stroke="currentColor" strokeWidth={2} viewBox="0 0 24 24">
-							<path strokeLinecap="round" strokeLinejoin="round" d="M6 18L18 6M6 6l12 12" />
-						</svg>
-					</button>
+					<div className="flex items-center gap-2 flex-shrink-0">
+						{/* The status menu also reopens, but reads as a label: this is the obvious way back.
+						    Agent is Working resumes the saved conversation; To Do would reset the task. */}
+						<button
+							onClick={() => onStatusMove("in-progress")}
+							disabled={movingStatus}
+							data-testid="archived-task-reopen"
+							className="px-3 py-1.5 rounded-lg bg-accent-fill text-white text-sm hover:bg-accent-fill-hover transition-colors disabled:opacity-50"
+						>
+							{t("task.reopenTask")}
+						</button>
+						<button
+							onClick={onClose}
+							className="w-7 h-7 flex items-center justify-center rounded-lg text-fg-3 hover:text-fg hover:bg-fg/8 transition-colors"
+							title={t("task.close")}
+						>
+							<svg className="w-4 h-4" fill="none" stroke="currentColor" strokeWidth={2} viewBox="0 0 24 24">
+								<path strokeLinecap="round" strokeLinejoin="round" d="M6 18L18 6M6 6l12 12" />
+							</svg>
+						</button>
+					</div>
 				</div>
 
 				{/* Body */}
 				<div className="flex-1 overflow-y-auto">
 					<div className="flex flex-col lg:flex-row">
-						{/* Left: title + description + notes */}
+						{/* Left: title, then the main sections (shared outputs, description, notes) */}
 						<div className="flex-1 px-6 py-5 min-w-0">
 							<div id="archived-task-title" className="text-fg text-lg font-semibold leading-relaxed mb-4">
 								{getTaskTitle(task)}
 							</div>
-
-							{/* Everything the agent shared — the archived task's only way back
-							    to its images and artifacts (no Runtime bar without a worktree),
-							    and the reason the task gets reopened at all, so it leads. */}
-							<SharedOutputsList task={task} projectId={project.id} />
-
-							{task.description && task.description !== getTaskTitle(task) && (
-								<div className="mb-6">
-									<span className="text-fg-3 text-xs font-medium uppercase tracking-wider mb-2 block">
-										{t("task.descriptionLabel")}
-									</span>
-									<div className="text-fg-2 text-sm leading-relaxed whitespace-pre-wrap break-words">
-										{task.description}
-									</div>
-								</div>
-							)}
-
-							{/* Notes */}
-							<div className="border-t border-edge pt-4">
-								<div className="flex items-center justify-between mb-3">
-									<span className="text-xs text-fg-3 font-semibold uppercase tracking-wider">
-										{t("notes.title")}
-									</span>
-									<button
-										onClick={onAddNote}
-										className="text-xs text-accent hover:text-accent-emphasis transition-colors"
-									>
-										{t("notes.add")}
-									</button>
-								</div>
-								{(task.notes ?? []).length === 0 && (
-									<span className="text-xs text-fg-muted">{t("notes.empty")}</span>
-								)}
-								{(task.notes ?? []).map(note => (
-									<NoteItem
-										key={note.id}
-										note={note}
-										taskId={task.id}
-										onSave={(content) => onUpdateNote(note.id, content)}
-										onDelete={() => onDeleteNote(note.id)}
-										clamp
-									/>
-								))}
-							</div>
+							<TaskDetailMain scope={scope} entries={entries} />
 						</div>
-
 						{/* Right: metadata sidebar */}
 						<div className="w-full lg:w-72 flex-shrink-0 border-t lg:border-t-0 lg:border-l border-edge px-6 py-5">
 							<div className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-2.5 text-xs">
-								<span className="text-fg-3">{t("infoPanel.taskNumber")}</span>
-								<span className="text-fg-2 font-mono font-semibold">#{task.seq}</span>
-
-								{task.branchName && (
-									<>
-										<span className="text-fg-3">{t("infoPanel.branch")}</span>
-										<span className="text-fg-2 font-mono truncate">{task.branchName}</span>
-									</>
-								)}
-
-								{task.baseBranch && (
-									<>
-										<span className="text-fg-3">{t("infoPanel.baseBranch")}</span>
-										<span className="text-fg-2 font-mono">{task.baseBranch}</span>
-									</>
-								)}
-
-								{pullRequests.length > 0 && (
-									<>
-										<span className="text-fg-3">{t("infoPanel.pullRequest")}</span>
-										<span className="flex min-w-0 flex-wrap gap-x-2 gap-y-1" data-testid="task-detail-pull-requests">
-											{pullRequests.map((pr) => {
-												const tone = prStateTone(prDisplayState(pr.state));
-												return (
-													<a
-														key={pr.number}
-														href={pr.url}
-														target="_blank"
-														rel="noreferrer"
-														className={`inline-flex items-baseline gap-1 font-mono hover:underline ${tone.labelKey ? tone.text : "text-accent hover:text-accent-emphasis"}`}
-														title={pr.title ?? undefined}
-													>
-														{t("task.prNumber", { number: String(pr.number) })}
-														{tone.labelKey && <span className="font-sans text-dense text-fg-3">{t(tone.labelKey)}</span>}
-													</a>
-												);
-											})}
-										</span>
-									</>
-								)}
-
-								<span className="text-fg-3">{t("infoPanel.created")}</span>
-								<span className="text-fg-3">{formatDate(task.createdAt)}</span>
-
-								<TaskOriginRow
-									task={task}
-									testId="task-detail-origin"
-									navigate={navigate}
-								/>
-								<TaskEpicRow task={task} testId="task-detail-epic" />
-
-								<span className="text-fg-3">{t("infoPanel.updated")}</span>
-								<span className="text-fg-3">{formatDate(task.updatedAt)}</span>
-
-								{task.movedAt && (
-									<>
-										<span className="text-fg-3">{t("infoPanel.movedAt")}</span>
-										<span className="text-fg-3">{formatDate(task.movedAt)}</span>
-									</>
-								)}
+								<TaskDetailMeta scope={scope} entries={entries} />
 							</div>
 						</div>
 					</div>
 				</div>
 			</div>
 		</div>
+		</TaskDetailNoteActionsContext.Provider>
 	);
 }
 

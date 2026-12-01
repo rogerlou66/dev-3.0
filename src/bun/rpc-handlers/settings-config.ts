@@ -1,13 +1,17 @@
-import { presetForcesDark } from "../../shared/appearance-preset";
+import { presetForcesDark, readThemePreference, resolveThemePreference, themeAppearancePreset, type AppearancePreset, type ThemePreference } from "../../shared/appearance-preset";
 import { normalizeSimplifiedInterface } from "../../shared/simplified-interface";
+import { normalizeAutoHibernateMinutes, normalizeAutoHibernateConfirmMinutes } from "../../shared/auto-hibernate";
+import { recordAutoHibernatePolicyChange } from "../task-activity";
 import { noteInterfaceModeChange } from "../interface-onboarding";
 import { chmodSync, existsSync, mkdirSync, symlinkSync, unlinkSync } from "node:fs";
-import { join } from "node:path";
+import { mkdir } from "node:fs/promises";
+import { dirname, join } from "node:path";
 import { PATHS } from "../electrobun-platform";
-import type { AgentCheckResult, AgentModelAvailability, CodingAgent, ConfigSourceEntry, Dev3RepoConfig, GitHubCliStatus, GlobalSettings, HarnessReadinessReport, Project, ProjectSettingsUpdate, RequirementCheckResult, RosettaWarningInfo, ShellAvailability } from "../../shared/types";
+import type { AgentCheckResult, AgentModelAvailability, CodingAgent, ConfigSourceEntry, Dev3RepoConfig, GitHubCliStatus, GlobalSettings, HarnessReadinessReport, Project, ProjectSettingsUpdate, RequirementCheckResult, RosettaWarningInfo, ShellAvailability, TmuxRestartImpact, TmuxServerNotice } from "../../shared/types";
 import { SHELL_FALLBACK_ORDER, type ShellFlavor, shellCandidatePaths } from "../../shared/posix-shell";
 import { getUserShell, resolveUserShell, setShellPreference } from "../shell-env";
 import * as data from "../data";
+import * as git from "../git";
 import * as agents from "../agents";
 import { resolveModelAvailability } from "../agent-available-models";
 import { getAgentDirLiveModels } from "../agent-dir-live-models";
@@ -16,11 +20,17 @@ import type { AgentLiveModels } from "../../shared/agent-live-models";
 import * as github from "../github";
 import { getLocalVersion } from "../app-version";
 import * as rosetta from "../rosetta";
+import { clearProjectFoldersCache } from "../project-folders";
 import * as repoConfig from "../repo-config";
 import * as pty from "../pty-server";
-import { tmux } from "../tmux";
-import { setTmuxPaneDimming, setTmuxPaneTitles, writeTmuxConfigs } from "../tmux/config";
-import { loadSettings, saveSettings } from "../settings";
+import { SESSION_OVERVIEW_FORMAT, tmux } from "../tmux";
+import { tmuxRestartImpact } from "../tmux-restart-impact";
+import { setTmuxBeigeTone, setTmuxPaneDimming, setTmuxPaneTitles, tmuxThemeFor, writeTmuxConfigs, type TmuxTheme } from "../tmux/config";
+import { clampBeigeTone } from "../../shared/beige-palette";
+import { loadSettings, readSettingsFileStrict, saveSettings } from "../settings";
+import { collectLogRetentionUsage, pruneAllLogs } from "../log-retention";
+import { isRetentionDayCount, isShorterRetention, resolveLogRetentionDays, storedLogRetention, type LogRetentionUsage, type LogRetentionValue } from "../../shared/log-retention";
+import { resolveNeedsYouSoundToggles } from "../../shared/task-sound-statuses";
 import { toggleFavorite } from "../../shared/favorites";
 import { DEV3_HOME } from "../paths";
 import { writeDev3SelfShim } from "../cli-self-install";
@@ -28,13 +38,19 @@ import { isFreshStartMode } from "../fresh-start";
 import { spawn } from "../spawn";
 import { getCurrentUiTheme, setCurrentUiTheme } from "../theme-state";
 import { runBoardCopy } from "../board-copy";
+import { ensureInProjectStorageDirs } from "../in-project-storage";
+import { copyHomeDataIntoProject, copyProjectDataToHome } from "../project-storage-switch";
+import { projectTasksFile, storesInProject } from "../../shared/project-storage";
+import { withFileLock } from "../file-lock";
+import { recordStorageSwitch } from "../project-storage-live";
+import { projectClaudeFolderSupported } from "../../shared/agent-env-defaults";
 import { extractConfigFromParams, getPushMessage, getSystemRequirements, log, resolveBinaryPath, setFocusMode } from "./shared";
 import { binaryCandidatesOnPath, tmuxSearchPaths } from "./shared-pure";
-import { agentBinaryPathOverride, brokenCustomPath, isExecutableFile } from "../executable";
+import { agentBinaryPathOverride, brokenCustomPath, enforcedCustomBinaryPaths, isExecutableFile, staleCustomPath } from "../executable";
 import { agentAlternativeInstallCommand, agentInstallCommand } from "../../shared/agent-install";
 import { harnessReadinessFrom } from "../harness-readiness";
 import { validateEnvMap } from "../../shared/env-text";
-import { normalizeProjectName, PROJECT_NAME_MAX_LENGTH, repoConfigEnabled } from "../../shared/types";
+import { GIT_WORKFLOW_NOT_A_REPO_ERROR, gitWorkflowSwitchBlocker, hasGitWorkflow, normalizeProjectName, PROJECT_NAME_MAX_LENGTH, repoConfigEnabled, STORAGE_TRACKED_CONFLICT_ERROR, storageSwitchBlocker } from "../../shared/types";
 
 import { writeShellInit } from "../shell-init";
 import { previewShellPrompt } from "../shell-prompt-preview";
@@ -112,10 +128,74 @@ async function getProjectConfigFiles(params: { projectId: string }): Promise<{ h
 	};
 }
 
+async function assertGitWorkflowSwitchAllowed(project: Project, next: boolean): Promise<void> {
+	const blocker = gitWorkflowSwitchBlocker(project, await data.loadTasks(project));
+	if (blocker?.reason === "virtual") throw new Error("Operations boards have no git workflow to switch on");
+	if (blocker?.reason === "live-tasks") {
+		throw new Error(`Finish ${blocker.count} running task(s) or move them back to To Do before switching the git workflow`);
+	}
+	if (next && !(await git.isGitRepo(project.path))) {
+		throw new Error(GIT_WORKFLOW_NOT_A_REPO_ERROR);
+	}
+}
+
+async function hasTrackedInProjectData(projectPath: string): Promise<boolean> {
+	if (!(await git.isGitRepo(projectPath))) return false;
+	const proc = spawn(["git", "-C", projectPath, "ls-files", ".dev3/data", ".dev3/worktrees"], { stdout: "pipe", stderr: "pipe" });
+	const out = await new Response(proc.stdout).text();
+	await proc.exited;
+	return out.trim().length > 0;
+}
+
+async function assertStorageSwitchAllowed(project: Project, next: "project" | "home"): Promise<void> {
+	const blocker = storageSwitchBlocker(project, await data.loadTasks(project));
+	if (blocker?.reason === "virtual") throw new Error("Operations boards have no project folder to keep data in");
+	if (blocker?.reason === "live-tasks") {
+		throw new Error(`Finish ${blocker.count} running task(s) before switching where dev3 keeps this project's data`);
+	}
+	if (next === "project" && (await hasTrackedInProjectData(project.path))) throw new Error(STORAGE_TRACKED_CONFLICT_ERROR);
+}
+
+/**
+ * Copies the board across and records the new root while holding the tasks-file
+ * locks at both locations, so no board write can land in the copy left behind.
+ * Returns the `storageRoot` now stored.
+ */
+async function switchProjectStorage(project: Project, next: "project" | "home"): Promise<"project" | undefined> {
+	await assertStorageSwitchAllowed(project, next);
+	const storageRoot = next === "project" ? "project" as const : undefined;
+	const [from, to] = [projectTasksFile(DEV3_HOME, project), projectTasksFile(DEV3_HOME, { ...project, storageRoot })];
+	await Promise.all([from, to].map((file) => mkdir(dirname(file), { recursive: true })));
+	// Sorted like moveTaskToProject's locks, so the two can never deadlock.
+	const [first, second] = [from, to].sort();
+	await withFileLock(first, () => withFileLock(second, async () => {
+		if (next === "project") {
+			await ensureInProjectStorageDirs(project.path);
+			await copyHomeDataIntoProject(DEV3_HOME, project.path);
+		}
+		else await copyProjectDataToHome(DEV3_HOME, project.path);
+		await data.updateProject(project.id, { storageRoot });
+		recordStorageSwitch(project.id, storageRoot);
+	}));
+	return storageRoot;
+}
+
+/** Keep a just-added project's board and task dirs inside its folder. Throws when the folder cannot take them. */
+export async function storeNewProjectInProject(project: Project): Promise<Project> {
+	await switchProjectStorage(project, "project");
+	return data.getProject(project.id);
+}
+
 async function updateProjectSettings(params: { projectId: string } & ProjectSettingsUpdate): Promise<Project> {
 	log.info("→ updateProjectSettings", { projectId: params.projectId });
 	assertValidEnvParam(params.env);
 	const project = await data.getProject(params.projectId);
+	if (params.gitWorkflow !== undefined && params.gitWorkflow !== hasGitWorkflow(project)) {
+		await assertGitWorkflowSwitchAllowed(project, params.gitWorkflow);
+	}
+	const storageRoot = params.storageRoot !== undefined && params.storageRoot !== (storesInProject(project) ? "project" : "home")
+		? { storageRoot: await switchProjectStorage(project, params.storageRoot) }
+		: {};
 	// A save may only reach a repo file while the project reads repo files both
 	// before and after this request: a save that is itself switching them off must
 	// not write one on its way out.
@@ -129,6 +209,7 @@ async function updateProjectSettings(params: { projectId: string } & ProjectSett
 		: extractConfigFromParams(params);
 	const updates = {
 		...configUpdates,
+		...storageRoot,
 		...(params.useRepoConfig !== undefined ? { useRepoConfig: params.useRepoConfig } : {}),
 		...(params.name !== undefined ? { name: requireProjectName(params.name) } : {}),
 		...(params.githubAuthHost !== undefined ? { githubAuthHost: params.githubAuthHost } : {}),
@@ -139,6 +220,8 @@ async function updateProjectSettings(params: { projectId: string } & ProjectSett
 		...(params.autoAccountExclusions !== undefined
 			? { autoAccountExclusions: normalizeAccountExclusions(params.autoAccountExclusions) }
 			: {}),
+		// Absent means on, so switching back on drops the key instead of storing true.
+		...(params.gitWorkflow !== undefined ? { gitWorkflow: params.gitWorkflow ? undefined : false } : {}),
 		// A blank prompt is how the UI clears the override: dropped from the
 		// record so the global setting takes over again.
 		...(params.reviewModePrompt !== undefined
@@ -158,6 +241,7 @@ async function updateProjectSettings(params: { projectId: string } & ProjectSett
 			: {}),
 	};
 	const saved = await data.updateProject(params.projectId, updates);
+	clearProjectFoldersCache(saved.id);
 	// Return the RESOLVED project: the caller renders what will actually run,
 	// not a raw record a config file may override.
 	const updated = saved.kind === "virtual" ? saved : await repoConfig.resolveProjectConfig(saved);
@@ -182,6 +266,7 @@ async function saveRepoConfig(params: { projectId: string; worktreePath?: string
 	const configPath = params.worktreePath || project.path;
 	const config = extractConfigFromParams(params) as Dev3RepoConfig;
 	await repoConfig.saveRepoConfig(configPath, config);
+	clearProjectFoldersCache(project.id);
 	if (params.autoCommit && params.worktreePath) {
 		try {
 			const proc = spawn(["git", "-C", params.worktreePath, "add", ".dev3/config.json"]);
@@ -206,6 +291,7 @@ async function saveLocalConfig(params: { projectId: string; worktreePath?: strin
 	const configPath = params.worktreePath || project.path;
 	const config = extractConfigFromParams(params) as Dev3RepoConfig;
 	await repoConfig.saveRepoLocalConfig(configPath, config);
+	clearProjectFoldersCache(project.id);
 	log.info("← saveLocalConfig done");
 }
 
@@ -220,9 +306,9 @@ async function getRepoConfigSources(params: { projectId: string; worktreePath?: 
 }
 
 async function getGlobalSettings(): Promise<GlobalSettings> {
-	log.info("→ getGlobalSettings");
+	log.debug("→ getGlobalSettings");
 	const settings = await loadSettings();
-	log.info("← getGlobalSettings", { settings });
+	log.debug("← getGlobalSettings", { settings });
 	return settings;
 }
 
@@ -272,7 +358,7 @@ function getShellAvailability(): ShellAvailability {
  * goes through `applyTmuxTheme`, which also pins the active themed config path.
  */
 async function applyTmuxConfigChange(
-	theme: "dark" | "light",
+	theme: TmuxTheme,
 	options: { refreshShell: boolean; dimInactivePanes: boolean; dimChanged: boolean; paneTitles: boolean; titlesChanged: boolean; appearancePreset?: "default" | "cmux" | "clarity" },
 ): Promise<void> {
 	try {
@@ -292,7 +378,31 @@ async function applyTmuxConfigChange(
 	}
 }
 
-async function saveGlobalSettings(params: GlobalSettings): Promise<void> {
+/**
+ * `saveGlobalSettings` and `setLogRetention` both load, change and write the whole
+ * file; run one at a time, a stale load cannot write an old retention back after a prune.
+ */
+let settingsWriteQueue: Promise<unknown> = Promise.resolve();
+function serializeSettingsWrite<T>(run: () => Promise<T>): Promise<T> {
+	const result = settingsWriteQueue.then(run, run);
+	settingsWriteQueue = result.catch(() => {});
+	return result;
+}
+
+function saveGlobalSettings(params: GlobalSettings): Promise<void> {
+	return serializeSettingsWrite(() => saveGlobalSettingsNow(params));
+}
+
+async function saveGlobalSettingsNow(params: GlobalSettings): Promise<void> {
+	if (params.autoHibernateMinutes !== undefined && params.autoHibernateMinutes !== 0
+		&& normalizeAutoHibernateMinutes(params.autoHibernateMinutes) === 0) {
+		throw new Error("Hibernation suggestions must be off or a whole number of minutes from 1 to 43200.");
+	}
+	if (params.autoHibernateConfirmMinutes !== undefined && (typeof params.autoHibernateConfirmMinutes !== "number"
+		|| !Number.isInteger(params.autoHibernateConfirmMinutes) || params.autoHibernateConfirmMinutes < 1
+		|| params.autoHibernateConfirmMinutes > 43_200)) {
+		throw new Error("Hibernation confirmation must be a whole number of minutes from 1 to 43200.");
+	}
 	log.info("→ saveGlobalSettings", { params });
 	// Terminals launched after this point must use the newly chosen shell; the
 	// resolver caches for an hour, so it has to be told.
@@ -306,6 +416,10 @@ async function saveGlobalSettings(params: GlobalSettings): Promise<void> {
 	// Preserve the retired analytics id solely for N-2 on-disk compatibility with
 	// older installed versions that still read the shared settings file.
 	const stored = await loadSettings();
+	if (normalizeAutoHibernateMinutes(stored.autoHibernateMinutes) !== normalizeAutoHibernateMinutes(params.autoHibernateMinutes)
+		|| normalizeAutoHibernateConfirmMinutes(stored.autoHibernateConfirmMinutes) !== normalizeAutoHibernateConfirmMinutes(params.autoHibernateConfirmMinutes)) {
+		recordAutoHibernatePolicyChange();
+	}
 	const next: GlobalSettings = {
 		...params,
 		...normalizeSimplifiedInterface({
@@ -319,8 +433,21 @@ async function saveGlobalSettings(params: GlobalSettings): Promise<void> {
 		theme: stored.theme,
 		resolvedTheme: stored.resolvedTheme,
 		analyticsDistinctId: stored.analyticsDistinctId ?? params.analyticsDistinctId,
-		// Written only by the account surfaces' Auto row, after the snapshot was taken.
+		// The payload's own toggles win; a snapshot from before the split carries only the
+		// legacy key, so the stored toggles stand in for it rather than being reseeded.
+		...resolveNeedsYouSoundToggles({
+			playSoundOnTaskQuestions: stored.playSoundOnTaskQuestions,
+			playSoundOnTaskReview: stored.playSoundOnTaskReview,
+			...params,
+		}),
+		// Written only by the account surfaces' Auto controls, after the snapshot was taken.
 		autoAccountDefault: stored.autoAccountDefault,
+		autoAccountExclusions: stored.autoAccountExclusions,
+		// Only for the push below: `saveSettings` keeps the file's own value whatever this says.
+		logRetentionDays: stored.logRetentionDays,
+		// Written only by setTmuxTheme (the Beige sliders), after the snapshot was taken.
+		beigeDepth: stored.beigeDepth,
+		beigeWarmth: stored.beigeWarmth,
 	};
 	if (presetForcesDark(next.appearancePreset)) next.resolvedTheme = "dark";
 	await saveSettings(next);
@@ -362,7 +489,7 @@ async function saveGlobalSettings(params: GlobalSettings): Promise<void> {
 	const dimChanged = (stored.dimInactivePanes !== false) !== (next.dimInactivePanes !== false);
 	const titlesChanged = (stored.paneTitles === true) !== (next.paneTitles === true);
 	if (process.platform !== "win32" && (shellChanged || dimChanged || titlesChanged)) {
-		await applyTmuxConfigChange(presetForcesDark(next.appearancePreset) ? "dark" : next.resolvedTheme ?? getCurrentUiTheme(), {
+		await applyTmuxConfigChange(tmuxThemeFor(next.theme, next.resolvedTheme ?? getCurrentUiTheme()), {
 			refreshShell: shellChanged,
 			dimInactivePanes: next.dimInactivePanes !== false,
 			appearancePreset: next.appearancePreset,
@@ -373,6 +500,49 @@ async function saveGlobalSettings(params: GlobalSettings): Promise<void> {
 	}
 	getPushMessage()?.("globalSettingsUpdated", next);
 	log.info("← saveGlobalSettings done");
+}
+
+async function allProjectsForLogs(): Promise<Project[]> {
+	return [...await data.loadProjects(), ...await data.loadVirtualProjects()];
+}
+
+/** What the logs occupy per day, and what `retentionDays` would delete, by the host's clock. */
+async function getLogRetentionUsage(params?: { retentionDays?: number }): Promise<LogRetentionUsage> {
+	const retentionDays = params?.retentionDays;
+	if (retentionDays !== undefined && !isRetentionDayCount(retentionDays)) throw new Error(`Invalid log retention: ${String(retentionDays)}`);
+	return collectLogRetentionUsage(await allProjectsForLogs(), retentionDays);
+}
+
+type LogRetentionRequest = { value: LogRetentionValue; expectedCurrent: LogRetentionValue };
+
+/**
+ * Change the log retention; a shorter one deletes the older days of every log at once.
+ * `expectedCurrent` is the value the caller saw: if the file holds another one, nothing is written.
+ */
+function setLogRetention(params: LogRetentionRequest): Promise<GlobalSettings> {
+	return serializeSettingsWrite(() => setLogRetentionNow(params));
+}
+
+async function setLogRetentionNow(params: LogRetentionRequest): Promise<GlobalSettings> {
+	const { value, expectedCurrent } = params;
+	for (const field of [value, expectedCurrent]) {
+		if (field !== "forever" && !isRetentionDayCount(field)) throw new Error(`Invalid log retention: ${String(field)}`);
+	}
+	// A corrupt settings.json loads as defaults; saving those would erase it.
+	if (!readSettingsFileStrict()) throw new Error("settings.json is unreadable; not overwriting it");
+	const stored = await loadSettings();
+	const next: GlobalSettings = { ...stored, logRetentionDays: storedLogRetention(value) };
+	await saveSettings(next, { value, expectedCurrent });
+	const retentionAfter = resolveLogRetentionDays(next);
+	if (isShorterRetention(resolveLogRetentionDays({ logRetentionDays: expectedCurrent }), retentionAfter)) {
+		try {
+			pruneAllLogs(await allProjectsForLogs(), retentionAfter);
+		} catch (err) {
+			log.warn("Failed to prune the logs after lowering the retention (non-fatal)", { error: String(err) });
+		}
+	}
+	getPushMessage()?.("globalSettingsUpdated", next);
+	return next;
 }
 
 /** Add or remove an (agentId, configId) pair in the global favorites list,
@@ -437,6 +607,10 @@ async function getAgents(): Promise<CodingAgent[]> {
 	return all;
 }
 
+async function getAgentsStoreNotice() {
+	return agents.getAgentsStoreNotice();
+}
+
 async function saveAgents(params: { agents: CodingAgent[] }): Promise<void> {
 	log.info("→ saveAgents", { count: params.agents.length });
 	await agents.saveAllAgents(params.agents);
@@ -485,12 +659,14 @@ async function getLastRoute(): Promise<{ route: string | null }> {
 	return { route };
 }
 
-async function getAppVersion(): Promise<{ version: string; buildChannel: string }> {
+async function getAppVersion(): Promise<{ version: string; buildChannel: string; leanProtocolForcedByEnv: boolean; projectClaudeFolderSupported: boolean }> {
 	log.info("-> getAppVersion");
 	const local = await getLocalVersion();
 	const result = {
 		version: local.version,
 		buildChannel: local.channel,
+		leanProtocolForcedByEnv: process.env.DEV3_LEAN_PROTOCOL === "1",
+		projectClaudeFolderSupported: projectClaudeFolderSupported(process.platform),
 	};
 	log.info("<- getAppVersion", result);
 	return result;
@@ -577,10 +753,35 @@ async function getRosettaWarning(): Promise<RosettaWarningInfo> {
 	return info;
 }
 
-async function getTmuxServerNotice(): Promise<{ predatesLaunchd: boolean }> {
+async function getTmuxServerNotice(): Promise<TmuxServerNotice> {
 	const predatesLaunchd = tmux.serverPredatesLaunchd();
 	if (predatesLaunchd) log.warn("tmux server predates the launchd start; task terminals can still lose folder access");
-	return { predatesLaunchd };
+	const staleBinary = tmux.serverBinaryStale();
+	if (staleBinary) log.warn("tmux server runs a tmux outside this app bundle; task terminals lose folder access once it is deleted", { staleBinary });
+	return { predatesLaunchd, staleBinary };
+}
+
+/** What stopping the default tmux server would end; null when it cannot be read. */
+async function getTmuxRestartImpact(): Promise<TmuxRestartImpact | null> {
+	try {
+		const sessions = await tmux.listSessions(SESSION_OVERVIEW_FORMAT);
+		const projects = [...(await data.loadProjects()), ...(await data.loadVirtualProjects())];
+		const boards = await Promise.all(projects.map(async (project) => ({ project, tasks: await data.loadTasks(project) })));
+		return tmuxRestartImpact(
+			sessions.map((s) => s.name),
+			boards,
+		);
+	} catch (err) {
+		log.warn("Could not read what a tmux restart would end", { error: String(err) });
+		return null;
+	}
+}
+
+/** Stop the default tmux server; the next terminal open starts a fresh one from this bundle. */
+async function restartTmuxServer(): Promise<{ ok: true }> {
+	log.warn("Restarting the tmux server at the user's request");
+	await tmux.stopServer();
+	return { ok: true };
 }
 
 async function checkGhAvailable(): Promise<{ available: boolean; notInstalled: boolean }> {
@@ -618,11 +819,16 @@ async function checkAgentAvailability(): Promise<AgentCheckResult[]> {
 	const results: AgentCheckResult[] = allAgents.map((agent) => {
 		// The user's own path always applies; a path cached for a previous base
 		// command is stale, not an error — drop it.
-		const overridePath = agentBinaryPathOverride(agent.id, agent.baseCommand, settings.agentBinaryPaths, settings.agentCustomBinaryPaths);
+		const overridePath = agentBinaryPathOverride(agent.id, agent.baseCommand, settings.agentBinaryPaths, enforcedCustomBinaryPaths(settings));
 		// A broken custom path is an error, never a reason to report the system binary as this agent.
-		const { resolvedPath, customPathError } = brokenCustomPath(agent.id, settings.agentCustomBinaryPaths)
+		const customPathStale = !!staleCustomPath(agent.id, settings);
+		const resolved = brokenCustomPath(agent.id, enforcedCustomBinaryPaths(settings))
 			? { resolvedPath: undefined, customPathError: true }
 			: resolveBinaryPath(agent.baseCommand, overridePath);
+		const resolvedPath = resolved.resolvedPath;
+		// A stale pre-strict path is a warning, not an error: the launch uses PATH. Its cache copy
+		// can still be the override here, which is the only reason resolveBinaryPath flags it.
+		const customPathError = resolved.customPathError && !customPathStale;
 		log.info(`  agent ${agent.id} (${agent.baseCommand}): ${resolvedPath ? "found" : "NOT found"}`, { path: resolvedPath ?? "none" });
 		return {
 			agentId: agent.id,
@@ -634,6 +840,7 @@ async function checkAgentAvailability(): Promise<AgentCheckResult[]> {
 			alternativeInstallCommand: agentAlternativeInstallCommand(agent, process.platform),
 			installUrl: agent.installUrl,
 			customPathError,
+			customPathStale: customPathStale || undefined,
 			customPath: settings.agentCustomBinaryPaths?.[agent.id],
 		};
 	});
@@ -678,6 +885,8 @@ async function setAgentBinaryPath(params: { agentId: string; path: string }): Pr
 	await saveSettings({
 		...settings,
 		agentCustomBinaryPaths: { ...(settings.agentCustomBinaryPaths ?? {}), [params.agentId]: params.path },
+		// Chosen (and checked) now, so it is strict: once broken it fails instead of falling back.
+		strictAgentCustomBinaryPaths: { ...(settings.strictAgentCustomBinaryPaths ?? {}), [params.agentId]: params.path },
 		agentBinaryPaths: { ...(settings.agentBinaryPaths ?? {}), [params.agentId]: params.path },
 	});
 	log.info("<- setAgentBinaryPath saved");
@@ -691,28 +900,43 @@ async function clearAgentBinaryPath(params: { agentId: string }): Promise<void> 
 	// The cache copy setAgentBinaryPath wrote goes too; a different (auto-found) path stays.
 	if (cached[params.agentId] === custom[params.agentId]) delete cached[params.agentId];
 	delete custom[params.agentId];
-	await saveSettings({ ...settings, agentCustomBinaryPaths: custom, agentBinaryPaths: cached });
+	const strict = { ...(settings.strictAgentCustomBinaryPaths ?? {}) };
+	delete strict[params.agentId];
+	await saveSettings({ ...settings, agentCustomBinaryPaths: custom, strictAgentCustomBinaryPaths: strict, agentBinaryPaths: cached });
 	log.info("<- clearAgentBinaryPath saved");
 }
 
-async function setTmuxTheme(params: { theme: "dark" | "light"; preference?: "dark" | "light" | "system"; appearancePreset?: "default" | "cmux" | "clarity" }): Promise<void> {
+async function setTmuxTheme(params: { theme: "dark" | "light"; preference?: ThemePreference; appearancePreset?: AppearancePreset; beigeTone?: { depth: number; warmth: number } }): Promise<void> {
 	log.info("→ setTmuxTheme", params);
-	const settings = await loadSettings();
-	const appearancePreset = params.appearancePreset ?? settings.appearancePreset ?? "default";
-	const resolvedTheme = presetForcesDark(appearancePreset) ? "dark" : params.theme;
-	const next: GlobalSettings = {
-		...settings,
-		appearancePreset,
-		...(params.preference !== undefined && (!presetForcesDark(appearancePreset) || !presetForcesDark(settings.appearancePreset))
-			? { theme: params.preference } : {}),
-		resolvedTheme,
-	};
-	await saveSettings(next);
+	const tone = params.beigeTone ? clampBeigeTone(params.beigeTone) : undefined;
+	const settings = await serializeSettingsWrite(async () => {
+		const stored = await loadSettings();
+		const preference = params.appearancePreset === "cmux" || params.appearancePreset === "clarity"
+			? params.appearancePreset
+			: params.preference ?? (params.appearancePreset === "default" ? params.theme : readThemePreference(stored) ?? params.theme);
+		const resolvedTheme = preference === "system" ? params.theme : resolveThemePreference(preference, false);
+		const next: GlobalSettings = {
+			...stored,
+			theme: preference,
+			appearancePreset: themeAppearancePreset(preference),
+			resolvedTheme,
+			...(tone ? { beigeDepth: tone.depth, beigeWarmth: tone.warmth } : {}),
+		};
+		await saveSettings(next);
+		if (stored.theme !== next.theme || stored.appearancePreset !== next.appearancePreset
+			|| stored.resolvedTheme !== next.resolvedTheme || stored.beigeDepth !== next.beigeDepth || stored.beigeWarmth !== next.beigeWarmth) {
+			getPushMessage()?.("globalSettingsUpdated", next);
+		}
+		return next;
+	});
+	const resolvedTheme = settings.resolvedTheme ?? params.theme;
 	setCurrentUiTheme(resolvedTheme);
-	if (settings.appearancePreset !== appearancePreset || settings.theme !== next.theme || settings.resolvedTheme !== resolvedTheme) {
-		getPushMessage()?.("globalSettingsUpdated", next);
+	const tmuxTheme = tmuxThemeFor(settings.theme, resolvedTheme);
+	if (tmuxTheme === "beige" && process.platform !== "win32") {
+		setTmuxBeigeTone({ depth: settings.beigeDepth, warmth: settings.beigeWarmth });
+		writeTmuxConfigs();
 	}
-	await pty.applyTmuxTheme(resolvedTheme, { appearancePreset });
+	await pty.applyTmuxTheme(tmuxTheme, { appearancePreset: settings.appearancePreset });
 }
 
 export const settingsConfigHandlers = {
@@ -729,9 +953,12 @@ export const settingsConfigHandlers = {
 	getShellAvailability,
 	previewShellPrompt: (params: { source: string; columns?: number }) => previewShellPrompt(params.source, params.columns),
 	saveGlobalSettings,
+	getLogRetentionUsage,
+	setLogRetention,
 	toggleFavoriteAgent,
 	installDev3Cli,
 	getAgents,
+	getAgentsStoreNotice,
 	saveAgents,
 	getAgentAvailableModels,
 	getAgentLiveModels,
@@ -741,6 +968,8 @@ export const settingsConfigHandlers = {
 	checkSystemRequirements,
 	getRosettaWarning,
 	getTmuxServerNotice,
+	getTmuxRestartImpact,
+	restartTmuxServer,
 	checkGhAvailable,
 	setCustomBinaryPath,
 	checkAgentAvailability,

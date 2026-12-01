@@ -47,12 +47,30 @@
  *    typed into whatever runs there now (#1809).
  *  - Putting anything back never overwrites a hold that started meanwhile; the
  *    leftovers go in front of it, so arrival order survives.
+ *  - A busy Claude agent can take its messages through its PostToolUse hook instead
+ *    ({@link claimHeldAgentMessagesForHook}). Each message goes out exactly once: the
+ *    claim and the release both take messages out of the hold synchronously, so
+ *    whichever runs first wins and the other finds nothing. Only leading messages that
+ *    opted in are claimed, and a stranded turn is never claimed around. Order can still
+ *    invert while a release is typing: its leftovers rejoin the hold only afterwards.
+ *    A claim counts as delivered only once the hook acknowledges it; otherwise it is
+ *    held again ({@link AGENT_MESSAGE_HOOK_ACK_TIMEOUT_MS}).
+ *  - A pane showing an interactive prompt — a permission menu, a plan approval, a
+ *    question picker — gets NOTHING typed into it (issue #2342): a digit picks a row and
+ *    the Enter approves what is highlighted. Its messages wait, in order and with no
+ *    ceiling, retried every quiet window, and go out one quiet window after the prompt
+ *    closes. The gate sits in the release itself, so the user's own Enter (which may be
+ *    the one that answered the picker) cannot push them into the next prompt either.
+ *    Only the agent's hooks, the pane dying, or the user's "send now" open the gate
+ *    ({@link sendHeldAgentMessagesNow}); a hook claim is not gated — no tool runs while
+ *    its agent is in a prompt.
  *  - In-memory and deliberately not persisted. If the app dies inside the window the
  *    message is LOST, and nothing is left in the input box either. Accepted; see
  *    `decisions/2026/08/23/hold-the-agent-message-not-just-its-enter.md`.
  *
  * Only `dev3 message` (immediate and "Send later") is held. Button hand-offs — Create
- * PR, commit, rebase, bug-hunter prompts — type and submit at once.
+ * PR, commit, rebase, bug-hunter prompts — type and submit at once, except into a pane
+ * showing a prompt: those join the hold behind it (`agent-prompt-delivery.ts`).
  */
 
 import { AGENT_MESSAGE_BURST_SEPARATOR } from "../shared/agent-message-envelope";
@@ -64,6 +82,7 @@ import {
 	AGENT_MESSAGE_HOLD_HUMAN_IDLE_MS,
 	AGENT_MESSAGE_HOLD_IDLE_MS,
 } from "../shared/agent-message-hold-timing";
+import { agentPromptLedger } from "./agent-prompt-ledger";
 import { createLogger } from "./logger";
 
 const log = createLogger("agent-message-hold");
@@ -79,6 +98,12 @@ export type HeldAgentMessageReport =
 	| { kind: "stranded"; waiting: number }
 	/** `paths`: batch files that still hold the undelivered messages, so they stay readable. */
 	| { kind: "dropped"; messages: number; why: string; paths?: string[] };
+
+/**
+ * Characters one hook drain may hand the agent. Claude Code saves any hook context
+ * over 10 000 characters to a file and shows only a preview; this stays clear of it.
+ */
+export const AGENT_MESSAGE_HOOK_MAX_CHARS = 9_000;
 
 /** At most this many messages go into one batch file; the rest wait for the next turn. */
 export const AGENT_MESSAGE_BATCH_MAX_MESSAGES = 50;
@@ -149,13 +174,36 @@ export interface HeldAgentMessage {
 	 * longer the one in the pane is dropped and reported, never typed. Absent means "yes".
 	 */
 	verify?: () => Promise<string | null>;
+	/**
+	 * Present when the agent's own PostToolUse hook may take this message instead of
+	 * the pane. Absent means typed only (external senders, other harnesses).
+	 */
+	hook?: HookDeliverable;
+}
+
+/** How a held message reads when a hook delivers it, and who to tell once it did. */
+export interface HookDeliverable {
+	/** The full envelope, or its spill pointer when the body is over the hook cap. */
+	text: string;
+	/** Called once the hook took it: the delivery receipt. */
+	delivered: () => void;
+	/**
+	 * One line for the user, since hook context never shows in the pane the way typed
+	 * text did: who sent it and its subject.
+	 */
+	notice?: string;
+	/**
+	 * Text added once after the whole drain, like the typed epilogue: the coordinator's
+	 * board snapshot. The newest message's trailer wins; null or too long adds nothing.
+	 */
+	trailer?: () => Promise<string | null>;
 }
 
 /**
  * One typing step. A batch pointer is one step that stands for `originals`: those are
  * what goes back in the queue when the pointer was never typed.
  */
-type HeldDelivery = Pick<HeldAgentMessage, "deliver" | "bytes" | "text" | "verify"> & {
+type HeldDelivery = Pick<HeldAgentMessage, "deliver" | "bytes" | "text" | "verify" | "hook"> & {
 	originals?: HeldDelivery[];
 	path?: string;
 	discard?: HeldMessageBatch["discard"];
@@ -196,6 +244,8 @@ interface Hold {
 	stranded: HeldDelivery[] | null;
 	/** The last release found the pane in copy mode; retry on the quiet window, not the ceiling. */
 	modeDeferred: boolean;
+	/** The pane shows a prompt: nothing is typed, the quiet window repeats, no ceiling. */
+	promptHeld: boolean;
 }
 
 const holds = new Map<string, Hold>();
@@ -212,6 +262,21 @@ function taskOfKey(key: string): string | undefined {
 	return key.split(":")[1];
 }
 
+/** The pane id a hold key names; a pane id may itself contain a colon. */
+function paneOfKey(key: string): string {
+	return key.split(":").slice(2).join(":");
+}
+
+function promptOpenFor(key: string): boolean {
+	const task = taskOfKey(key);
+	return task !== undefined && agentPromptLedger.isPromptOpen(task, paneOfKey(key));
+}
+
+/** Whether the user typed into this task's terminals at or after `at`. */
+export function humanTypedSince(taskId: string, at: number): boolean {
+	return (lastHumanInputAt.get(taskId) ?? -Infinity) >= at;
+}
+
 /** What is left of the user's own quiet window after his last keystroke in this task. */
 function humanWaitMs(key: string, now: number): number {
 	const task = taskOfKey(key) ?? "";
@@ -225,7 +290,7 @@ function humanWaitMs(key: string, now: number): number {
 
 function delayFor(key: string, hold: Hold, now: number): number {
 	// A spent ceiling would turn a scrolled-up pane into a zero-delay retry loop.
-	const quiet = hold.modeDeferred
+	const quiet = hold.modeDeferred || hold.promptHeld
 		? AGENT_MESSAGE_HOLD_IDLE_MS
 		: Math.max(0, Math.min(AGENT_MESSAGE_HOLD_IDLE_MS, hold.firstAt + AGENT_MESSAGE_HOLD_CEILING_MS - now));
 	// The user's typing outranks the ceiling: his window has no deadline behind it.
@@ -299,14 +364,22 @@ export function holdAgentMessage(key: string, message: HeldAgentMessage, context
 		context,
 		stranded: null,
 		modeDeferred: false,
+		promptHeld: false,
 	};
-	hold.deliveries.push({ deliver: message.deliver, bytes: message.bytes, text: message.text, verify: message.verify });
+	hold.deliveries.push({
+		deliver: message.deliver,
+		bytes: message.bytes,
+		text: message.text,
+		verify: message.verify,
+		...(message.hook ? { hook: message.hook } : {}),
+	});
 	hold.epilogue = message.epilogue;
 	hold.submit = message.submit;
 	hold.alive = message.alive;
 	hold.report = message.report;
 	hold.batch = message.batch;
 	hold.context = context;
+	if (!hold.stranded && promptOpenFor(key)) hold.promptHeld = true;
 	holds.set(key, hold);
 	const delay = rearm(key, hold, now);
 	log.info("agent message held", {
@@ -315,8 +388,18 @@ export function holdAgentMessage(key: string, message: HeldAgentMessage, context
 		heldForMs: String(now - hold.firstAt),
 		waiting: String(hold.deliveries.length),
 		humanHeld: String(humanWaitMs(key, now) > 0),
+		promptHeld: String(hold.promptHeld),
 	});
+	publishPromptHeldCount(taskOfKey(key));
 	return delay;
+}
+
+/**
+ * Whether the message just held for this pane waits behind an open prompt — the
+ * sender's verdict, so it neither resends nor assumes it was ignored.
+ */
+export function agentMessageHeldBehindPrompt(key: string): boolean {
+	return holds.get(key)?.promptHeld === true;
 }
 
 /**
@@ -400,6 +483,147 @@ export function releaseStrandedAgentMessagesOnSubmission(taskId: string, submitt
 	return released;
 }
 
+/**
+ * How long a hook claim waits for the hook to confirm it printed the messages. Past
+ * it they go back in front of the pane's hold: a hook killed mid-turn or a socket
+ * that timed out must cost a duplicate at worst, never a silent loss.
+ */
+export const AGENT_MESSAGE_HOOK_ACK_TIMEOUT_MS = 45_000;
+
+/** What a hook drain hands the agent: the envelopes, burst-separated, and how many. */
+export interface HookClaim {
+	text: string;
+	messages: number;
+	/** One line per message that has a notice, for the user. */
+	notices: string[];
+	/** Pass to {@link acknowledgeHookClaim} once the hook printed the text. */
+	claimId: string;
+}
+
+interface PendingHookClaim {
+	key: string;
+	hold: Hold;
+	deliveries: HeldDelivery[];
+	timer: ReturnType<typeof setTimeout>;
+}
+
+const pendingHookClaims = new Map<string, PendingHookClaim>();
+
+/**
+ * The agent in this pane just finished a tool call, so it is mid-turn and will read
+ * hook context before its next step. Take the leading held messages that allow it,
+ * up to `budgetChars` in total, and return them as one block. Whatever is left keeps
+ * its hold and its timer. Returns null when nothing was taken.
+ */
+export async function claimHeldAgentMessagesForHook(key: string, budgetChars: number): Promise<HookClaim | null> {
+	const hold = holds.get(key);
+	if (!hold || hold.stranded) return null;
+	let used = 0;
+	let count = 0;
+	for (const delivery of hold.deliveries) {
+		if (!delivery.hook) break;
+		const cost = delivery.hook.text.length + (count === 0 ? 0 : AGENT_MESSAGE_BURST_SEPARATOR.length);
+		if (used + cost > budgetChars) break;
+		used += cost;
+		count += 1;
+	}
+	if (count === 0) return null;
+	// Synchronous take: a release that starts after this line finds only the rest.
+	const taken = hold.deliveries.splice(0, count);
+	if (hold.deliveries.length === 0) {
+		if (hold.timer) clearTimeout(hold.timer);
+		holds.delete(key);
+	}
+	if (hold.promptHeld) publishPromptHeldCount(taskOfKey(key));
+	const kept: HeldDelivery[] = [];
+	for (const delivery of taken) {
+		let refusal: string | null = null;
+		try {
+			refusal = delivery.verify ? await delivery.verify() : null;
+		} catch (err) {
+			refusal = `the addressed agent could not be verified (${String(err)})`;
+		}
+		if (refusal === null) {
+			kept.push(delivery);
+			continue;
+		}
+		log.warn("hook-claimed agent message dropped: its agent is not the one in this pane", { ...hold.context, why: refusal });
+		report(hold, { kind: "dropped", messages: 1, why: refusal });
+	}
+	if (kept.length === 0) return null;
+	const claimId = crypto.randomUUID();
+	pendingHookClaims.set(claimId, {
+		key,
+		hold,
+		deliveries: kept,
+		timer: setTimeout(() => restoreUnacknowledgedClaim(claimId), AGENT_MESSAGE_HOOK_ACK_TIMEOUT_MS),
+	});
+	const parts = kept.map((d) => d.hook?.text ?? "");
+	const trailer = await hookTrailer(hold, kept[kept.length - 1], budgetChars - used - AGENT_MESSAGE_BURST_SEPARATOR.length);
+	if (trailer) parts.push(trailer);
+	log.info("held agent messages handed to the agent's tool hook", {
+		...hold.context,
+		messages: String(kept.length),
+		chars: String(used),
+		trailer: String(Boolean(trailer)),
+		waiting: String(hold.deliveries.length),
+	});
+	const notices = kept.flatMap((d) => (d.hook?.notice ? [d.hook.notice] : []));
+	return { text: parts.join(AGENT_MESSAGE_BURST_SEPARATOR), messages: kept.length, notices, claimId };
+}
+
+/**
+ * The hook printed a claim's text: only now is it delivered, so only now its
+ * receipts are written. Returns false for an unknown or already-restored claim.
+ */
+export function acknowledgeHookClaim(claimId: string): boolean {
+	const pending = pendingHookClaims.get(claimId);
+	if (!pending) return false;
+	clearTimeout(pending.timer);
+	pendingHookClaims.delete(claimId);
+	for (const delivery of pending.deliveries) {
+		try {
+			delivery.hook?.delivered();
+		} catch (err) {
+			log.warn("hook delivery receipt failed", { ...pending.hold.context, error: String(err) });
+		}
+	}
+	return true;
+}
+
+/** No ack arrived: the claimed messages go back in front of the pane's hold, older than anything held since. */
+function restoreUnacknowledgedClaim(claimId: string): void {
+	const pending = pendingHookClaims.get(claimId);
+	if (!pending) return;
+	pendingHookClaims.delete(claimId);
+	log.warn("hook-claimed agent messages were never confirmed; holding them again", {
+		...pending.hold.context,
+		messages: String(pending.deliveries.length),
+	});
+	const now = Date.now();
+	const current = holds.get(pending.key);
+	if (current) {
+		current.deliveries.unshift(...pending.deliveries);
+		if (!current.stranded) rearm(pending.key, current, now);
+		return;
+	}
+	const restored: Hold = { ...pending.hold, timer: null, firstAt: now, deliveries: pending.deliveries, stranded: null, modeDeferred: false, promptHeld: false };
+	holds.set(pending.key, restored);
+	rearm(pending.key, restored, now);
+}
+
+/** The drain's trailer when it fits what is left of the budget; a failure costs only the trailer. */
+async function hookTrailer(hold: Hold, newest: HeldDelivery, budgetChars: number): Promise<string | null> {
+	if (!newest.hook?.trailer || budgetChars <= 0) return null;
+	try {
+		const trailer = await newest.hook.trailer();
+		return trailer && trailer.length <= budgetChars ? trailer : null;
+	} catch (err) {
+		log.warn("hook drain trailer failed", { ...hold.context, error: String(err) });
+		return null;
+	}
+}
+
 /** Bytes the boundary between two messages costs, counted like the messages themselves. */
 const SEPARATOR_BYTES = utf8Length(AGENT_MESSAGE_BURST_SEPARATOR);
 
@@ -441,7 +665,7 @@ function requeue(
 		rearm(key, fresh, now);
 		return;
 	}
-	const next: Hold = { ...from, timer: null, firstAt: now, deliveries, ...carry };
+	const next: Hold = { ...from, timer: null, firstAt: now, deliveries, promptHeld: false, ...carry };
 	holds.set(key, next);
 	rearm(key, next, now);
 }
@@ -505,7 +729,30 @@ async function planRelease(hold: Hold): Promise<{ going: HeldDelivery[]; waiting
 async function release(key: string, hold: Hold): Promise<void> {
 	// A newer hold may already own this pane; only the current one may release.
 	if (holds.get(key) !== hold || hold.stranded) return;
+	// A hold that waited behind a prompt asks first whether its pane still exists: a dead
+	// pane fires no closing hook, and Send now must not type into a dead terminal.
+	const promptOpen = promptOpenFor(key);
+	if (promptOpen || hold.promptHeld) {
+		const gone = await paneGoneBehindPrompt(key, hold);
+		if (holds.get(key) !== hold || hold.stranded) return;
+		if (gone) {
+			dropGoneHold(key, hold);
+			return;
+		}
+	}
+	if (promptOpen && promptOpenFor(key)) {
+		if (!hold.promptHeld) log.info("held agent message waits: the agent is showing a prompt", hold.context);
+		hold.promptHeld = true;
+		rearm(key, hold, Date.now());
+		publishPromptHeldCount(taskOfKey(key));
+		return;
+	}
+	if (holds.get(key) !== hold || hold.stranded) return;
 	holds.delete(key);
+	if (hold.promptHeld) {
+		hold.promptHeld = false;
+		publishPromptHeldCount(taskOfKey(key));
+	}
 	if (hold.timer) clearTimeout(hold.timer);
 
 	await dropUnverified(hold);
@@ -584,6 +831,109 @@ async function release(key: string, hold: Hold): Promise<void> {
 	}
 }
 
+/**
+ * A gated release still asks whether the pane exists: a pane that died with a prompt
+ * open fires no closing hook, and its messages must end (reported) instead of waiting
+ * forever. Not knowing is not "gone".
+ */
+async function paneGoneBehindPrompt(key: string, hold: Hold): Promise<boolean> {
+	if (!hold.alive) return false;
+	let alive = true;
+	try {
+		alive = await hold.alive();
+	} catch (err) {
+		log.warn("held agent message pane probe failed", { ...hold.context, error: String(err) });
+	}
+	if (alive) return false;
+	const task = taskOfKey(key);
+	if (task) agentPromptLedger.closePane(task, paneOfKey(key));
+	return true;
+}
+
+/** The pane died behind a prompt: its messages end here, said out loud, never typed. */
+function dropGoneHold(key: string, hold: Hold): void {
+	holds.delete(key);
+	if (hold.timer) clearTimeout(hold.timer);
+	log.warn("held agent messages dropped: the pane is gone", { ...hold.context, waiting: String(hold.deliveries.length) });
+	report(hold, {
+		kind: "dropped",
+		messages: messageCount(hold.deliveries),
+		why: "the agent pane is gone",
+		paths: batchPaths(hold.deliveries),
+	});
+	publishPromptHeldCount(taskOfKey(key));
+}
+
+/** How many messages wait behind an open prompt in this task's panes. */
+export function promptHeldAgentMessageCount(taskId: string): number {
+	let count = 0;
+	for (const [key, hold] of holds) {
+		if (hold.promptHeld && taskOfKey(key) === taskId) count += messageCount(hold.deliveries);
+	}
+	return count;
+}
+
+/** Told whenever a task's count of messages waiting behind a prompt changes. */
+export type PromptHeldCountListener = (taskId: string, count: number) => void;
+
+const promptHeldCountListeners = new Set<PromptHeldCountListener>();
+const publishedPromptHeldCounts = new Map<string, number>();
+
+export function onPromptHeldAgentMessageCount(listener: PromptHeldCountListener): () => void {
+	promptHeldCountListeners.add(listener);
+	return () => promptHeldCountListeners.delete(listener);
+}
+
+/** Every task with messages waiting behind a prompt, for a view that just opened. */
+export function promptHeldAgentMessageCounts(): Record<string, number> {
+	return Object.fromEntries(publishedPromptHeldCounts);
+}
+
+function publishPromptHeldCount(taskId: string | undefined): void {
+	if (!taskId) return;
+	const count = promptHeldAgentMessageCount(taskId);
+	if ((publishedPromptHeldCounts.get(taskId) ?? 0) === count) return;
+	if (count === 0) publishedPromptHeldCounts.delete(taskId);
+	else publishedPromptHeldCounts.set(taskId, count);
+	for (const listener of promptHeldCountListeners) {
+		try {
+			listener(taskId, count);
+		} catch (err) {
+			log.warn("held message count listener failed", { taskId: taskId.slice(0, 8), error: String(err) });
+		}
+	}
+}
+
+/**
+ * The last prompt in a pane closed: its waiting messages go out one quiet window from
+ * now, so the user sees his answer land before anything else is typed.
+ */
+agentPromptLedger.onPromptClosed((taskId, paneId) => {
+	const now = Date.now();
+	for (const [key, hold] of holds) {
+		if (!hold.promptHeld || hold.stranded || taskOfKey(key) !== taskId || paneOfKey(key) !== paneId) continue;
+		const delay = rearm(key, hold, now);
+		log.info("prompt closed; held agent messages go out after the quiet window", { ...hold.context, delayMs: String(delay) });
+	}
+});
+
+/**
+ * The user says the agent shows no prompt ("send now" on the waiting badge): forget the
+ * open prompts of every pane holding this task's messages, and deliver them now.
+ * Returns how many messages were released.
+ */
+export function sendHeldAgentMessagesNow(taskId: string): number {
+	let released = 0;
+	for (const [key, hold] of [...holds]) {
+		if (!hold.promptHeld || hold.stranded || taskOfKey(key) !== taskId) continue;
+		agentPromptLedger.closePane(taskId, paneOfKey(key));
+		released += messageCount(hold.deliveries);
+		log.info("held agent messages sent by the user's send-now", hold.context);
+		void release(key, hold);
+	}
+	return released;
+}
+
 /** Take out every message whose `verify` refuses this pane now, and say so for each one. */
 async function dropUnverified(hold: Hold): Promise<void> {
 	const kept: HeldDelivery[] = [];
@@ -631,6 +981,12 @@ function strand(key: string, hold: Hold, landedSteps: HeldDelivery[], rest: Held
  * Whether this pane's input box holds dev3 text that was never submitted. A direct
  * prompt must not be typed there: its Enter would submit that text and any draft behind it.
  */
+/** Whether this exact text already waits for the pane, so a repeated click queues no second copy. */
+export function agentMessageAlreadyHeld(key: string, text: string): boolean {
+	const hold = holds.get(key);
+	return hold !== undefined && unfold(hold.deliveries).some((delivery) => delivery.text === text);
+}
+
 export function hasStrandedAgentMessage(key: string): boolean {
 	return holds.get(key)?.stranded != null;
 }
@@ -644,5 +1000,8 @@ export function pendingAgentMessageHoldCount(): number {
 export function resetAgentMessageHolds(): void {
 	for (const hold of holds.values()) if (hold.timer) clearTimeout(hold.timer);
 	holds.clear();
+	publishedPromptHeldCounts.clear();
+	for (const pending of pendingHookClaims.values()) clearTimeout(pending.timer);
+	pendingHookClaims.clear();
 	lastHumanInputAt.clear();
 }

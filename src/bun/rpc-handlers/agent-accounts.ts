@@ -8,21 +8,27 @@ import type {
 	AgentAccount,
 	AgentAccountKind,
 	AgentAccountsState,
+	ClaudePickLaunch,
+	ClaudePickLaunches,
 	ClaudeSlotModels,
 	PinnedClaudeLogin,
 	ProjectClaudeLogin,
 } from "../../shared/agent-accounts";
 import type { ClaudeApiProfileDraft } from "../agent-accounts";
-import { isAgentDirAccountKind, isAutoAccountId, isRoutableAccountKind, parseEnvLines, shortCodexWorkspaceId, type RoutableAccountKind } from "../../shared/agent-accounts";
-import type { AutoAccountPreview } from "../../shared/account-routing";
+import { isAgentDirAccountKind, isAutoAccountId, isRoutableAccountKind, parseEnvLines, shortCodexWorkspaceId, type ProjectClaudeBackend, type RoutableAccountKind } from "../../shared/agent-accounts";
+import { exclusionKey, systemLoginExclusionKey, type AutoAccountPreview } from "../../shared/account-routing";
 import { previewAutoAccount as previewAutoAccountNow } from "../account-router";
 import { loadSettings, saveSettings } from "../settings";
 import { pinnedClaudeConfigDir } from "../../shared/claude-config-dir";
 import * as accounts from "../agent-accounts";
 import { ACCOUNT_LOGIN_SESSION_PREFIX, accountLogins } from "../account-login-terminal";
 import { getPtyPort } from "../pty-server";
+import { ptyWsUrl } from "../pty-server-access";
 import * as data from "../data";
 import { resolveProjectEnv } from "../repo-config";
+import { resolveClaudePickLaunch } from "../agents";
+import { resolveLaunchProject, rootProjectFor } from "../ops-worktree";
+import { claudeResumePickTarget } from "./tmux-pty/resume";
 import { homedir } from "node:os";
 import { log } from "./shared";
 
@@ -41,6 +47,11 @@ async function listAgentAccounts(): Promise<AgentAccountsState> {
 	const autoDefault = (await loadSettings()).autoAccountDefault;
 	if (autoDefault?.claude) state.claude.autoDefault = true;
 	if (autoDefault?.codex) state.codex.autoDefault = true;
+	const excluded = (await loadSettings()).autoAccountExclusions ?? [];
+	for (const kind of ["claude", "codex"] as const) {
+		const keys = excluded.filter((key) => key === systemLoginExclusionKey(kind) || state[kind].accounts.some((a) => a.id === key));
+		if (keys.length) state[kind].autoExcluded = keys;
+	}
 	log.info("← listAgentAccounts", {
 		claude: state.claude.accounts.length,
 		omp: state.omp.accounts.length,
@@ -150,7 +161,7 @@ async function restartAccountLogin(params: { loginId: string; remoteViewer: bool
 /** Loopback URL of a sign-in terminal; the browser transport swaps in its proxied `/pty`. */
 async function getAccountLoginPtyUrl(params: { sessionKey: string }): Promise<string> {
 	if (!params.sessionKey.startsWith(ACCOUNT_LOGIN_SESSION_PREFIX)) throw new Error("Not a sign-in terminal");
-	return `ws://localhost:${getPtyPort()}?session=${encodeURIComponent(params.sessionKey)}`;
+	return ptyWsUrl(getPtyPort(), params.sessionKey);
 }
 
 /** Keep a Claude sign-in's folder as an account without waiting for the login. */
@@ -200,6 +211,17 @@ async function setAutoAccountDefault(kind: RoutableAccountKind, on: boolean): Pr
 	await saveSettings({ ...settings, autoAccountDefault: Object.keys(next).length ? next : undefined });
 }
 
+async function setAutoAccountExcluded(params: { kind: AgentAccountKind; accountId: string | null; excluded: boolean }): Promise<void> {
+	log.info("→ setAutoAccountExcluded", { kind: params.kind, system: params.accountId === null, excluded: params.excluded });
+	if (!isRoutableAccountKind(params.kind)) throw new Error(`${params.kind} logins are not routed by Auto`);
+	const key = exclusionKey(params.kind, params.accountId);
+	const settings = await loadSettings();
+	const current = settings.autoAccountExclusions ?? [];
+	if (current.includes(key) === params.excluded) return;
+	const next = params.excluded ? [...current, key] : current.filter((k) => k !== key);
+	await saveSettings({ ...settings, autoAccountExclusions: next.length ? next : undefined });
+}
+
 /** What Auto would pick for a launch in this project right now. Reserves nothing. */
 async function previewAutoAccount(params: { kind: AgentAccountKind; projectId?: string | null }): Promise<AutoAccountPreview | null> {
 	if (!isRoutableAccountKind(params.kind)) return null;
@@ -219,17 +241,67 @@ async function renameAgentAccount(params: { kind: AgentAccountKind; accountId: s
 	log.info("← renameAgentAccount done");
 }
 
+/** The backend a project env puts Claude on in place of its folder's login, if any. */
+function projectClaudeBackend(env: Record<string, string>): ProjectClaudeBackend | null {
+	const on = (key: string) => !!env[key] && !/^(0|false)$/i.test(env[key]);
+	if (on("CLAUDE_CODE_USE_BEDROCK")) return "bedrock";
+	if (on("CLAUDE_CODE_USE_VERTEX")) return "vertex";
+	if (on("CLAUDE_CODE_USE_FOUNDRY")) return "foundry";
+	// The keys a named login drops at launch (the same predicate), so a fold never hides a difference.
+	const dropped = Object.keys(env).filter((key) => !!env[key] && accounts.isClaudeBackendKey(key) && !key.startsWith("CLAUDE_CODE_USE_"));
+	const authKeys: readonly string[] = accounts.CLAUDE_ENV_AUTH_KEYS;
+	if (dropped.some((key) => authKeys.includes(key) && key !== "ANTHROPIC_BASE_URL")) return "env-auth";
+	if (dropped.includes("ANTHROPIC_BASE_URL")) return "gateway";
+	return dropped.length > 0 ? "model" : null;
+}
+
 /** Which Claude login a project's sessions use. Read on demand so an edit to
  *  `.dev3/config*.json` shows on the next open of the launch dialog. */
 async function getProjectClaudeLogin(params: { projectId: string }): Promise<ProjectClaudeLogin> {
 	try {
 		const project = await data.getProject(params.projectId);
-		const configDir = pinnedClaudeConfigDir((await resolveProjectEnv(project)).CLAUDE_CONFIG_DIR, homedir(), project.path);
+		const env = await resolveProjectEnv(project);
+		const configDir = pinnedClaudeConfigDir(env.CLAUDE_CONFIG_DIR, homedir(), project.path);
 		if (!configDir) return { configDir: null, identity: null };
 		return { configDir, identity: accounts.readClaudeConfigDirIdentity(configDir) };
 	} catch (err) {
 		log.warn("getProjectClaudeLogin failed", { projectId: params.projectId, error: String(err) });
 		return { configDir: null, identity: null };
+	}
+}
+
+/** Where each launch-picker row runs a Claude session, from the launcher's own resolver. A resume
+ *  heals the task's first Claude pane the way the resume does, so the project folder holds a pick only
+ *  if it holds the conversation the resume will reopen; a pick the resume would refuse gets no row. */
+async function getClaudePickLaunches(params: { projectId: string; taskId?: string; resume?: boolean }): Promise<ClaudePickLaunches> {
+	try {
+		const project = await data.getProject(params.projectId);
+		const task = params.taskId ? await data.getTask(project, params.taskId) : null;
+		const worktreePath = task?.worktreePath ?? project.path;
+		const projectEnv = task
+			? await resolveProjectEnv(await resolveLaunchProject(project, task, worktreePath), worktreePath, { foreignCode: task.foreignCode })
+			: await resolveProjectEnv(project);
+		const projectPath = task ? rootProjectFor(project, task).path : project.path;
+		const target = task && params.resume ? claudeResumePickTarget(task) : null;
+		const launch = { projectEnv, projectPath, worktreePath, resume: params.resume === true, sessionId: target?.sessionId ?? undefined };
+		const backend = pinnedClaudeConfigDir(projectEnv.CLAUDE_CONFIG_DIR, homedir(), projectPath) ? projectClaudeBackend(projectEnv) : null;
+		const resolve = async (accountId: string | null | undefined): Promise<ClaudePickLaunch> => {
+			const pick = await resolveClaudePickLaunch(accountId, launch);
+			return { projectFolder: pick.projectFolder, backend: pick.keepsProjectBackend ? backend : null };
+		};
+		const picks: Record<string, ClaudePickLaunch> = {};
+		for (const account of (await accounts.listAgentAccounts()).claude.accounts) {
+			const pick = await resolve(account.id);
+			// `--continue` on another account opens that account's latest, so the resume refuses the switch
+			// unless the pick stays in the folder the pane ran in (assertAccountReachesPanes).
+			const switches = target !== null && account.id !== target.savedAccountId;
+			if (switches && target.agentLatest && !(target.savedAccountId === undefined && pick.projectFolder)) continue;
+			picks[account.id] = pick;
+		}
+		return { none: await resolve(undefined), accounts: picks };
+	} catch (err) {
+		log.warn("getClaudePickLaunches failed", { projectId: params.projectId, taskId: params.taskId?.slice(0, 8), error: String(err) });
+		throw err;
 	}
 }
 
@@ -244,7 +316,13 @@ async function listPinnedClaudeLogins(): Promise<PinnedClaudeLogin[]> {
 			if (!configDir) continue;
 			const entry = byDir.get(configDir);
 			if (entry) entry.projectNames.push(project.name);
-			else byDir.set(configDir, { configDir, identity: accounts.readClaudeConfigDirIdentity(configDir), projectNames: [project.name] });
+			else
+				byDir.set(configDir, {
+					configDir,
+					identity: accounts.readClaudeConfigDirIdentity(configDir),
+					projectNames: [project.name],
+					accountId: accounts.claudeAccountForConfigDir(configDir),
+				});
 		} catch (err) {
 			log.warn("listPinnedClaudeLogins: project env unreadable", { projectId: project.id, error: String(err) });
 		}
@@ -254,6 +332,7 @@ async function listPinnedClaudeLogins(): Promise<PinnedClaudeLogin[]> {
 
 export const agentAccountHandlers = {
 	getProjectClaudeLogin,
+	getClaudePickLaunches,
 	listPinnedClaudeLogins,
 	listAgentAccounts,
 	importAgentAccount,
@@ -268,6 +347,7 @@ export const agentAccountHandlers = {
 	closeAccountLogin,
 	addClaudeAccountWithoutLogin,
 	setActiveAgentAccount,
+	setAutoAccountExcluded,
 	previewAutoAccount,
 	removeAgentAccount,
 	renameAgentAccount,

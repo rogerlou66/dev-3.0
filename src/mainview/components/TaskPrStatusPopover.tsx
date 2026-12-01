@@ -1,5 +1,5 @@
 import { createPortal } from "react-dom";
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactElement } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import type { PRCheckInfo, RefreshTaskPrStatusResult, TaskPRBadgeInfo, TaskPullRequestRecord } from "../../shared/types";
 import { summarizeMergeability, type PRMergeabilityReason } from "../../shared/pr-status";
 import { api } from "../rpc";
@@ -10,11 +10,17 @@ import { computeBesidePosition, type RectLike } from "../utils/popoverPosition";
 import { useNarrowViewport } from "../hooks/useNarrowViewport";
 import { CAROUSEL_MAX_WIDTH } from "./MobileBoardCarousel";
 import BottomSheet from "./BottomSheet";
+import PrByline from "./PrByline";
 
 interface TaskPrStatusPopoverProps {
 	prInfo: TaskPRBadgeInfo;
-	projectId: string;
-	taskId: string;
+	/** The task whose polled PR status this is; with `projectId` it powers Refresh. */
+	projectId?: string;
+	taskId?: string;
+	/** Replaces the task-cache refresh, for a PR no task polls (a `<pr:N>` reference); resolves false when GitHub had nothing. */
+	onRefresh?: () => Promise<boolean>;
+	/** Called each time the popover or sheet opens, so a lazy owner can load `prInfo`. */
+	onOpen?: () => void;
 	/** When provided, the "N unresolved comments" row becomes a deep link that
 	 * opens the diff review at the first unresolved GitHub thread. */
 	onShowUnresolved?: () => void;
@@ -26,7 +32,8 @@ interface TaskPrStatusPopoverProps {
 	 * a PR the badge already colours merged as merely "unknown".
 	 */
 	displayState?: PRDisplayState;
-	children: ReactElement;
+	/** One or more triggers; several siblings share this single popover, placed beside all of them. */
+	children: ReactNode;
 }
 
 type RefreshNotice = Extract<RefreshTaskPrStatusResult["outcome"], "unavailable" | "not-found">;
@@ -150,19 +157,24 @@ function mergeReasonDetails(
 	return reasons;
 }
 
-function anchorRect(element: HTMLElement): RectLike {
-	const rect = element.getBoundingClientRect();
-	return {
-		top: rect.top,
-		left: rect.left,
-		right: rect.right,
-		bottom: rect.bottom,
-		width: rect.width,
-		height: rect.height,
-	};
+// The trigger wrapper is `display: contents` and has no box, so the anchor is the
+// union of its children: a badge cluster gets one card beside the whole row.
+function anchorRect(trigger: HTMLElement): RectLike {
+	const rects = Array.from(trigger.children, (child) => child.getBoundingClientRect())
+		.filter((rect) => rect.width > 0 || rect.height > 0);
+	if (rects.length === 0) rects.push(trigger.getBoundingClientRect());
+	const top = Math.min(...rects.map((rect) => rect.top));
+	const left = Math.min(...rects.map((rect) => rect.left));
+	const right = Math.max(...rects.map((rect) => rect.right));
+	const bottom = Math.max(...rects.map((rect) => rect.bottom));
+	return { top, left, right, bottom, width: right - left, height: bottom - top };
 }
 
-export default function TaskPrStatusPopover({ prInfo, projectId, taskId, onShowUnresolved, earlierPullRequests, displayState, children }: TaskPrStatusPopoverProps) {
+// Only one PR popover is open at a time: opening another closes this one at once,
+// instead of both lingering through the hover-out delay.
+let hideOpenPopover: (() => void) | null = null;
+
+export default function TaskPrStatusPopover({ prInfo, projectId, taskId, onRefresh, onOpen, onShowUnresolved, earlierPullRequests, displayState, children }: TaskPrStatusPopoverProps) {
 	const t = useT();
 	const narrow = useNarrowViewport(CAROUSEL_MAX_WIDTH);
 	const [open, setOpen] = useState(false);
@@ -178,6 +190,10 @@ export default function TaskPrStatusPopover({ prInfo, projectId, taskId, onShowU
 	const pointerInsideRef = useRef(false);
 	const openRef = useRef(false);
 	const refreshingRef = useRef(false);
+	const hideRef = useRef<() => void>(() => {});
+	const onOpenRef = useRef(onOpen);
+	onOpenRef.current = onOpen;
+	const canRefresh = !!onRefresh || !!(taskId && projectId);
 
 	const cancelHide = useCallback(() => {
 		if (hideTimerRef.current !== null) {
@@ -198,6 +214,7 @@ export default function TaskPrStatusPopover({ prInfo, projectId, taskId, onShowU
 		cancelAutoRefresh();
 		pointerInsideRef.current = false;
 		openRef.current = false;
+		if (hideOpenPopover === hideRef.current) hideOpenPopover = null;
 		setOpen(false);
 		setPosition(null);
 		setRefreshNotice(null);
@@ -205,8 +222,13 @@ export default function TaskPrStatusPopover({ prInfo, projectId, taskId, onShowU
 
 	useEffect(() => setRefreshNotice(null), [prInfo.number]);
 
+	hideRef.current = hide;
+
 	const show = useCallback(() => {
 		cancelHide();
+		if (hideOpenPopover && hideOpenPopover !== hideRef.current) hideOpenPopover();
+		hideOpenPopover = hideRef.current;
+		if (!openRef.current) onOpenRef.current?.();
 		openRef.current = true;
 		setOpen(true);
 	}, [cancelHide]);
@@ -220,23 +242,27 @@ export default function TaskPrStatusPopover({ prInfo, projectId, taskId, onShowU
 	}, [cancelHide, hide]);
 
 	const refresh = useCallback(async () => {
-		if (refreshingRef.current) return;
+		if (refreshingRef.current || !canRefresh) return;
 		autoRefreshAttemptedRef.current = true;
 		cancelAutoRefresh();
 		refreshingRef.current = true;
 		setRefreshing(true);
 		try {
-			const result = await api.request.refreshTaskPrStatus({ taskId, projectId });
-			const outcome = result?.outcome;
-			setRefreshNotice(outcome === "unavailable" || outcome === "not-found" ? outcome : null);
+			if (onRefresh) {
+				setRefreshNotice((await onRefresh()) ? null : "unavailable");
+			} else if (taskId && projectId) {
+				const result = await api.request.refreshTaskPrStatus({ taskId, projectId });
+				const outcome = result?.outcome;
+				setRefreshNotice(outcome === "unavailable" || outcome === "not-found" ? outcome : null);
+			}
 		} catch (error) {
 			setRefreshNotice(null);
-			toast.error(t("task.prRefreshFailed", { error: String(error) }), { taskId });
+			toast.error(t("task.prRefreshFailed", { error: String(error) }), taskId ? { taskId } : undefined);
 		} finally {
 			refreshingRef.current = false;
 			setRefreshing(false);
 		}
-	}, [cancelAutoRefresh, projectId, t, taskId]);
+	}, [canRefresh, cancelAutoRefresh, onRefresh, projectId, t, taskId]);
 
 	const scheduleAutoRefresh = useCallback(() => {
 		if (autoRefreshAttemptedRef.current || autoRefreshTimerRef.current !== null) return;
@@ -262,6 +288,7 @@ export default function TaskPrStatusPopover({ prInfo, projectId, taskId, onShowU
 	useEffect(() => () => {
 		cancelHide();
 		cancelAutoRefresh();
+		if (hideOpenPopover === hideRef.current) hideOpenPopover = null;
 	}, [cancelAutoRefresh, cancelHide]);
 
 	useEffect(() => {
@@ -381,6 +408,7 @@ export default function TaskPrStatusPopover({ prInfo, projectId, taskId, onShowU
 					{prInfo.isDraft && <span className="flex-shrink-0 rounded bg-fg-3/10 px-1.5 py-0.5 font-medium text-fg-2">{t("task.prDraft")}</span>}
 				</div>
 			)}
+			<PrByline prInfo={prInfo} className={sheet ? "mt-1" : "mt-0.5"} />
 
 			{prInfo.unresolvedCount != null && prInfo.unresolvedCount > 0 && (
 				onShowUnresolved ? (
@@ -528,7 +556,7 @@ export default function TaskPrStatusPopover({ prInfo, projectId, taskId, onShowU
 				</div>
 			)}
 
-			<div className="mt-3 flex flex-wrap items-center gap-1">
+			{canRefresh && <div className="mt-3 flex flex-wrap items-center gap-1">
 				<button
 					type="button"
 					onClick={() => void refresh()}
@@ -539,7 +567,7 @@ export default function TaskPrStatusPopover({ prInfo, projectId, taskId, onShowU
 					<span className={refreshing ? "animate-spin" : ""} style={{ fontFamily: "'JetBrainsMono Nerd Font Mono'" }}>{""}</span>
 					<span>{t(refreshing ? "task.prRefreshing" : "task.prRefresh")}</span>
 				</button>
-			</div>
+			</div>}
 		</>
 	);
 
@@ -552,11 +580,12 @@ export default function TaskPrStatusPopover({ prInfo, projectId, taskId, onShowU
 		return (
 			<span
 				ref={triggerRef}
-				className="inline-flex"
+				className="contents"
 				onClickCapture={(event) => {
 					if (!(event.target instanceof Node) || !triggerRef.current?.contains(event.target)) return;
 					event.preventDefault();
 					event.stopPropagation();
+					if (!sheetOpen) onOpenRef.current?.();
 					setSheetOpen(true);
 				}}
 				onClick={(event) => event.stopPropagation()}
@@ -573,7 +602,7 @@ export default function TaskPrStatusPopover({ prInfo, projectId, taskId, onShowU
 				>
 					<div className="text-sm">
 						{statusBody(true)}
-						<a
+						{prInfo.url && <a
 							href={prInfo.url}
 							target="_blank"
 							rel="noreferrer"
@@ -581,7 +610,7 @@ export default function TaskPrStatusPopover({ prInfo, projectId, taskId, onShowU
 						>
 							<span aria-hidden className="leading-none" style={{ fontFamily: "'JetBrainsMono Nerd Font Mono'" }}>{"\u{F0401}"}</span>
 							<span>{t("task.openPR", { number: String(prInfo.number) })}</span>
-						</a>
+						</a>}
 					</div>
 				</BottomSheet>
 			</span>
@@ -613,7 +642,7 @@ export default function TaskPrStatusPopover({ prInfo, projectId, taskId, onShowU
 	return (
 		<span
 			ref={triggerRef}
-			className="inline-flex"
+			className="contents"
 			onMouseEnter={handlePointerEnter}
 			onMouseLeave={handlePointerLeave}
 			onFocus={show}

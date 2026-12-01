@@ -26,7 +26,8 @@ import { artifactGroupKey } from "../shared/artifact-versions";
 import { DEV3_HOME } from "./paths";
 import { createZip } from "./zip";
 import { inlineHtmlSource } from "../shared/html-inline";
-import { projectSlug } from "./git";
+import { projectWorktreesRoot, storesInProject, type StorageProject } from "../shared/project-storage";
+import { toPosixSeparators } from "../shared/project-storage-key";
 import { TEXT_ARTIFACT_EXTS, textArtifactHtml } from "./text-artifact";
 import type { FileLinkScope } from "./file-links";
 import { FILE_LINK_PAGE_EXTS, fileLinkExt } from "../shared/file-link-types";
@@ -69,8 +70,8 @@ const ARTIFACT_THEME_CONTRACT = `<style data-dev3-artifact-shell>
 /** Validation failure surfaced verbatim by the CLI socket handler. */
 export class SharedArtifactError extends Error {}
 
-function artifactRoot(projectPath: string): string {
-	return `${DEV3_HOME}/worktrees/${projectSlug(projectPath)}/shared-artifacts`;
+function artifactRoot(project: StorageProject): string {
+	return `${projectWorktreesRoot(DEV3_HOME, project.path, storesInProject(project) ? "project" : undefined)}/shared-artifacts`;
 }
 
 function safeBasename(path: string): string {
@@ -114,13 +115,14 @@ export function injectArtifactThemeContract(source: string): string {
 }
 
 /**
- * Copy one HTML artifact plus optional local assets and build its ZIP bundle.
+ * Copy one HTML artifact plus optional local assets. The download ZIP is built on
+ * demand (`loadSharedArtifactDownload`), never stored: it would repeat every asset.
  *
  * One publish = one `shared-artifacts/<uuid>/` dir, unchanged by versioning:
  * grouping happens in the task record, never by reshaping the directory.
  */
 export function saveSharedArtifact(
-	projectPath: string,
+	project: StorageProject,
 	htmlPath: string,
 	assetPaths: string[],
 	title?: string,
@@ -184,7 +186,7 @@ export function saveSharedArtifact(
 	}
 
 	const id = crypto.randomUUID();
-	const dir = `${artifactRoot(projectPath)}/${id}`;
+	const dir = `${artifactRoot(project)}/${id}`;
 	const sourceName = safeBasename(htmlPath);
 	const htmlName = isText ? `${sourceName.slice(0, -sourceExt.length) || "artifact"}.html` : sourceName;
 	const storedPath = `${dir}/${htmlName}`;
@@ -219,16 +221,6 @@ export function saveSharedArtifact(
 			createdAt: Date.now(),
 			assets,
 		};
-		if (assets.length > 0) {
-			const bundlePath = `${dir}/${baseTitle}.zip`;
-			const zip = createZip([
-				{ name: htmlName, data: new TextEncoder().encode(html) },
-				...assets.map((asset) => ({ name: asset.name, data: new Uint8Array(readFileSync(asset.storedPath)) })),
-			]);
-			writeFileSync(bundlePath, zip);
-			record.bundlePath = bundlePath;
-			record.bundleBytes = zip.byteLength;
-		}
 		return record;
 	} catch (error) {
 		rmSync(dir, { recursive: true, force: true });
@@ -237,10 +229,18 @@ export function saveSharedArtifact(
 	}
 }
 
+const IN_PROJECT_ARTIFACT_RE = /\/\.dev3\/worktrees\/shared-artifacts\/[^/]+(?:\/|$)/;
+
+/** A stored path may sit under the home root or a project's in-project root, whichever created it. */
+function inProjectArtifactPath(path: string): boolean {
+	return IN_PROJECT_ARTIFACT_RE.test(toPosixSeparators(path));
+}
+
 function assertStoredArtifactRecord(artifact: SharedArtifact): string {
 	const worktreesRoot = `${resolvePath(DEV3_HOME, "worktrees")}${sep}`;
 	const storedPath = resolvePath(artifact.storedPath);
-	if (!isAbsolute(artifact.storedPath) || !storedPath.startsWith(worktreesRoot) || !storedPath.includes(`${sep}shared-artifacts${sep}`)) {
+	const homeStored = storedPath.startsWith(worktreesRoot) && storedPath.includes(`${sep}shared-artifacts${sep}`);
+	if (!isAbsolute(artifact.storedPath) || !(homeStored || inProjectArtifactPath(storedPath))) {
 		throw new SharedArtifactError("Invalid stored artifact path");
 	}
 	const dir = dirname(storedPath);
@@ -273,6 +273,8 @@ const ARTIFACT_DIR_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-
 export function sharedArtifactLinkScope(artifact: SharedArtifact): FileLinkScope {
 	// The record comes from the renderer, so only a real `<slug>/shared-artifacts/<uuid>/` folder of dev3's own qualifies.
 	const page = realpathSync.native(resolvePath(sharedArtifactHtmlPath(artifact)));
+	const inProjectFolder = IN_PROJECT_ARTIFACT_RE.test(toPosixSeparators(dirname(page)) + "/") && ARTIFACT_DIR_ID.test(basename(dirname(page)));
+	if (inProjectFolder && FILE_LINK_PAGE_EXTS.has(fileLinkExt(page))) return { kind: "dir", root: dirname(page), entry: basename(page) };
 	const parts = relative(realpathSync.native(resolvePath(DEV3_HOME, "worktrees")), dirname(page)).split(sep);
 	const ownFolder = parts.length === 3 && !parts[0].startsWith(".") && !isAbsolute(parts[0]) && parts[1] === "shared-artifacts" && ARTIFACT_DIR_ID.test(parts[2]);
 	if (!ownFolder || !FILE_LINK_PAGE_EXTS.has(fileLinkExt(page))) throw new SharedArtifactError("Invalid stored artifact path");
@@ -286,10 +288,10 @@ export function loadSharedArtifactContent(artifact: SharedArtifact): {
 } {
 	assertStoredArtifactRecord(artifact);
 	const html = readFileSync(artifact.storedPath, "utf8");
-	const assets = artifact.assets.map((asset) => {
-		const data = readFileSync(asset.storedPath);
-		return { name: asset.name, mime: asset.mime, data };
-	});
+	// The media cleanup deletes large clips after 60 days: the page still opens without them.
+	const assets = artifact.assets
+		.filter((asset) => existsSync(asset.storedPath))
+		.map((asset) => ({ name: asset.name, mime: asset.mime, data: readFileSync(asset.storedPath) }));
 	const assetsByName = new Map(assets.map((asset) => [asset.name, asset]));
 	const renderedDataUrls = new Map<string, string>();
 	const rendering = new Set<string>();
@@ -385,11 +387,13 @@ function escapeRegExp(text: string): string {
 function planSharedArtifactDownload(artifact: SharedArtifact): DownloadPlan {
 	const dir = assertStoredArtifactRecord(artifact);
 	const html = readFileSync(artifact.storedPath, "utf8");
-	if (artifact.assets.length === 0 || !artifact.bundlePath) return { kind: "html", html };
-	const media = artifact.assets.find((asset) => /^(?:video|audio)\//.test(asset.mime));
+	// The media cleanup may have deleted some assets: plan with the ones still on disk.
+	const present = artifact.assets.filter((asset) => existsSync(asset.storedPath));
+	if (present.length === 0) return { kind: "html", html };
+	const media = present.find((asset) => /^(?:video|audio)\//.test(asset.mime));
 	if (media) return { kind: "zip", reason: `${media.name} is video or audio` };
 
-	const byPath = new Map(artifact.assets.map((asset) => [resolvePath(asset.storedPath), asset]));
+	const byPath = new Map(present.map((asset) => [resolvePath(asset.storedPath), asset]));
 	const folded = inlineHtmlSource(html, dir, (path) => {
 		const asset = byPath.get(resolvePath(path));
 		return asset ? readFileSync(asset.storedPath) : null;
@@ -400,11 +404,21 @@ function planSharedArtifactDownload(artifact: SharedArtifact): DownloadPlan {
 	}
 	// A name right after a quote, `(` or `=` is a reference; prose and comments that
 	// merely mention it are not. Base64 has no ".", so data URIs never match.
-	for (const asset of artifact.assets) {
+	for (const asset of present) {
 		const leftover = new RegExp(`["'(=](?:\\.\\/)?${escapeRegExp(asset.name)}(?=["')?#\\s>])`);
 		if (leftover.test(folded.html)) return { kind: "zip", reason: `${asset.name} is still referenced as a file` };
 	}
 	return { kind: "html", html: folded.html };
+}
+
+/** The page plus every asset still on disk, at its relative path — what the stored ZIP used to hold. */
+function buildArtifactZip(artifact: SharedArtifact, html: string): Uint8Array {
+	return createZip([
+		{ name: artifact.name || basename(artifact.storedPath), data: new TextEncoder().encode(html) },
+		...artifact.assets
+			.filter((asset) => existsSync(asset.storedPath))
+			.map((asset) => ({ name: asset.name, data: new Uint8Array(readFileSync(asset.storedPath)) })),
+	]);
 }
 
 /** What the download button hands over — the viewer labels the button with it. */
@@ -432,8 +446,16 @@ export function sharedArtifactDownloadFile(artifact: SharedArtifact): SharedArti
 	const plan = planSharedArtifactDownload(artifact);
 	let path: string;
 	if (plan.kind === "zip") {
-		path = artifact.bundlePath!;
-	} else if (artifact.assets.length === 0 || !artifact.bundlePath) {
+		const zip = buildArtifactZip(artifact, readFileSync(artifact.storedPath, "utf8"));
+		const cacheDir = `${DEV3_HOME}/cache/artifact-downloads`;
+		mkdirSync(cacheDir, { recursive: true });
+		path = `${cacheDir}/${createHash("sha256").update(zip).digest("hex")}.zip`;
+		try {
+			writeFileSync(path, zip, { flag: "wx" });
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+		}
+	} else if (artifact.assets.length === 0) {
 		path = artifact.storedPath;
 	} else {
 		const cacheDir = `${DEV3_HOME}/cache/artifact-downloads`;

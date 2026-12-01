@@ -258,7 +258,7 @@ describe("confirmTaskCompletion", () => {
 
 			await confirmTaskCompletion(baseTask, project, "completed", t, undefined, { alwaysConfirm: true });
 
-			expect(mockedUnsavedWork).toHaveBeenCalledWith({ taskId: "t1", projectId: "p1" });
+			expect(mockedUnsavedWork).toHaveBeenCalledWith({ taskId: "t1", projectId: "p1", expectedAttachedRepo: null });
 			expect(mockedBranchStatus).not.toHaveBeenCalled();
 		});
 
@@ -311,6 +311,136 @@ describe("confirmTaskCompletion", () => {
 			const ok = await confirmTaskCompletion(baseTask, project, "completed", t, undefined, { alwaysConfirm: true });
 
 			expect(ok).toBe(false);
+		});
+	});
+	describe("Operations (virtual) tasks", () => {
+		const ops = { id: "p1", name: "Ops", path: "/ops", kind: "virtual" } as Project;
+
+		it("does not look at git for a plain Operations task", async () => {
+			const ok = await confirmTaskCompletion(baseTask, ops, "completed", t);
+
+			expect(ok).toBe(true);
+			expect(mockedBranchStatus).not.toHaveBeenCalled();
+			expect(mockedConfirm).not.toHaveBeenCalled();
+		});
+
+		it("does not stream a git check into the quick-complete dialog of a plain Operations task", async () => {
+			await confirmTaskCompletion(baseTask, ops, "completed", t, undefined, { alwaysConfirm: true });
+
+			expect(mockedUnsavedWork).not.toHaveBeenCalled();
+			expect(mockedConfirm.mock.calls[0]![0].deferred).toBeUndefined();
+		});
+
+		it("warns about unsaved work of a worktree-mode task like a git task", async () => {
+			const wtTask = { ...baseTask, attachedRepo: "/repo", opsWorktree: true } as Task;
+			await confirmTaskCompletion(wtTask, ops, "completed", t);
+
+			expect(mockedBranchStatus).toHaveBeenCalled();
+			expect(mockedConfirm).toHaveBeenCalledWith(expect.objectContaining({ message: expect.stringContaining("task.warnUncommitted") }));
+		});
+
+		it("checks a repo in the task's own folder through the local unsaved-work read, which answers nothing for a clone", async () => {
+			const inFolder = { ...baseTask, attachedRepo: "/wt/wt2" } as Task;
+			await confirmTaskCompletion(inFolder, ops, "completed", t);
+
+			expect(mockedUnsavedWork).toHaveBeenCalledWith({ taskId: "t1", projectId: "p1", expectedAttachedRepo: "/wt/wt2" });
+			expect(mockedBranchStatus).not.toHaveBeenCalled();
+			expect(mockedConfirm).toHaveBeenCalledWith(expect.objectContaining({ message: expect.stringContaining("task.attachedWorktreeNote") }));
+		});
+
+		it("shows the dialog as unknown, never lets the move through, when the local read of a repo in the folder fails", async () => {
+			mockedUnsavedWork.mockRejectedValueOnce(new Error("boom"));
+			const inFolder = { ...baseTask, attachedRepo: "/wt/wt2" } as Task;
+
+			await confirmTaskCompletion(inFolder, ops, "completed", t);
+
+			expect(mockedConfirm).toHaveBeenCalledWith(expect.objectContaining({ message: expect.stringContaining("task.branchStateUnknown") }));
+		});
+
+		it("streams the check into the quick-complete dialog for a repo in the task's own folder", async () => {
+			const inFolder = { ...baseTask, attachedRepo: "/wt/wt2" } as Task;
+			await confirmTaskCompletion(inFolder, ops, "cancelled", t, undefined, { alwaysConfirm: true });
+
+			expect(mockedUnsavedWork).toHaveBeenCalledWith({ taskId: "t1", projectId: "p1", expectedAttachedRepo: "/wt/wt2" });
+			expect(mockedConfirm.mock.calls[0]![0].deferred).toBeDefined();
+			expect(mockedConfirm.mock.calls[0]![0].message).toBe("task.attachedWorktreeNote");
+		});
+
+		it("reports the repo as checked only once its local unsaved-work read succeeded, on both paths", async () => {
+			const inFolder = { ...baseTask, attachedRepo: "/wt/wt2" } as Task;
+			const clean = { insertions: 0, deletions: 0, unpushed: 0, preservedOutsideBranch: false, ahead: 0, baseUnreachable: false };
+			// The dialog settles its deferred check before the user can confirm.
+			mockedConfirm.mockImplementation(async (options) => { await options.deferred?.promise.catch(() => {}); return true; });
+			const checked = vi.fn();
+
+			mockedUnsavedWork.mockResolvedValueOnce(clean);
+			await confirmTaskCompletion(inFolder, ops, "completed", t, undefined, { onAttachedRepoChecked: checked });
+			mockedUnsavedWork.mockResolvedValueOnce(clean);
+			await confirmTaskCompletion(inFolder, ops, "completed", t, undefined, { alwaysConfirm: true, onAttachedRepoChecked: checked });
+			expect(checked.mock.calls).toEqual([["/wt/wt2"], ["/wt/wt2"]]);
+
+			checked.mockClear();
+			mockedUnsavedWork.mockRejectedValueOnce(new Error("boom"));
+			await confirmTaskCompletion(inFolder, ops, "completed", t, undefined, { onAttachedRepoChecked: checked });
+			mockedUnsavedWork.mockRejectedValueOnce(new Error("boom"));
+			await confirmTaskCompletion(inFolder, ops, "completed", t, undefined, { alwaysConfirm: true, onAttachedRepoChecked: checked });
+			expect(checked).not.toHaveBeenCalled();
+		});
+
+		it("does not check a repo attached outside the task folder", async () => {
+			const ok = await confirmTaskCompletion({ ...baseTask, attachedRepo: "/repo" } as Task, ops, "completed", t);
+			expect(ok).toBe(true);
+			expect(mockedBranchStatus).not.toHaveBeenCalled();
+			expect(mockedUnsavedWork).not.toHaveBeenCalled();
+		});
+
+		it("asks before completing a worktree-mode task whose branch status cannot be read (drag path)", async () => {
+			mockedBranchStatus.mockRejectedValueOnce(new Error("Attached repository not found"));
+			const wtTask = { ...baseTask, attachedRepo: "/repo", opsWorktree: true } as Task;
+
+			await confirmTaskCompletion(wtTask, ops, "completed", t);
+
+			expect(mockedConfirm).toHaveBeenCalledWith(expect.objectContaining({ message: expect.stringContaining("task.branchStateUnknown") }));
+		});
+
+		it("still lets a git task through when its branch status cannot be read", async () => {
+			mockedBranchStatus.mockRejectedValueOnce(new Error("boom"));
+
+			expect(await confirmTaskCompletion(baseTask, project, "completed", t)).toBe(true);
+			expect(mockedConfirm).not.toHaveBeenCalled();
+		});
+
+		it("keeps the unsaved-work check for a worktree-mode task even when existingBranch is set", async () => {
+			const wtTask = { ...baseTask, attachedRepo: "/repo", opsWorktree: true, existingBranch: "master" } as Task;
+
+			await confirmTaskCompletion(wtTask, ops, "completed", t);
+			expect(mockedBranchStatus).toHaveBeenCalled();
+
+			await confirmTaskCompletion(wtTask, ops, "completed", t, undefined, { alwaysConfirm: true });
+			expect(mockedUnsavedWork).toHaveBeenCalledWith({ taskId: "t1", projectId: "p1", expectedAttachedRepo: "/repo" });
+		});
+	});
+
+	describe("where the one-click ask appears", () => {
+		it("opens beside the clicked control, with the full subject card", async () => {
+			const button = document.createElement("button");
+			document.body.appendChild(button);
+			await confirmTaskCompletion(baseTask, project, "completed", t, undefined, { alwaysConfirm: true, anchor: button });
+			const opts = mockedConfirm.mock.calls[0]![0];
+			expect(opts.anchor).toBe(button);
+			expect(opts.info?.body).toBe("Agent overview line");
+			button.remove();
+		});
+
+		it("falls back to the modal when the clicked control is gone", async () => {
+			const detached = document.createElement("button");
+			await confirmTaskCompletion(baseTask, project, "completed", t, undefined, { alwaysConfirm: true, anchor: detached });
+			expect(mockedConfirm.mock.calls[0]![0].anchor).toBeNull();
+		});
+
+		it("uses the modal when no control is given", async () => {
+			await confirmTaskCompletion(baseTask, project, "cancelled", t, undefined, { alwaysConfirm: true });
+			expect(mockedConfirm.mock.calls[0]![0].anchor).toBeNull();
 		});
 	});
 });

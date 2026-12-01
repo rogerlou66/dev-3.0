@@ -46,7 +46,8 @@ async function paneSessionAlreadyRecorded(
  * and the reporting CLI is the task's own agent — a new main entry. Anything else
  * is ambiguous and skipped. A no-op once the id is already recorded. Claude
  * takes a launch id, so only its recorded panes follow their own conversation
- * (`/clear`, `/resume`); see {@link placeRecordedPaneSession}.
+ * (`/clear`, `/resume`), and a paneless entry holding that id learns its pane;
+ * see {@link placeRecordedPaneSession}.
  *
  * The steady state is exactly that no-op — Codex fires this hook continuously for
  * the whole life of a session — so it is answered from the cached read BEFORE
@@ -88,7 +89,7 @@ export async function capturePaneSession(
 }
 
 /** The Codex stores the task's own agent may write to, besides the managed accounts. */
-async function taskCodexHomes(project: Project, task: Task): Promise<string[]> {
+export async function taskCodexHomes(project: Project, task: Task): Promise<string[]> {
 	if (!task.worktreePath) return [];
 	const agent = task.agentId ? (await agents.getAllAgents()).find((entry) => entry.id === task.agentId) : undefined;
 	try {
@@ -113,6 +114,7 @@ async function ownAgentPaneEntry(task: Task, harness: PromptSubmitHarness): Prom
 	const baseCommand = config?.baseCommandOverride || agent.baseCommand;
 	if (agentKey(baseCommand, agent.agentFamily) !== harness) return null;
 	return {
+		main: true,
 		agentCmd: baseCommand,
 		sessionId: null,
 		agentId: task.agentId,

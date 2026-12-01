@@ -53,6 +53,7 @@ export type Route =
 	| { screen: "changelog" }
 	| { screen: "stats" }
 	| { screen: "sessions"; scopeProjectId?: string }
+	| { screen: "library"; scopeProjectId?: string }
 	/**
 	 * Agent traffic. The id seeds the screen's scope filter with the project the
 	 * user came from; it is NOT a location, and the field is deliberately not
@@ -90,16 +91,28 @@ export interface AppState {
 	 * why `setTasks` replaces one project's slice instead of the whole list.
 	 */
 	currentProjectTasks: Task[];
+	/**
+	 * The last fetched task list per project, kept across board switches so a
+	 * board seen before renders at once while its refetch runs. Only projects
+	 * already fetched have an entry.
+	 */
+	taskSnapshots: Record<string, Task[]>;
 	loading: boolean;
 	bellCounts: Map<string, number>;
 	/**
 	 * Accumulated human-readable reasons per attention badge, set by repeated
-	 * `dev3 attention "reason"` calls. Keyed by task id, mirrors `bellCounts`
-	 * lifecycle (cleared when the badge is cleared). Repeated reasons are kept
-	 * once and moved to the newest position; terminal-bell badges / empty reasons
-	 * add nothing here.
+	 * `dev3 attention "reason"` calls and by the questions badge (its reason is
+	 * worded by the renderer). Keyed by task id, mirrors `bellCounts` lifecycle
+	 * (cleared when the badge is cleared). Repeated reasons are kept once and
+	 * moved to the newest position; empty reasons add nothing here.
 	 */
 	bellReasons: Map<string, string[]>;
+	/**
+	 * The part of a task's badge that came from entering User questions: how many
+	 * increments and the worded reason. Taken back off when the task leaves that
+	 * column, so a resumed task does not keep saying it waits for an answer.
+	 */
+	questionBells: Map<string, { count: number; reason: string }>;
 	taskPorts: Map<string, PortInfo[]>;
 	/** Live dev-server state per task, feeding the dev control on the Kanban card. */
 	taskDevServers: Map<string, DevServerSummary>;
@@ -119,9 +132,11 @@ export const initialState: AppState = {
 	historyIndex: 0,
 	projects: [],
 	currentProjectTasks: [],
+	taskSnapshots: {},
 	loading: true,
 	bellCounts: new Map(),
 	bellReasons: new Map(),
+	questionBells: new Map(),
 	taskPorts: new Map(),
 	taskDevServers: new Map(),
 	taskResourceUsage: new Map(),
@@ -133,6 +148,11 @@ export function routeTaskId(route: Route): string | null {
 	if (route.screen === "task") return route.taskId;
 	if (route.screen === "project" && route.activeTaskId) return route.activeTaskId;
 	return null;
+}
+
+/** True on the Active Tasks layout (a task picked or not) and on a full-page task. */
+export function routeIsTaskView(route: Route): boolean {
+	return route.screen === "task" || (route.screen === "project" && (Boolean(route.activeTaskId) || Boolean(route.taskView)));
 }
 
 /** The inline-diff request a route carries, or null when the diff is closed. */
@@ -352,7 +372,7 @@ function bumpMru(mru: string[], route: Route): string[] {
 // ---- Actions ----
 
 export type AppAction =
-	| { type: "navigate"; route: Route }
+	| ({ type: "navigate"; route: Route } & NavigateOptions)
 	| { type: "goBack" }
 	| { type: "goForward" }
 	| { type: "openTaskDiff"; request: TaskInlineDiffRequest }
@@ -369,8 +389,9 @@ export type AppAction =
 	| { type: "removeProject"; projectId: string }
 	| { type: "updateProject"; project: Project }
 	| { type: "setLoading"; loading: boolean }
-	| { type: "addBell"; taskId: string; reason?: string; force?: boolean }
+	| { type: "addBell"; taskId: string; reason?: string; force?: boolean; questions?: boolean }
 	| { type: "clearBell"; taskId: string }
+	| { type: "removeBellReason"; taskId: string; reason: string }
 	| { type: "setPorts"; taskId: string; ports: PortInfo[] }
 	| { type: "clearPorts"; taskId: string }
 	| { type: "setDevServer"; summary: DevServerSummary }
@@ -383,37 +404,59 @@ export type AppAction =
  * is now focused on. Returns the same map references untouched when there is
  * nothing to clear, so callers can spread them without forcing a re-render.
  */
-function clearBellForRoute(
-	bellCounts: Map<string, number>,
-	bellReasons: Map<string, string[]>,
-	route: Route,
-): { bellCounts: Map<string, number>; bellReasons: Map<string, string[]> } {
+type BellMaps = Pick<AppState, "bellCounts" | "bellReasons" | "questionBells">;
+
+function withoutKey<V>(map: Map<string, V>, key: string): Map<string, V> {
+	if (!map.has(key)) return map;
+	const next = new Map(map);
+	next.delete(key);
+	return next;
+}
+
+function clearBellForRoute(state: BellMaps, route: Route): BellMaps {
 	let focusedTaskId: string | null = null;
 	if (route.screen === "task") focusedTaskId = route.taskId;
 	else if (route.screen === "project" && route.activeTaskId) focusedTaskId = route.activeTaskId;
 
-	if (!focusedTaskId) return { bellCounts, bellReasons };
+	if (!focusedTaskId) return { bellCounts: state.bellCounts, bellReasons: state.bellReasons, questionBells: state.questionBells };
+	return {
+		bellCounts: withoutKey(state.bellCounts, focusedTaskId),
+		bellReasons: withoutKey(state.bellReasons, focusedTaskId),
+		questionBells: withoutKey(state.questionBells, focusedTaskId),
+	};
+}
 
-	const nextCounts = bellCounts.has(focusedTaskId) ? new Map(bellCounts) : bellCounts;
-	if (nextCounts !== bellCounts) nextCounts.delete(focusedTaskId);
-
-	const nextReasons = bellReasons.has(focusedTaskId) ? new Map(bellReasons) : bellReasons;
-	if (nextReasons !== bellReasons) nextReasons.delete(focusedTaskId);
-
-	return { bellCounts: nextCounts, bellReasons: nextReasons };
+/** Take the User questions share of a badge back off a task that left that column. */
+function dropQuestionBell(state: AppState, task: Task): AppState {
+	const share = state.questionBells.get(task.id);
+	if (!share || task.status === "user-questions") return state;
+	const bellCounts = new Map(state.bellCounts);
+	const remaining = (bellCounts.get(task.id) ?? 0) - share.count;
+	if (remaining > 0) bellCounts.set(task.id, remaining);
+	else bellCounts.delete(task.id);
+	const bellReasons = new Map(state.bellReasons);
+	const reasons = (bellReasons.get(task.id) ?? []).filter((reason) => reason !== share.reason);
+	if (reasons.length > 0) bellReasons.set(task.id, reasons);
+	else bellReasons.delete(task.id);
+	return { ...state, bellCounts, bellReasons, questionBells: withoutKey(state.questionBells, task.id) };
 }
 
 function normalizeProjectPath(path: string): string {
 	return path.replace(/\/+$/, "");
 }
 
+/** `inheritSpace: false` marks a project SWITCH: it lands on that project alone, never on the space board left behind. */
+export interface NavigateOptions {
+	inheritSpace?: boolean;
+}
+
 /** Push `route` onto the history stack, truncating any forward entries. */
-function pushRoute(state: AppState, requested: Route): AppState {
+function pushRoute(state: AppState, requested: Route, inherit = true): AppState {
 	// Inheritance happens here and not in stepHistory/replaceRoute: Back and
 	// Forward must replay stored routes verbatim, or the stack stops matching
 	// where the user has been.
-	const route = inheritSpace(state.route, requested);
-	const { bellCounts, bellReasons } = clearBellForRoute(state.bellCounts, state.bellReasons, route);
+	const route = inherit ? inheritSpace(state.route, requested) : requested;
+	const { bellCounts, bellReasons, questionBells } = clearBellForRoute(state, route);
 	// Truncate any forward history beyond the current index, then push
 	const base = state.routeHistory.slice(0, state.historyIndex + 1);
 	base.push(route);
@@ -426,6 +469,7 @@ function pushRoute(state: AppState, requested: Route): AppState {
 		historyIndex: routeHistory.length - 1,
 		bellCounts,
 		bellReasons,
+		questionBells,
 		taskMru: bumpMru(state.taskMru, route),
 		currentProjectTasks: boardScopeKey(state.route) === boardScopeKey(route) ? state.currentProjectTasks : [],
 	};
@@ -442,23 +486,111 @@ function replaceRoute(state: AppState, route: Route): AppState {
 function stepHistory(state: AppState, newIndex: number): AppState {
 	if (newIndex < 0 || newIndex >= state.routeHistory.length) return state;
 	const route = state.routeHistory[newIndex];
-	const { bellCounts, bellReasons } = clearBellForRoute(state.bellCounts, state.bellReasons, route);
+	const { bellCounts, bellReasons, questionBells } = clearBellForRoute(state, route);
 	return {
 		...state,
 		route,
 		historyIndex: newIndex,
 		bellCounts,
 		bellReasons,
+		questionBells,
 		taskMru: bumpMru(state.taskMru, route),
 		currentProjectTasks:
 			boardScopeKey(state.route) === boardScopeKey(route) ? state.currentProjectTasks : [],
 	};
 }
 
+/** Upsert `tasks` into the snapshots that already exist for their projects. */
+function upsertIntoSnapshots(snapshots: Record<string, Task[]>, tasks: Task[]): Record<string, Task[]> {
+	let next = snapshots;
+	for (const task of tasks) {
+		const list = next[task.projectId];
+		if (!list) continue;
+		const index = list.findIndex((t) => t.id === task.id);
+		if (list[index] === task) continue;
+		const updated = index === -1 ? [...list, task] : list.map((t, i) => (i === index ? task : t));
+		if (next === snapshots) next = { ...snapshots };
+		next[task.projectId] = updated;
+	}
+	return next;
+}
+
+/** Drop task ids from one project's snapshot, or from every snapshot when `projectId` is null. */
+function dropFromSnapshots(
+	snapshots: Record<string, Task[]>,
+	taskIds: Set<string>,
+	projectId: string | null,
+): Record<string, Task[]> {
+	let next = snapshots;
+	for (const [id, list] of Object.entries(snapshots)) {
+		if (projectId !== null && id !== projectId) continue;
+		if (!list.some((t) => taskIds.has(t.id))) continue;
+		if (next === snapshots) next = { ...snapshots };
+		next[id] = list.filter((t) => !taskIds.has(t.id));
+	}
+	return next;
+}
+
+/** Keeps `taskSnapshots` in step with the actions that change tasks; board scope does not apply here. */
+function reduceSnapshots(snapshots: Record<string, Task[]>, action: AppAction): Record<string, Task[]> {
+	switch (action.type) {
+		case "setTasks":
+			return { ...snapshots, [action.projectId]: action.tasks };
+		case "updateTask": {
+			let next = snapshots;
+			for (const [projectId, list] of Object.entries(snapshots)) {
+				if (projectId !== action.task.projectId && list.some((t) => t.id === action.task.id)) {
+					next = dropFromSnapshots(next, new Set([action.task.id]), projectId);
+				}
+			}
+			return upsertIntoSnapshots(next, [action.task]);
+		}
+		case "addTask":
+			return upsertIntoSnapshots(snapshots, [action.task]);
+		case "removeTask":
+			return dropFromSnapshots(snapshots, new Set([action.taskId]), action.projectId ?? null);
+		case "spawnVariants": {
+			const ids = new Set([action.sourceTaskId, ...action.variants.map((v) => v.id)]);
+			const projectIds = new Set(action.variants.map((v) => v.projectId));
+			let next = snapshots;
+			for (const projectId of projectIds) next = dropFromSnapshots(next, ids, projectId);
+			return upsertIntoSnapshots(next, action.variants);
+		}
+		case "addAttempts": {
+			const attemptIds = new Set(action.newAttempts.map((v) => v.id));
+			const projectIds = new Set([action.updatedSource.projectId, ...action.newAttempts.map((v) => v.projectId)]);
+			let next = snapshots;
+			for (const projectId of projectIds) {
+				const list = snapshots[projectId];
+				const attempts = action.newAttempts.filter((v) => v.projectId === projectId);
+				if (!list || (attempts.length === 0 && !list.some((t) => t.id === action.sourceTaskId || attemptIds.has(t.id)))) continue;
+				const kept = list
+					.filter((t) => !attemptIds.has(t.id))
+					.map((t) => (t.id === action.sourceTaskId ? action.updatedSource : t));
+				if (next === snapshots) next = { ...snapshots };
+				next[projectId] = [...kept, ...attempts];
+			}
+			return next;
+		}
+		case "removeProject": {
+			if (!(action.projectId in snapshots)) return snapshots;
+			const { [action.projectId]: _removed, ...rest } = snapshots;
+			return rest;
+		}
+		default:
+			return snapshots;
+	}
+}
+
 export function reducer(state: AppState, action: AppAction): AppState {
+	const taskSnapshots = reduceSnapshots(state.taskSnapshots, action);
+	return reduceBoard(taskSnapshots === state.taskSnapshots ? state : { ...state, taskSnapshots }, action);
+}
+
+function reduceBoard(state: AppState, action: AppAction): AppState {
 	switch (action.type) {
 		case "navigate":
-			return pushRoute(state, action.route);
+			return pushRoute(state, action.route, action.inheritSpace !== false);
 		case "goBack":
 			return stepHistory(state, state.historyIndex - 1);
 		case "goForward":
@@ -512,20 +644,21 @@ export function reducer(state: AppState, action: AppAction): AppState {
 			return { ...state, currentProjectTasks: others.length > 0 ? [...others, ...action.tasks] : action.tasks };
 		}
 		case "updateTask": {
-			const exists = state.currentProjectTasks.some((t) => t.id === action.task.id);
+			const next = dropQuestionBell(state, action.task);
+			const exists = next.currentProjectTasks.some((t) => t.id === action.task.id);
 			if (exists) {
 				return {
-					...state,
-					currentProjectTasks: state.currentProjectTasks.map((t) =>
+					...next,
+					currentProjectTasks: next.currentProjectTasks.map((t) =>
 						t.id === action.task.id ? action.task : t,
 					),
 				};
 			}
 			// New task (e.g. created via CLI) — add only if this board holds it.
-			if (!acceptsTaskFrom(state, action.task.projectId)) return state;
+			if (!acceptsTaskFrom(next, action.task.projectId)) return next;
 			return {
-				...state,
-				currentProjectTasks: [...state.currentProjectTasks, action.task],
+				...next,
+				currentProjectTasks: [...next.currentProjectTasks, action.task],
 			};
 		}
 		case "addTask":
@@ -631,8 +764,14 @@ export function reducer(state: AppState, action: AppAction): AppState {
 			}
 			const bellCounts = new Map(state.bellCounts);
 			bellCounts.set(action.taskId, (bellCounts.get(action.taskId) ?? 0) + 1);
-			// Only attention calls carry a reason; bare terminal bells don't.
+			// Only some badges carry a reason (`dev3 attention`, entering User questions).
 			const trimmed = action.reason?.trim();
+			const questionBells = action.questions && trimmed
+				? new Map(state.questionBells).set(action.taskId, {
+					count: (state.questionBells.get(action.taskId)?.count ?? 0) + 1,
+					reason: trimmed,
+				})
+				: state.questionBells;
 			if (!trimmed) {
 				return { ...state, bellCounts };
 			}
@@ -644,14 +783,31 @@ export function reducer(state: AppState, action: AppAction): AppState {
 				trimmed,
 			].slice(-MAX_ATTENTION_REASONS);
 			bellReasons.set(action.taskId, nextList);
-			return { ...state, bellCounts, bellReasons };
+			return { ...state, bellCounts, bellReasons, questionBells };
 		}
 		case "clearBell": {
 			if (!state.bellCounts.has(action.taskId) && !state.bellReasons.has(action.taskId)) return state;
-			const bellCounts = new Map(state.bellCounts);
-			bellCounts.delete(action.taskId);
+			return {
+				...state,
+				bellCounts: withoutKey(state.bellCounts, action.taskId),
+				bellReasons: withoutKey(state.bellReasons, action.taskId),
+				questionBells: withoutKey(state.questionBells, action.taskId),
+			};
+		}
+		case "removeBellReason": {
+			// Withdraws one bell whose cause went away (an offer answered on another
+			// client), leaving every other bell on the task ringing.
+			const reasons = state.bellReasons.get(action.taskId);
+			const trimmed = action.reason.trim();
+			if (!reasons?.includes(trimmed)) return state;
 			const bellReasons = new Map(state.bellReasons);
-			bellReasons.delete(action.taskId);
+			const rest = reasons.filter((reason) => reason !== trimmed);
+			if (rest.length > 0) bellReasons.set(action.taskId, rest);
+			else bellReasons.delete(action.taskId);
+			const bellCounts = new Map(state.bellCounts);
+			const count = (bellCounts.get(action.taskId) ?? 1) - 1;
+			if (count > 0) bellCounts.set(action.taskId, count);
+			else bellCounts.delete(action.taskId);
 			return { ...state, bellCounts, bellReasons };
 		}
 		case "setPorts": {

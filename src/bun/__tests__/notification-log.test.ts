@@ -11,14 +11,20 @@ vi.mock("../logger", () => ({
 
 import {
 	NOTIFICATION_LOG_MAX_ROW_BYTES,
-	NOTIFICATION_LOG_RETENTION_DAYS,
 	NOTIFICATION_LOG_TRUNCATION_MARK,
 	NOTIFICATION_LOG_VERSION,
 	parseNotificationLogRow,
 	serializeNotificationLogRow,
 	type NotificationLogInput,
 } from "../../shared/notification-log";
-import { appendNotificationLog, notificationLogDir, pruneNotificationLog, resetNotificationLogPruneState } from "../notification-log";
+import { DEFAULT_LOG_RETENTION_DAYS } from "../../shared/log-retention";
+import {
+	appendNotificationLog,
+	notificationLogDir,
+	pruneNotificationLog,
+	readNotificationLog,
+	resetNotificationLogPruneState,
+} from "../notification-log";
 
 function makeRow(overrides: Partial<NotificationLogInput> = {}): NotificationLogInput {
 	return {
@@ -43,6 +49,7 @@ function readDay(day: string): string[] {
 }
 
 beforeEach(() => {
+	rmSync(`${home}/settings.json`, { force: true });
 	resetNotificationLogPruneState();
 	rmSync(notificationLogDir(), { recursive: true, force: true });
 });
@@ -52,10 +59,13 @@ afterEach(() => {
 });
 
 describe("notification log rows", () => {
-	it("round-trips a row through serialize and parse", () => {
+	it("round-trips a row through serialize and parse, keeping a queued row's suppression sources", () => {
 		const input = makeRow();
-		const parsed = parseNotificationLogRow(serializeNotificationLogRow(input));
-		expect(parsed).toEqual({ v: NOTIFICATION_LOG_VERSION, ...input });
+		expect(parseNotificationLogRow(serializeNotificationLogRow(input))).toEqual({ v: NOTIFICATION_LOG_VERSION, ...input });
+		const queued = parseNotificationLogRow(
+			serializeNotificationLogRow(makeRow({ outcome: "queued", suppressedBy: ["focusMode", "terminalImmersive"] })),
+		);
+		expect(queued?.suppressedBy).toEqual(["focusMode", "terminalImmersive"]);
 	});
 
 	it("serialises to exactly one line", () => {
@@ -64,59 +74,37 @@ describe("notification log rows", () => {
 		expect(line.slice(0, -1)).not.toContain("\n");
 	});
 
-	it("keeps a queued row's suppression sources", () => {
-		const parsed = parseNotificationLogRow(
-			serializeNotificationLogRow(makeRow({ outcome: "queued", suppressedBy: ["focusMode", "terminalImmersive"] })),
-		);
-		expect(parsed?.suppressedBy).toEqual(["focusMode", "terminalImmersive"]);
-	});
-
-	it("clips an oversized message but keeps every other field", () => {
+	it("clips an oversized message but keeps every other field, never cutting a multi-byte character in half", () => {
 		const line = serializeNotificationLogRow(makeRow({ message: "x".repeat(NOTIFICATION_LOG_MAX_ROW_BYTES * 2) }));
 		expect(new TextEncoder().encode(line).length).toBeLessThanOrEqual(NOTIFICATION_LOG_MAX_ROW_BYTES);
 		const parsed = parseNotificationLogRow(line);
 		expect(parsed?.message.endsWith(NOTIFICATION_LOG_TRUNCATION_MARK)).toBe(true);
 		expect(parsed?.outcome).toBe("delivered");
 		expect(parsed?.taskSeq).toBe(1813);
+
+		const cyrillic = serializeNotificationLogRow(makeRow({ message: "ё".repeat(NOTIFICATION_LOG_MAX_ROW_BYTES) }));
+		const cyrillicParsed = parseNotificationLogRow(cyrillic);
+		expect(cyrillicParsed?.message).not.toContain("�");
+		expect(JSON.parse(cyrillic.trim()).message).toBe(cyrillicParsed?.message);
 	});
 
-	it("never cuts a multi-byte character in half", () => {
-		const line = serializeNotificationLogRow(makeRow({ message: "ё".repeat(NOTIFICATION_LOG_MAX_ROW_BYTES) }));
-		const parsed = parseNotificationLogRow(line);
-		expect(parsed?.message).not.toContain("�");
-		expect(JSON.parse(line.trim()).message).toBe(parsed?.message);
-	});
-
-	it("rejects a torn line instead of throwing", () => {
+	it("rejects a torn line, or a row missing the facts that make it a notification, instead of throwing", () => {
 		const line = serializeNotificationLogRow(makeRow());
 		expect(parseNotificationLogRow(line.slice(0, 30))).toBeNull();
 		expect(parseNotificationLogRow("")).toBeNull();
 		expect(parseNotificationLogRow("null")).toBeNull();
-	});
-
-	it("rejects a row missing the facts that make it a notification", () => {
 		expect(parseNotificationLogRow(JSON.stringify({ at: "now", message: "hi", mode: "toast", level: "info" }))).toBeNull();
 		expect(parseNotificationLogRow(JSON.stringify({ message: "hi", mode: "toast", level: "info", outcome: "delivered" }))).toBeNull();
 	});
 });
 
 describe("notification log on disk", () => {
-	it("appends into a day-file named for the local day", () => {
-		appendNotificationLog(makeRow(), new Date(2026, 8, 7, 23, 30));
-		expect(readdirSync(notificationLogDir())).toEqual(["2026-09-07.jsonl"]);
-		expect(JSON.parse(readDay("2026-09-07")[0]).message).toBe("build green");
-	});
-
-	it("appends rather than overwriting", () => {
-		const day = new Date(2026, 8, 7, 9, 0);
-		appendNotificationLog(makeRow({ message: "first" }), day);
-		appendNotificationLog(makeRow({ message: "second" }), day);
-		expect(readDay("2026-09-07").map((line) => JSON.parse(line).message)).toEqual(["first", "second"]);
-	});
-
-	it("writes the file 0600", () => {
-		appendNotificationLog(makeRow(), new Date(2026, 8, 7));
+	it("appends, never overwrites, into a 0600 day-file named for the local day", () => {
 		const { statSync } = require("node:fs");
+		appendNotificationLog(makeRow({ message: "first" }), new Date(2026, 8, 7, 23, 30));
+		appendNotificationLog(makeRow({ message: "second" }), new Date(2026, 8, 7, 9, 0));
+		expect(readdirSync(notificationLogDir())).toEqual(["2026-09-07.jsonl"]);
+		expect(readDay("2026-09-07").map((line) => JSON.parse(line).message)).toEqual(["first", "second"]);
 		expect(statSync(`${notificationLogDir()}/2026-09-07.jsonl`).mode & 0o777).toBe(0o600);
 	});
 
@@ -131,8 +119,8 @@ describe("notification log on disk", () => {
 		const now = new Date(2026, 8, 7);
 		mkdirSync(notificationLogDir(), { recursive: true });
 		const dayMs = 24 * 60 * 60 * 1000;
-		const oldest = new Date(now.getTime() - (NOTIFICATION_LOG_RETENTION_DAYS - 1) * dayMs);
-		const expired = new Date(now.getTime() - NOTIFICATION_LOG_RETENTION_DAYS * dayMs);
+		const oldest = new Date(now.getTime() - (DEFAULT_LOG_RETENTION_DAYS - 1) * dayMs);
+		const expired = new Date(now.getTime() - DEFAULT_LOG_RETENTION_DAYS * dayMs);
 		const stamp = (date: Date) =>
 			`${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
 		for (const date of [oldest, expired]) {
@@ -140,14 +128,70 @@ describe("notification log on disk", () => {
 		}
 		appendFileSync(`${notificationLogDir()}/notes.txt`, "not a day file\n");
 
-		expect(pruneNotificationLog(now)).toBe(1);
+		expect(pruneNotificationLog(DEFAULT_LOG_RETENTION_DAYS, now)).toBe(1);
 		const left = readdirSync(notificationLogDir());
 		expect(left).toContain(`${stamp(oldest)}.jsonl`);
 		expect(left).not.toContain(`${stamp(expired)}.jsonl`);
 		expect(left).toContain("notes.txt");
 	});
 
+	it("deletes nothing for a window beyond the Date range", () => {
+		mkdirSync(notificationLogDir(), { recursive: true });
+		appendFileSync(`${notificationLogDir()}/2001-01-01.jsonl`, "{}\n");
+		expect(pruneNotificationLog(1e9, new Date(2026, 8, 7))).toBe(0);
+		expect(readdirSync(notificationLogDir())).toEqual(["2001-01-01.jsonl"]);
+	});
+
+	it("keeps a longer window when the retention is raised, and everything when it is forever", () => {
+		const now = new Date(2026, 8, 7);
+		mkdirSync(notificationLogDir(), { recursive: true });
+		const dayMs = 24 * 60 * 60 * 1000;
+		const stamp = (date: Date) =>
+			`${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
+		const at = (daysAgo: number) => `${notificationLogDir()}/${stamp(new Date(now.getTime() - daysAgo * dayMs))}.jsonl`;
+		for (const daysAgo of [89, 90, 400]) appendFileSync(at(daysAgo), "{}\n");
+
+		expect(pruneNotificationLog(null, now)).toBe(0);
+		expect(readdirSync(notificationLogDir())).toHaveLength(3);
+		expect(pruneNotificationLog(90, now)).toBe(2);
+		expect(readdirSync(notificationLogDir())).toEqual([at(89).split("/").pop()]);
+	});
+
+	it("reads the configured retention for the daily prune and for the page", () => {
+		mkdirSync(notificationLogDir(), { recursive: true });
+		writeFileSync(`${home}/settings.json`, JSON.stringify({ logRetentionDays: "forever" }));
+		try {
+			appendFileSync(`${notificationLogDir()}/2001-01-01.jsonl`, "{}\n");
+			appendNotificationLog(makeRow(), new Date(2026, 8, 7));
+			expect(readdirSync(notificationLogDir())).toContain("2001-01-01.jsonl");
+			expect(readNotificationLog().retentionDays).toBeNull();
+		} finally {
+			rmSync(`${home}/settings.json`, { force: true });
+		}
+	});
+
+	it("skips the whole day's prune while settings.json is unreadable and prunes on the next day once it is fixed", () => {
+		mkdirSync(notificationLogDir(), { recursive: true });
+		appendFileSync(`${notificationLogDir()}/2001-01-01.jsonl`, "{}\n");
+		try {
+			for (const broken of ["{ not json", JSON.stringify({ logRetentionDays: "abc" })]) {
+				writeFileSync(`${home}/settings.json`, broken);
+				appendNotificationLog(makeRow(), new Date(2026, 8, 7, 8, 0));
+				expect(readdirSync(notificationLogDir())).toContain("2001-01-01.jsonl");
+			}
+
+			writeFileSync(`${home}/settings.json`, JSON.stringify({ autoCleanupTaskHistory: true }));
+			appendNotificationLog(makeRow(), new Date(2026, 8, 7, 9, 0));
+			expect(readdirSync(notificationLogDir())).toContain("2001-01-01.jsonl");
+			appendNotificationLog(makeRow(), new Date(2026, 8, 8, 9, 0));
+			expect(readdirSync(notificationLogDir())).not.toContain("2001-01-01.jsonl");
+		} finally {
+			rmSync(`${home}/settings.json`, { force: true });
+		}
+	});
+
 	it("prunes once per day, not on every append", () => {
+		writeFileSync(`${home}/settings.json`, JSON.stringify({ autoCleanupTaskHistory: true }));
 		const day = new Date(2026, 8, 7, 8, 0);
 		mkdirSync(notificationLogDir(), { recursive: true });
 		appendFileSync(`${notificationLogDir()}/2020-01-01.jsonl`, "{}\n");
@@ -157,5 +201,13 @@ describe("notification log on disk", () => {
 		appendFileSync(`${notificationLogDir()}/2020-01-02.jsonl`, "{}\n");
 		appendNotificationLog(makeRow(), new Date(2026, 8, 7, 9, 0));
 		expect(readdirSync(notificationLogDir())).toContain("2020-01-02.jsonl");
+	});
+
+	it.each([undefined, false])("preserves old history with configured retention unless cleanup is explicitly enabled (%s)", (enabled) => {
+		writeFileSync(`${home}/settings.json`, JSON.stringify({ logRetentionDays: 1, autoCleanupTaskHistory: enabled }));
+		mkdirSync(notificationLogDir(), { recursive: true });
+		appendFileSync(`${notificationLogDir()}/2020-01-01.jsonl`, "{}\n");
+		appendNotificationLog(makeRow(), new Date(2026, 8, 7));
+		expect(readdirSync(notificationLogDir())).toContain("2020-01-01.jsonl");
 	});
 });

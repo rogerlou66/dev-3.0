@@ -1,18 +1,22 @@
-import { parseAppearancePreset, presetForcesDark, type AppearancePreset } from "../shared/appearance-preset";
 import { useSyncExternalStore } from "react";
+import { parseAppearancePreset, readThemePreference, resolveThemePreference, themeAppearancePreset, type AppearancePreset, type ThemePreference } from "../shared/appearance-preset";
 import { api } from "./rpc";
 import { APPEARANCE_PRESET_CHANGE_EVENT } from "./appearance-preset-store";
 import type { GlobalSettings } from "../shared/types";
-import { getInitialThemeState, type ThemePreference } from "./theme-bootstrap";
+import { adoptHostBeigeTone, applyThemeToDocument } from "./theme-bootstrap";
 import { setTerminalFontOverride } from "./terminal-font";
+import type { BeigeTone } from "../shared/beige-palette";
 
 export type { AppearancePreset };
 export { parseAppearancePreset };
 const STORAGE_KEY = "dev3-appearance-preset";
 const CHANGE_EVENT = APPEARANCE_PRESET_CHANGE_EVENT;
-let current: AppearancePreset = "default";
+let current: ThemePreference = "dark";
+let requestRevision = 0;
+let hostRevision = 0;
 
-export function getAppearancePreset(): AppearancePreset { return current; }
+export function getAppearancePreset(): AppearancePreset { return themeAppearancePreset(current); }
+export function getThemePreference(): ThemePreference { return current; }
 
 function subscribe(callback: () => void) {
 	window.addEventListener(CHANGE_EVENT, callback);
@@ -23,50 +27,42 @@ export function useAppearancePreset(): AppearancePreset {
 	return useSyncExternalStore(subscribe, getAppearancePreset, () => "default");
 }
 
-export function resolveAppearanceTheme(preference: ThemePreference, prefersDark: boolean, preset = current) {
-	return presetForcesDark(preset) ? "dark" : preference === "system" ? (prefersDark ? "dark" : "light") : preference;
-}
-
-function savedTheme(): ThemePreference {
-	return getInitialThemeState({ localStorageTheme: localStorage.getItem("dev3-theme"), prefersDark: false }).preference;
-}
-
-function applyPreset(preset: AppearancePreset) {
-	current = preset;
+function applyPreference(preference: ThemePreference) {
+	const preset = themeAppearancePreset(preference);
+	current = preference;
+	localStorage.setItem("dev3-theme", preference);
 	localStorage.setItem(STORAGE_KEY, preset);
-	document.documentElement.dataset.appearancePreset = preset;
-	document.documentElement.dataset.theme = resolveAppearanceTheme(savedTheme(), window.matchMedia("(prefers-color-scheme: dark)").matches);
+	applyThemeToDocument(preference, resolveThemePreference(preference, window.matchMedia("(prefers-color-scheme: dark)").matches));
 	setTerminalFontOverride(preset === "cmux" ? { family: "SF Mono", size: 14 } : null);
 	window.dispatchEvent(new Event(CHANGE_EVENT));
 }
 
-export async function setAppearancePreset(preset: AppearancePreset): Promise<void> {
-	const preference = savedTheme();
+export async function applyThemePreference(preference: ThemePreference, beigeTone?: BeigeTone): Promise<void> {
+	const request = ++requestRevision;
+	const host = hostRevision;
 	await api.request.setTmuxTheme({
-		theme: resolveAppearanceTheme(preference, window.matchMedia("(prefers-color-scheme: dark)").matches, preset),
+		theme: resolveThemePreference(preference, window.matchMedia("(prefers-color-scheme: dark)").matches),
 		preference,
-		appearancePreset: preset,
+		appearancePreset: themeAppearancePreset(preference),
+		...(beigeTone ? { beigeTone } : {}),
 	});
-	applyPreset(preset);
-}
-
-export async function applyThemePreference(preference: ThemePreference): Promise<void> {
-	if (presetForcesDark(current)) return;
-	const theme = resolveAppearanceTheme(preference, window.matchMedia("(prefers-color-scheme: dark)").matches);
-	await api.request.setTmuxTheme({ theme, preference, appearancePreset: current });
-	localStorage.setItem("dev3-theme", preference);
-	document.documentElement.dataset.theme = theme;
+	if (request === requestRevision && host === hostRevision) applyPreference(preference);
 }
 
 export function bootstrapAppearancePreset() {
-	const injected = (window as Window & { __DEV3_INITIAL_APPEARANCE_PRESET__?: string }).__DEV3_INITIAL_APPEARANCE_PRESET__;
-	applyPreset(parseAppearancePreset(injected ?? localStorage.getItem(STORAGE_KEY)));
+	const injected = window as Window & { __DEV3_INITIAL_THEME__?: string; __DEV3_INITIAL_APPEARANCE_PRESET__?: string };
+	const hasInjected = injected.__DEV3_INITIAL_THEME__ !== undefined || injected.__DEV3_INITIAL_APPEARANCE_PRESET__ !== undefined;
+	const preference = readThemePreference(hasInjected
+		? { theme: injected.__DEV3_INITIAL_THEME__, appearancePreset: injected.__DEV3_INITIAL_APPEARANCE_PRESET__ }
+		: { theme: localStorage.getItem("dev3-theme"), appearancePreset: localStorage.getItem(STORAGE_KEY) });
+	applyPreference(preference ?? "dark");
 	window.addEventListener("rpc:globalSettingsUpdated", (event) => {
 		syncAppearanceSettings((event as CustomEvent<GlobalSettings>).detail);
 	});
 }
 
 export function syncAppearanceSettings(settings: GlobalSettings) {
-	if (settings.theme) localStorage.setItem("dev3-theme", settings.theme);
-	applyPreset(parseAppearancePreset(settings.appearancePreset));
+	hostRevision++;
+	adoptHostBeigeTone(settings);
+	applyPreference(readThemePreference(settings) ?? "dark");
 }

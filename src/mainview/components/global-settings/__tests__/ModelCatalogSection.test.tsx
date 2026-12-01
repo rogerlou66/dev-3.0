@@ -21,14 +21,20 @@ vi.mock("../../../rpc", () => ({
 }));
 
 vi.mock("../../../confirm", () => ({ confirm: vi.fn(async () => true) }));
+vi.mock("../../../toast", () => ({ toast: { error: vi.fn(), info: vi.fn(), success: vi.fn() } }));
 
 import { api } from "../../../rpc";
 import { confirm } from "../../../confirm";
+import { toast } from "../../../toast";
 
 /** Stub translator: keys make assertions stable and locale-agnostic. */
-const t = Object.assign((key: string) => key, {
-	plural: (key: string, count: number) => `${key}|${count}`,
-}) as unknown as TFunction;
+const t = Object.assign(
+	(key: string, params?: Record<string, unknown>) =>
+		params?.url ? `${key}|${params.url}` : params?.seconds ? `${key}|${params.seconds}s` : key,
+	{
+		plural: (key: string, count: number) => `${key}|${count}`,
+	},
+) as unknown as TFunction;
 
 const CATALOG: ModelCatalogView = {
 	providers: [{ id: "p-or", kind: "openrouter", label: "OpenRouter", hasKey: true }],
@@ -40,7 +46,7 @@ function status(over: Partial<ModelSidecarStatus> = {}): ModelSidecarStatus {
 }
 
 function renderSection() {
-	render(
+	return render(
 		<I18nProvider>
 			<ModelCatalogSection t={t} />
 		</I18nProvider>,
@@ -75,6 +81,71 @@ describe("the proxy's state", () => {
 		);
 		renderSection();
 		expect(await screen.findByText(/provider openrouter has no key/)).toBeTruthy();
+	});
+
+	it("says it will try again by itself, instead of looking stopped, after a failed start", async () => {
+		vi.mocked(api.request.modelSidecarStatus).mockResolvedValue(
+			status({ lastError: "failed to download pricing data: HTTP 503", restart: { attempt: 2, inMs: 9_200 } }),
+		);
+		renderSection();
+		// The host sends how long is left, so a remote browser's skewed clock cannot shift it.
+		expect(await screen.findByText("catalog.proxyRestarting|10s")).toBeTruthy();
+		expect(screen.queryByText("catalog.proxyStopped")).toBeNull();
+		expect(screen.getByText(/HTTP 503/)).toBeTruthy();
+	});
+
+	it("lets the user stop the retries while one is queued, even with no provider saved", async () => {
+		vi.mocked(api.request.modelCatalogGet).mockResolvedValue({ providers: [], models: [] });
+		vi.mocked(api.request.modelSidecarStatus).mockResolvedValue(status({ restart: { attempt: 6, inMs: 80_000 } }));
+		vi.mocked(api.request.modelSidecarStop).mockResolvedValue(status());
+		renderSection();
+		const stop = await screen.findByRole("button", { name: "catalog.stopRetrying" });
+		expect(screen.queryByRole("button", { name: "catalog.startProxy" })).toBeNull();
+		await userEvent.click(stop);
+		expect(api.request.modelSidecarStop).toHaveBeenCalledOnce();
+	});
+
+	it("keeps Stop retrying while an automatic attempt is already running", async () => {
+		vi.mocked(api.request.modelSidecarStatus).mockResolvedValue(status({ starting: true, restart: { attempt: 3 } }));
+		vi.mocked(api.request.modelSidecarStop).mockResolvedValue(status());
+		renderSection();
+		const stop = await screen.findByRole("button", { name: "catalog.stopRetrying" });
+		expect(screen.getByText("catalog.proxyStarting")).toBeTruthy();
+		expect(screen.queryByRole("button", { name: "catalog.startProxy" })).toBeNull();
+		await userEvent.click(stop);
+		expect(api.request.modelSidecarStop).toHaveBeenCalledOnce();
+	});
+
+	it("offers Stop, not a second Start, while a manual start is running", async () => {
+		vi.mocked(api.request.modelSidecarStatus).mockResolvedValue(status({ starting: true }));
+		renderSection();
+		expect(await screen.findByRole("button", { name: "catalog.stopProxy" })).toBeTruthy();
+		expect(screen.queryByRole("button", { name: "catalog.startProxy" })).toBeNull();
+	});
+
+	it("lets the user stop a Start this panel sent, without reporting it as a failure", async () => {
+		vi.useFakeTimers({ toFake: ["setInterval"] });
+		try {
+			let rejectStart!: (err: Error) => void;
+			vi.mocked(api.request.modelSidecarStart).mockImplementation(
+				() => new Promise((_, reject) => (rejectStart = reject)),
+			);
+			vi.mocked(api.request.modelSidecarStop).mockImplementation(async () => {
+				rejectStart(new Error("The model proxy start was stopped."));
+				return status();
+			});
+			renderSection();
+			await userEvent.click(await screen.findByRole("button", { name: "catalog.startProxy" }));
+			vi.mocked(api.request.modelSidecarStatus).mockResolvedValue(status({ starting: true }));
+			await vi.advanceTimersByTimeAsync(4_000); // the next status poll sees the start
+			const stop = await screen.findByRole("button", { name: "catalog.stopProxy" });
+			expect((stop as HTMLButtonElement).disabled).toBe(false);
+			await userEvent.click(stop);
+			await waitFor(() => expect(api.request.modelSidecarStop).toHaveBeenCalledOnce());
+			expect(toast.error).not.toHaveBeenCalled();
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 
 	it("offers to stop it once it is running", async () => {
@@ -231,6 +302,26 @@ describe("editing the catalog", () => {
 		await userEvent.click(screen.getByRole("option", { name: "catalog.kind.anthropic" }));
 		expect(screen.getByDisplayValue("catalog.kind.anthropic")).toBeTruthy();
 		expect(screen.queryByDisplayValue("catalog.kind.openai")).toBeNull();
+	});
+
+	it("does not add a custom row whose key a renamed provider already owns", async () => {
+		// The stub translator names a fresh custom row "catalog.kind.custom"; the
+		// renamed row still owns the key that label would resolve to.
+		vi.mocked(api.request.modelCatalogGet).mockResolvedValue({
+			providers: [
+				{ id: "p-oai", kind: "openai", label: "OpenAI", hasKey: true },
+				{ id: "p-an", kind: "anthropic", label: "Anthropic", hasKey: true },
+				{ id: "p-or", kind: "openrouter", label: "OpenRouter", hasKey: true },
+				{ id: "p-c", kind: "custom", label: "Kimi code", wireKey: "custom-catalog-kind-custom", hasKey: true },
+			],
+			models: [],
+		});
+		renderSection();
+		await screen.findByDisplayValue("Kimi code");
+		await userEvent.click(screen.getByRole("button", { name: "catalog.addProvider" }));
+		expect(screen.queryByDisplayValue("catalog.kind.custom")).toBeNull();
+		expect(screen.getByDisplayValue(/^catalog\.kind\.custom 2$/)).toBeTruthy();
+		expect(screen.queryByText("catalog.issue.duplicate-provider")).toBeNull();
 	});
 
 	it("keeps a name the user typed when the kind changes", async () => {
@@ -443,5 +534,69 @@ describe("the live model list", () => {
 		renderSection();
 		await userEvent.click(await screen.findByRole("button", { name: "catalog.refreshModels" }));
 		expect(await screen.findByText("catalog.listUnavailable")).toBeTruthy();
+	});
+});
+
+describe("usage limits tracking", () => {
+	const custom = (usageSource?: "kimi-code", hasKey = true): ModelCatalogView => ({
+		providers: [{ id: "p-kimi", kind: "custom", label: "Kimi", baseUrl: "https://api.example.test/coding/", hasKey, usageSource }],
+		models: [],
+	});
+
+	async function savedProvider() {
+		await userEvent.click(await screen.findByRole("button", { name: "catalog.save" }));
+		await waitFor(() => expect(api.request.modelCatalogSave).toHaveBeenCalled());
+		return vi.mocked(api.request.modelCatalogSave).mock.calls[0][0].catalog.providers[0];
+	}
+
+	it("opts a custom provider in to Kimi Code limits", async () => {
+		vi.mocked(api.request.modelCatalogGet).mockResolvedValue(custom());
+		renderSection();
+		await userEvent.click(await screen.findByRole("combobox", { name: "catalog.usageSourceLabel" }));
+		await userEvent.click(await screen.findByRole("option", { name: "catalog.usageSource.kimi-code" }));
+		expect((await savedProvider()).usageSource).toBe("kimi-code");
+	});
+
+	it("takes the field away again when set back to not tracked", async () => {
+		vi.mocked(api.request.modelCatalogGet).mockResolvedValue(custom("kimi-code"));
+		renderSection();
+		await userEvent.click(await screen.findByRole("combobox", { name: "catalog.usageSourceLabel" }));
+		await userEvent.click(await screen.findByRole("option", { name: "catalog.usageSource.none" }));
+		expect((await savedProvider()).usageSource).toBeUndefined();
+	});
+
+	it("clears the field when the provider stops being custom", async () => {
+		vi.mocked(api.request.modelCatalogGet).mockResolvedValue(custom("kimi-code"));
+		renderSection();
+		await userEvent.click(await screen.findByRole("combobox", { name: "catalog.providerKind" }));
+		await userEvent.click(await screen.findByRole("option", { name: "catalog.kind.openai" }));
+		expect((await savedProvider()).usageSource).toBeUndefined();
+	});
+
+	it("names the exact usage URL the key goes to, tied to the Limits select", async () => {
+		vi.mocked(api.request.modelCatalogGet).mockResolvedValue(custom("kimi-code"));
+		renderSection();
+		const hint = await screen.findByText("catalog.usageSourceHint|https://api.example.test/coding/v1/usages");
+		expect(screen.getByRole("combobox", { name: "catalog.usageSourceLabel" })).toHaveAttribute("aria-describedby", hint.id);
+	});
+
+	it("says in the key column that a keyless tracked provider cannot read its limits", async () => {
+		vi.mocked(api.request.modelCatalogGet).mockResolvedValue(custom("kimi-code", false));
+		renderSection();
+		expect(await screen.findByText("catalog.providerKeyMissingLimits")).toBeTruthy();
+		expect(screen.queryByText("catalog.providerKeyMissing")).toBeNull();
+	});
+
+	it("shows no usage hint while tracking is off", async () => {
+		vi.mocked(api.request.modelCatalogGet).mockResolvedValue(custom());
+		renderSection();
+		expect(await screen.findByText("catalog.providerKeyStored")).toBeTruthy();
+		expect(screen.queryByText(/catalog\.usageSourceHint/)).toBeNull();
+	});
+
+	it("offers the control on custom providers only", async () => {
+		renderSection();
+		await screen.findByText("OpenRouter");
+		expect(screen.queryByRole("combobox", { name: "catalog.usageSourceLabel" })).toBeNull();
 	});
 });

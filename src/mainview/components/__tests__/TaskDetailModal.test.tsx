@@ -4,6 +4,8 @@ import TaskDetailModal from "../TaskDetailModal";
 import { I18nProvider } from "../../i18n";
 import type { Project, Task, TaskStatus } from "../../../shared/types";
 import type { AppAction } from "../../state";
+import { resetPluginsForTests } from "../../plugins/runtime";
+import { installTaskDetailSectionBuiltins } from "../../task-detail-sections/__tests__/install-builtins";
 
 vi.mock("../../rpc", () => ({
 	api: {
@@ -28,15 +30,22 @@ vi.mock("../../rpc", () => ({
 	},
 }));
 
+vi.mock("../../utils/platform", async (importOriginal) => ({
+	...(await importOriginal<typeof import("../../utils/platform")>()),
+	isTouchPrimary: vi.fn(() => false),
+}));
+
 vi.mock("../../confirm", () => ({
 	confirm: vi.fn(() => Promise.resolve(true)),
 }));
 
 import { api } from "../../rpc";
 import { confirm } from "../../confirm";
+import { isTouchPrimary } from "../../utils/platform";
 
 const mockedApi = vi.mocked(api, true);
 const mockedConfirm = vi.mocked(confirm);
+const mockedIsTouchPrimary = vi.mocked(isTouchPrimary);
 
 const mockProject: Project = {
 	id: "p1",
@@ -113,8 +122,10 @@ function renderModal(
 }
 
 describe("TaskDetailModal", () => {
-	beforeEach(() => {
+	beforeEach(async () => {
 		vi.clearAllMocks();
+		resetPluginsForTests();
+		await installTaskDetailSectionBuiltins();
 	});
 
 	describe("focus trap", () => {
@@ -142,8 +153,8 @@ describe("TaskDetailModal", () => {
 			expect(renameBtn.className).not.toContain("opacity-0");
 		});
 
-		it("clicking the title text starts rename", async () => {
-			const task = makeTodoTask();
+		it("clicking a running task's title text starts rename", async () => {
+			const task = makeTodoTask({ status: "in-progress", worktreePath: "/tmp/wt" });
 			renderModal(task);
 			const user = userEvent.setup();
 
@@ -155,6 +166,7 @@ describe("TaskDetailModal", () => {
 			const renameInput = screen.getByRole("textbox");
 			expect(renameInput).toBeInTheDocument();
 			expect(renameInput).toHaveValue("Auto-generated title");
+			expect(screen.getByText("Enter to save · Esc to cancel")).toBeInTheDocument();
 		});
 
 		it("saves renamed title on Enter", async () => {
@@ -193,6 +205,36 @@ describe("TaskDetailModal", () => {
 		});
 	});
 
+	describe("description markdown", () => {
+		const source = "# Goal\n\n- fix `paths.ts`\n- after seq:2076";
+
+		it("renders the description as Markdown in view mode, refs as chips", () => {
+			renderModal(makeTodoTask({ customTitle: "Custom", description: source }));
+			const body = screen.getByTestId("task-description-markdown");
+
+			expect(body.querySelector("h1")).toHaveTextContent("Goal");
+			expect(body.querySelectorAll("li")).toHaveLength(2);
+			expect(body.querySelector("li code")).toHaveTextContent("paths.ts");
+			expect(body.querySelector("[data-task-ref='seq:2076']")).not.toBeNull();
+			expect(body).not.toHaveTextContent("# Goal");
+		});
+
+		it("renders an archived task's description as Markdown too", () => {
+			renderModal(makeTodoTask({ status: "completed", customTitle: "Custom", description: source }));
+			expect(screen.getByTestId("task-description-markdown").querySelector("h1")).toHaveTextContent("Goal");
+		});
+
+		it("edits the raw Markdown source in a plain textarea", async () => {
+			renderModal(makeTodoTask({ customTitle: "Custom", description: source }));
+			const user = userEvent.setup();
+
+			await user.click(screen.getByText("Edit"));
+
+			expect(screen.getByRole("textbox")).toHaveValue(source);
+			expect(screen.queryByTestId("task-description-markdown")).not.toBeInTheDocument();
+		});
+	});
+
 	describe("description edit", () => {
 		it("shows edit button for todo tasks", () => {
 			const task = makeTodoTask();
@@ -206,6 +248,123 @@ describe("TaskDetailModal", () => {
 			renderModal(task);
 
 			expect(screen.queryByText("Edit")).not.toBeInTheDocument();
+		});
+
+		it("keeps the saved custom title in the heading while the description editor is open", async () => {
+			const task = makeTodoTask({ customTitle: "My custom title", description: "original" });
+			const { container } = renderModal(task);
+			const user = userEvent.setup();
+
+			await user.click(screen.getByText("Edit"));
+			await user.type(screen.getByRole("textbox"), " changed{Enter}second line");
+
+			expect(container.querySelector("#task-detail-title")).toHaveTextContent("My custom title");
+			expect(screen.queryByText("original changed second line", { selector: "span" })).not.toBeInTheDocument();
+		});
+
+		it("previews the generated title while editing a task without a custom title", async () => {
+			const task = makeTodoTask({ description: "original" });
+			const { container } = renderModal(task);
+			const user = userEvent.setup();
+
+			await user.click(screen.getByText("Edit"));
+			const textarea = screen.getByRole("textbox");
+			await user.clear(textarea);
+			await user.type(textarea, "Fresh description");
+
+			expect(container.querySelector("#task-detail-title")).toHaveTextContent("Fresh description");
+		});
+
+		it("keeps one editor open at a time: no description Edit while the title editor is open", async () => {
+			renderModal(makeTodoTask());
+			const user = userEvent.setup();
+
+			await user.click(screen.getByTitle("Edit title"));
+			expect(screen.queryByText("Edit")).not.toBeInTheDocument();
+			expect(screen.getAllByRole("textbox")).toHaveLength(1);
+
+			await user.keyboard("{Escape}");
+			expect(screen.getByText("Edit")).toBeInTheDocument();
+		});
+
+		it("keeps one editor open at a time: no title rename while the description editor is open", async () => {
+			renderModal(makeTodoTask());
+			const user = userEvent.setup();
+
+			await user.click(screen.getByText("Edit"));
+			expect(screen.queryByTitle("Edit title")).not.toBeInTheDocument();
+			await user.click(document.getElementById("task-detail-title")!);
+			expect(screen.getAllByRole("textbox")).toHaveLength(1);
+		});
+
+		it("clicking an auto-generated title on a todo task opens the description editor", async () => {
+			renderModal(makeTodoTask({ description: "the brief" }));
+			const user = userEvent.setup();
+
+			await user.click(document.getElementById("task-detail-title")!);
+			expect(screen.getByRole("textbox")).toHaveValue("the brief");
+		});
+
+		it("clicking a custom title still opens the title editor", async () => {
+			renderModal(makeTodoTask({ customTitle: "My custom title" }));
+			const user = userEvent.setup();
+
+			await user.click(document.getElementById("task-detail-title")!);
+			expect(screen.getByRole("textbox")).toHaveValue("My custom title");
+			expect(screen.getByText("Enter to save · Esc to cancel")).toBeInTheDocument();
+		});
+
+		it("the pencil still renames a task with an auto-generated title", async () => {
+			renderModal(makeTodoTask({ description: "the brief" }));
+			const user = userEvent.setup();
+
+			await user.click(screen.getByTitle("Edit title"));
+			expect(screen.getByText("Enter to save · Esc to cancel")).toBeInTheDocument();
+		});
+
+		it("opens the description editor with the caret at the end", async () => {
+			const setRange = vi.spyOn(HTMLTextAreaElement.prototype, "setSelectionRange");
+			renderModal(makeTodoTask({ description: "the brief" }));
+			const user = userEvent.setup();
+
+			await user.click(screen.getByText("Edit"));
+			await waitFor(() => expect(screen.getByRole("textbox")).toHaveFocus());
+			expect(setRange).toHaveBeenCalledWith("the brief".length, "the brief".length);
+			setRange.mockRestore();
+		});
+
+		it("pins the description editor's hint row to the bottom of the scroll area", async () => {
+			renderModal(makeTodoTask());
+			const user = userEvent.setup();
+
+			await user.click(screen.getByText("Edit"));
+			expect(screen.getByTestId("description-edit-hint")).toHaveClass("sticky", "bottom-0", "-mx-6");
+		});
+
+		it("drops the separate Save/Cancel buttons from both editors", async () => {
+			renderModal(makeTodoTask({ customTitle: "Custom" }));
+			const user = userEvent.setup();
+
+			await user.click(screen.getByText("Edit"));
+			expect(screen.queryByRole("button", { name: "Save" })).not.toBeInTheDocument();
+			expect(screen.queryByRole("button", { name: "Cancel" })).not.toBeInTheDocument();
+			await user.keyboard("{Escape}");
+
+			await user.click(screen.getByTitle("Edit title"));
+			expect(screen.queryByRole("button", { name: "Save" })).not.toBeInTheDocument();
+			expect(screen.queryByRole("button", { name: "Cancel" })).not.toBeInTheDocument();
+			expect(screen.getByRole("button", { name: "Reset to auto" })).toBeInTheDocument();
+		});
+
+		it("labels Run as Save & Run only once the open description has changed", async () => {
+			renderModal(makeTodoTask());
+			const user = userEvent.setup();
+
+			await user.click(screen.getByText("Edit"));
+			expect(screen.getByRole("button", { name: "Run" })).toBeInTheDocument();
+			await user.type(screen.getByRole("textbox"), " more");
+			expect(screen.getByRole("button", { name: "Save & Run" })).toBeInTheDocument();
+			expect(screen.queryByRole("button", { name: "Run" })).not.toBeInTheDocument();
 		});
 
 		it("uploads an image dropped into the edit textarea and appends the saved path", async () => {
@@ -283,7 +442,7 @@ describe("TaskDetailModal", () => {
 			const textarea = screen.getByRole("textbox");
 			await user.clear(textarea);
 			await user.type(textarea, "edited brief");
-			await user.click(screen.getByRole("button", { name: "Run" }));
+			await user.click(screen.getByRole("button", { name: "Save & Run" }));
 
 			expect(mockedApi.request.editTask).toHaveBeenCalledWith({
 				taskId: "t1",
@@ -306,7 +465,7 @@ describe("TaskDetailModal", () => {
 
 			await user.click(screen.getByText("Edit"));
 			await user.type(screen.getByRole("textbox"), " more");
-			await user.click(screen.getByRole("button", { name: "Run" }));
+			await user.click(screen.getByRole("button", { name: "Save & Run" }));
 
 			expect(onLaunchVariants).not.toHaveBeenCalled();
 			expect(onClose).not.toHaveBeenCalled();
@@ -324,9 +483,9 @@ describe("TaskDetailModal", () => {
 
 			await user.click(screen.getByText("Edit"));
 			await user.type(screen.getByRole("textbox"), " more");
-			await user.click(screen.getByRole("button", { name: "Run" }));
+			await user.click(screen.getByRole("button", { name: "Save & Run" }));
 
-			expect(screen.getByRole("button", { name: "Run" })).toBeDisabled();
+			expect(screen.getByRole("button", { name: "Save & Run" })).toBeDisabled();
 			expect(onLaunchVariants).not.toHaveBeenCalled();
 
 			await act(async () => resolveSave(updated));
@@ -355,6 +514,103 @@ describe("TaskDetailModal", () => {
 
 			expect(mockedApi.request.editTask).not.toHaveBeenCalled();
 			expect(onLaunchVariants).toHaveBeenCalledWith(task, "in-progress");
+		});
+
+		it("closing with X saves an open description edit before closing", async () => {
+			const task = makeTodoTask({ description: "original" });
+			const updated = { ...task, description: "original more" };
+			const dispatch = vi.fn();
+			const onClose = vi.fn();
+			mockedApi.request.editTask.mockResolvedValue(updated);
+			renderModal(task, { dispatch, onClose });
+			const user = userEvent.setup();
+
+			await user.click(screen.getByText("Edit"));
+			await user.type(screen.getByRole("textbox"), " more");
+			await user.click(screen.getByTitle("Close"));
+
+			expect(mockedApi.request.editTask).toHaveBeenCalledWith({
+				taskId: "t1",
+				projectId: "p1",
+				description: "original more",
+			});
+			expect(dispatch).toHaveBeenCalledWith({ type: "updateTask", task: updated });
+			expect(onClose).toHaveBeenCalledTimes(1);
+		});
+
+		it("closing with X saves an open title edit before closing", async () => {
+			const task = makeTodoTask();
+			const updated = { ...task, customTitle: "Renamed" };
+			const onClose = vi.fn();
+			mockedApi.request.renameTask.mockResolvedValue(updated);
+			renderModal(task, { onClose });
+			const user = userEvent.setup();
+
+			await user.click(screen.getByTitle("Edit title"));
+			await user.clear(screen.getByRole("textbox"));
+			await user.type(screen.getByRole("textbox"), "Renamed");
+			await user.click(screen.getByTitle("Close"));
+
+			expect(mockedApi.request.renameTask).toHaveBeenCalledWith({ taskId: "t1", projectId: "p1", customTitle: "Renamed" });
+			expect(onClose).toHaveBeenCalledTimes(1);
+		});
+
+		it("closing with X stays open when saving the edited title fails", async () => {
+			const onClose = vi.fn();
+			mockedApi.request.renameTask.mockRejectedValue(new Error("disk full"));
+			renderModal(makeTodoTask(), { onClose });
+			const user = userEvent.setup();
+
+			await user.click(screen.getByTitle("Edit title"));
+			await user.type(screen.getByRole("textbox"), " more");
+			await user.click(screen.getByTitle("Close"));
+
+			expect(onClose).not.toHaveBeenCalled();
+			expect(screen.getByRole("textbox")).toHaveValue("Auto-generated title more");
+		});
+
+		it("on touch, both editors keep a Cancel button that discards the edit", async () => {
+			mockedIsTouchPrimary.mockReturnValue(true);
+			try {
+				renderModal(makeTodoTask({ description: "original" }));
+				const user = userEvent.setup();
+
+				await user.click(screen.getByText("Edit"));
+				await user.type(screen.getByRole("textbox"), " more");
+				expect(screen.getByText("Closing saves")).toBeInTheDocument();
+				await user.click(screen.getByRole("button", { name: "Cancel" }));
+				expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
+				expect(mockedApi.request.editTask).not.toHaveBeenCalled();
+
+				await user.click(screen.getByTitle("Edit title"));
+				await user.click(screen.getByRole("button", { name: "Cancel" }));
+				expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
+				expect(mockedApi.request.renameTask).not.toHaveBeenCalled();
+			} finally {
+				mockedIsTouchPrimary.mockReturnValue(false);
+			}
+		});
+
+		it("explains on hover that an auto title edits the description", () => {
+			renderModal(makeTodoTask());
+			expect(document.getElementById("task-detail-title")).toHaveAttribute(
+				"title",
+				"Edit the description — the title follows its first line",
+			);
+		});
+
+		it("closing with X stays open when saving the edited description fails", async () => {
+			const onClose = vi.fn();
+			mockedApi.request.editTask.mockRejectedValue(new Error("disk full"));
+			renderModal(makeTodoTask({ description: "original" }), { onClose });
+			const user = userEvent.setup();
+
+			await user.click(screen.getByText("Edit"));
+			await user.type(screen.getByRole("textbox"), " more");
+			await user.click(screen.getByTitle("Close"));
+
+			expect(onClose).not.toHaveBeenCalled();
+			expect(screen.getByRole("textbox")).toHaveValue("original more");
 		});
 
 		it("clicking Delete confirms, deletes the task and closes", async () => {
@@ -512,6 +768,27 @@ describe("TaskDetailModal", () => {
 		it("omits the row for a task that never had a PR", () => {
 			renderModal(makeTodoTask({ status: "completed" }));
 			expect(screen.queryByTestId("task-detail-pull-requests")).toBeNull();
+		});
+	});
+
+	describe("archived reopen", () => {
+		it.each(["completed", "cancelled"] as const)("reopens a %s task to Agent is Working in one click", async (status) => {
+			const dispatch = vi.fn();
+			const onClose = vi.fn();
+			const user = userEvent.setup();
+			mockedApi.request.moveTask.mockResolvedValue(makeTodoTask({ status: "in-progress" }));
+
+			renderModal(makeTodoTask({ status }), { dispatch, onClose });
+			await user.click(screen.getByTestId("archived-task-reopen"));
+
+			await waitFor(() => expect(mockedApi.request.moveTask).toHaveBeenCalledWith(
+				expect.objectContaining({ taskId: "t1", newStatus: "in-progress" }),
+			));
+			expect(dispatch).toHaveBeenCalledWith(expect.objectContaining({
+				type: "updateTask",
+				task: expect.objectContaining({ status: "in-progress" }),
+			}));
+			expect(onClose).toHaveBeenCalled();
 		});
 	});
 });

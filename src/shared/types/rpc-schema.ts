@@ -1,3 +1,4 @@
+import type { AutoHibernateSuggestion } from "../auto-hibernate";
 import type { InterfaceOnboardingRequest, InterfaceOnboardingResponse } from "../interface-onboarding";
 import type { RPCSchema } from "electrobun/bun";
 import type { ConversationMatch } from "../conversation-search-core";
@@ -5,22 +6,25 @@ import type { ImportConversationsResult, ImportableConversationView } from "../c
 import type { HandoffPreview, SpawnAgentResult } from "../conversation-handoff-model";
 import type { TaskConversationView } from "../task-conversation-model";
 import type { AgentRateLimitsReport } from "../rate-limits";
+import type { LibraryReport } from "../library";
 import type { AutoAccountPreview } from "../account-routing";
-import type { AccountLoginState, AgentAccount, AgentAccountKind, AgentAccountsState, ClaudeSlotModels, PinnedClaudeLogin, ProjectClaudeLogin } from "../agent-accounts";
+import type { AccountLoginState, AgentAccount, AgentAccountKind, AgentAccountsState, ClaudePickLaunches, ClaudeSlotModels, PinnedClaudeLogin, ProjectClaudeLogin } from "../agent-accounts";
 import type { TerminalBackendIdentity } from "../terminal-backend-identity";
 import type { TaskPaneState, TaskPaneAction, TmuxCloseWindowResult } from "../task-panes";
+import type { TaskPrRefPreview, TaskPrRefResolution } from "../task-refs";
 import type { ReviewComment, ReviewReplyAuthor } from "../review";
 import type { LiveChange } from "../live-artifact";
-import type { AgentPromptDelivery } from "../agent-prompt-delivery";
+import type { AgentPromptDelivery, SentAgentMessage } from "../agent-prompt-delivery";
 import type { SecretRequest } from "../secret-request";
 import type { AgentMessageLogPage } from "../agent-message-log";
 import type { NotificationLogPage } from "../notification-log";
+import type { LogRetentionUsage } from "../log-retention";
 import type { TaskPeekSnapshot } from "../task-peek";
 import type { TaskSoundStatus } from "../task-sound-statuses";
 import type { ChangelogEntry } from "./changelog";
 import type { TaskResetConsent, TaskResetResult, TaskStatus, WorktreeAccessState } from "./task-status";
 import type { TaskPriority } from "./task-priority";
-import type { TaskType } from "./task-type";
+import type { TaskCompletionOwner, TaskType } from "./task-type";
 import type { Task } from "./task";
 import type { TaskLineageIndex } from "./task-origin";
 import type { ColumnAgentConfig, ColumnAgentFailureReason, ColumnAgentIdentity } from "./column-agents";
@@ -28,13 +32,17 @@ import type { AgentModelAvailability, CodingAgent } from "./coding-agents";
 import type { AgentLiveModels } from "../agent-live-models";
 import type { ExternalApp, FilePreviewResult, GlobalSettings, NativeTerminalAvailability, ResolvedTerminalPath, TaskTerminalBackendInfo, TipState } from "./global-settings";
 import type { ModelCatalogView, ModelSidecarStatus, PxpipeProxyStatus } from "./model-routing";
+import type { ClaudeModStatus } from "./claude-mods";
 import type { AutoConfigureResult, BoardCopyFailureReason, BoardCopyOffer, ConfigSourceEntry, Dev3RepoConfig, GitHubCliStatus, GitInitOffer, Project, ProjectSettingsUpdate, PrResolveFailureReason, ShellAvailability, ShellPromptPreview } from "./project";
 import type { CustomColumn, Label } from "./labels-columns";
 import type { Space, SpacesFile } from "./spaces";
+import type { BoardFilterState } from "../board-filter-state";
+import type { BoardRef, BoardViewState } from "../board-view-state";
+import type { ExtensionInspection, ExtensionsOverview, InstalledExtension } from "../extensions";
 import type { Epic, EpicMember, EpicsFile } from "./epics";
-import type { AgentCancellationRequest, AgentCompletionRequest, AgentLaunchChoice, AgentLaunchRequest, LaunchVariant, TaskDialogSubject } from "./agent-launch";
+import type { AgentCancellationRequest, AgentCompletionRequest, AgentLaunchChoice, AgentLaunchRequest, LaunchAfterUntil, LaunchVariant, PendingMergeOffer, TaskDialogSubject } from "./agent-launch";
 import type { ScheduledMessageTarget } from "./scheduled-messages";
-import type { LiveArtifact, SharedArtifact, SharedImage } from "./shared-media";
+import type { LiveArtifact, SharedArtifact, SharedImage, SharedMediaDeleteSummary } from "./shared-media";
 import type { ScriptPlacement, ScriptRunner, ScriptSource, WorktreeScripts } from "./package-scripts";
 import type { NativeTaskAgent, TaskSessionState } from "./task-lifecycle";
 import type { Automation, AutomationDraft } from "./automations";
@@ -45,14 +53,22 @@ import type { ExposedPort, PortInfo, ResourceUsage, SystemLoadSnapshot, SystemMe
 import type { PtyThroughputStats, TmuxLayout, TmuxSessionInfo, TmuxWindowEntry } from "./tmux";
 import type { DevServerStatus, DevServerSummary } from "./dev-server";
 import type { RemoteAccessStatus, RemoteNetInterface } from "./remote";
-import type { AgentCheckResult, AgentSkillInfo, HarnessReadinessReport, RequirementCheckResult, RosettaWarningInfo } from "./environment";
-import type { ExplorerListing, FolderListing } from "./file-explorer";
+import type { AgentCheckResult, AgentSkillInfo, HarnessReadinessReport, LaunchLocationIssue, RequirementCheckResult, RosettaWarningInfo, TmuxRestartImpact, TmuxServerNotice } from "./environment";
+import type { ExplorerListing, FolderListing, ProjectFolder } from "./file-explorer";
 import type { AgentUsageReport, ProductivityStats } from "./usage-stats";
 
 export interface TaskNavigationTarget {
 	taskId: string;
 	projectId: string;
+	archived?: boolean;
 }
+
+/** Renderer translation keys a host-raised toast may carry; the English `message` stays its fallback. */
+export type CliToastMessageKey =
+	| "kanban.launchAccountRemoved"
+	| "kanban.launchAwsProfileMissing"
+	| "kanban.awsProfilesChangedFromCli"
+	| "kanban.handoffHeldBehindPrompt";
 
 export type RendererLogLevel = "debug" | "info" | "warn" | "error";
 
@@ -71,14 +87,27 @@ export interface CliRequest {
 	token?: string;
 }
 
+/** A teardown that left the task folder behind after git dropped its link. */
+export const CLI_FAILURE_WORKTREE_HALF_REMOVED = "worktree-half-removed";
+
 export interface CliResponse {
 	id: string;
 	ok: boolean;
 	data?: unknown;
 	error?: string;
+	/** Machine-readable cause of a failure, for the few the CLI gives their own exit code. */
+	reason?: typeof CLI_FAILURE_WORKTREE_HALF_REMOVED;
 }
 
 // ---- RPC schema ----
+
+/** agents.json could not be read: its presets were restored from the last-known-good
+ *  copy, or (no usable copy) built-in defaults are being served. `backupFile` is the
+ *  basename of the copy of the unreadable bytes, next to agents.json. */
+export interface AgentsStoreNotice {
+	kind: "recovered" | "unreadable";
+	backupFile: string | null;
+}
 
 export type AppRPCSchema = {
 	bun: RPCSchema<{
@@ -121,9 +150,76 @@ export type AppRPCSchema = {
 				params: { order: string[] };
 				response: SpacesFile;
 			};
+			reorderMixedOrder: {
+				params: { ids: string[] };
+				response: SpacesFile;
+			};
+			setDigitSlots: {
+				params: { slots: (string | null)[] };
+				response: SpacesFile;
+			};
 			reorderSpaceProjects: {
 				params: { spaceId: string; projectIds: string[] };
 				response: Space;
+			};
+			/** Board-view selection and layouts of one project or space board (`board-views.json`). */
+			getBoardViewState: {
+				params: { board: BoardRef };
+				response: BoardViewState;
+			};
+			setBoardViewState: {
+				params: { board: BoardRef; state: BoardViewState };
+				response: BoardViewState;
+			};
+			/** Persisted Active | All visibility of one board (`board-filters.json`). */
+			getBoardFilterState: {
+				params: { board: BoardRef };
+				response: BoardFilterState;
+			};
+			setBoardFilterState: {
+				params: { board: BoardRef; state: BoardFilterState };
+				response: BoardFilterState;
+			};
+			/** Board-view extensions (`~/.dev3.0/extensions/`), the kill switch and built-in toggles. */
+			listExtensions: {
+				params: void;
+				response: ExtensionsOverview;
+			};
+			/** Reads and validates a picked folder's manifest without running it. Desktop only. */
+			inspectExtension: {
+				params: { path: string };
+				response: ExtensionInspection;
+			};
+			/** Copies the extension in and records trust; `consent` is required unless it is already trusted. Desktop only. */
+			installExtension: {
+				params: { path: string; consent: boolean };
+				response: InstalledExtension;
+			};
+			trustExtension: {
+				params: { id: string };
+				response: InstalledExtension;
+			};
+			setExtensionEnabled: {
+				params: { id: string; enabled: boolean };
+				response: void;
+			};
+			setBuiltinBoardViewEnabled: {
+				params: { viewId: string; enabled: boolean };
+				response: void;
+			};
+			/** The kill switch. A remote session may only turn it off. */
+			setExtensionsEnabled: {
+				params: { enabled: boolean };
+				response: void;
+			};
+			uninstallExtension: {
+				params: { id: string };
+				response: void;
+			};
+			/** The bundle of an active extension, for the renderer's loader. */
+			getExtensionSource: {
+				params: { id: string };
+				response: string;
 			};
 			getEpics: {
 				params: Record<string, never>;
@@ -154,8 +250,13 @@ export type AppRPCSchema = {
 			};
 			/** One level of the file explorer tree, gated to the task worktree or project checkout. */
 			listExplorerDirectory: {
-				params: { projectId: string; taskId?: string | null; relPath?: string; insideIgnored?: boolean };
+				params: { projectId: string; taskId?: string | null; relPath?: string; insideIgnored?: boolean; folder?: string | null };
 				response: ExplorerListing;
+			};
+			/** Folders shown beside the project in the file explorer and on the dashboard. `fresh` skips the short backend cache. */
+			getProjectFolders: {
+				params: { projectId: string; withBranch?: boolean; fresh?: boolean };
+				response: ProjectFolder[];
 			};
 			listAgentSkills: {
 				params: { projectPath?: string | null };
@@ -192,14 +293,16 @@ export type AppRPCSchema = {
 			addProject: {
 				/** `name` is optional: the backend derives it from the path, which is the
 				 *  only side that knows how to spell a path on its own platform. */
-				/** `autoConfigure` writes detected settings to `.dev3/config.local.json`; `autoConfigured` reports the outcome. */
-				params: { path: string; name?: string; autoConfigure?: boolean; boardCopy?: boolean };
-				/** `gitInit` is set when the folder could be made a repo in place (needs the user's confirmation). */
-				response: { ok: true; project: Project; autoConfigured?: AutoConfigureResult; boardCopyOffer?: BoardCopyOffer } | { ok: false; error: string; gitInit?: GitInitOffer };
+				/** `autoConfigure` writes detected settings to `.dev3/config.local.json`; `autoConfigured` reports the outcome.
+				 *  `gitWorkflow: false` adds the folder with the git workflow off, git repository or not. */
+				params: { path: string; name?: string; autoConfigure?: boolean; gitWorkflow?: boolean; boardCopy?: boolean };
+				/** `gitInit` is set when the folder could be made a repo in place (needs the user's confirmation).
+				 *  `notGitRepo` marks the refusal that `gitWorkflow: false` would lift. */
+				response: { ok: true; project: Project; autoConfigured?: AutoConfigureResult; boardCopyOffer?: BoardCopyOffer; storageKeptHome?: true } | { ok: false; error: string; gitInit?: GitInitOffer; notGitRepo?: true };
 			};
 			cloneAndAddProject: {
 				params: { url: string; baseDir: string; repoName?: string; progressId?: string; autoConfigure?: boolean; boardCopy?: boolean };
-				response: { ok: true; project: Project; autoConfigured?: AutoConfigureResult; boardCopyOffer?: BoardCopyOffer } | { ok: false; error: string };
+				response: { ok: true; project: Project; autoConfigured?: AutoConfigureResult; boardCopyOffer?: BoardCopyOffer; storageKeptHome?: true } | { ok: false; error: string };
 			};
 			createDirectory: {
 				params: { parentPath: string; name: string };
@@ -208,7 +311,7 @@ export type AppRPCSchema = {
 			initAndAddProject: {
 				/** `initNonEmpty`: the user confirmed initializing a folder that already has files. */
 				params: { path: string; name?: string; initNonEmpty?: boolean; autoConfigure?: boolean; boardCopy?: boolean };
-				response: { ok: true; project: Project; gitInit?: GitInitOffer; autoConfigured?: AutoConfigureResult; boardCopyOffer?: BoardCopyOffer } | { ok: false; error: string; gitInit?: GitInitOffer };
+				response: { ok: true; project: Project; gitInit?: GitInitOffer; autoConfigured?: AutoConfigureResult; boardCopyOffer?: BoardCopyOffer; storageKeptHome?: true } | { ok: false; error: string; gitInit?: GitInitOffer };
 			};
 			/**
 			 * Restore an EMPTY board from the copy in its project folder (`.dev3/board/`).
@@ -306,6 +409,22 @@ export type AppRPCSchema = {
 				params: GlobalSettings;
 				response: void;
 			};
+			/**
+			 * On-disk bytes per day of the message and notification logs, all projects summed.
+			 * With `retentionDays`, also what that retention would delete.
+			 */
+			getLogRetentionUsage: {
+				params: { retentionDays?: number };
+				response: LogRetentionUsage;
+			};
+			/**
+			 * The one writer of `logRetentionDays`; a shorter value prunes every log at once.
+			 * Rejects with LOG_RETENTION_CHANGED_MESSAGE when the stored value is not `expectedCurrent`.
+			 */
+			setLogRetention: {
+				params: { value: number | "forever"; expectedCurrent: number | "forever" };
+				response: GlobalSettings;
+			};
 			/** Toggle an (agentId, configId) pair in the global favorites list —
 			 *  add it (with LFU-then-LRU eviction once MAX_FAVORITES is reached) or
 			 *  remove it if already present. Returns the updated settings so the
@@ -331,6 +450,17 @@ export type AppRPCSchema = {
 			pxpipeProxyStop: {
 				params: void;
 				response: PxpipeProxyStatus;
+			};
+			/** Whether a Claude Code mod (`CLAUDE_MODS`) is installed and enabled. */
+			claudeModStatus: {
+				params: { modId: string };
+				response: ClaudeModStatus;
+			};
+			/** On installs the latest version (refreshing its marketplace first);
+			 *  off uninstalls it. Throws with the `claude plugin` error on failure. */
+			claudeModSetEnabled: {
+				params: { modId: string; enabled: boolean };
+				response: ClaudeModStatus;
 			};
 			/** The model catalog as the renderer may see it (no credential values). */
 			modelCatalogGet: {
@@ -386,6 +516,11 @@ export type AppRPCSchema = {
 				params: void;
 				response: CodingAgent[];
 			};
+			/** The pending agents.json storage notice, for a renderer that mounted after it was pushed. */
+			getAgentsStoreNotice: {
+				params: void;
+				response: AgentsStoreNotice | null;
+			};
 			saveAgents: {
 				params: { agents: CodingAgent[] };
 				response: void;
@@ -432,6 +567,11 @@ export type AppRPCSchema = {
 			getProductivityStats: {
 				params: void;
 				response: ProductivityStats;
+			};
+			/** Every artifact and shown media record across all projects and task statuses (the Library screen). */
+			getLibrary: {
+				params: void;
+				response: LibraryReport;
 			};
 			getAgentUsage: {
 				/** `since` (ISO) skips transcripts last written before that local day. */
@@ -484,6 +624,11 @@ export type AppRPCSchema = {
 			getProjectClaudeLogin: {
 				params: { projectId: string };
 				response: ProjectClaudeLogin;
+			};
+			/** Where each launch-picker row (no pick, each account) runs a Claude session. */
+			getClaudePickLaunches: {
+				params: { projectId: string; taskId?: string; resume?: boolean };
+				response: ClaudePickLaunches;
 			};
 			/** Every login some project pins via `CLAUDE_CONFIG_DIR`, one per directory. */
 			listPinnedClaudeLogins: {
@@ -542,6 +687,11 @@ export type AppRPCSchema = {
 			/** `accountId: "auto"` makes the usage-balanced router the default (claude/codex). */
 			setActiveAgentAccount: {
 				params: { kind: AgentAccountKind; accountId: string | null };
+				response: void;
+			};
+			/** Keep one login (`accountId: null` = the system login) out of Auto in every project. */
+			setAutoAccountExcluded: {
+				params: { kind: AgentAccountKind; accountId: string | null; excluded: boolean };
 				response: void;
 			};
 			/** What Auto would pick for a launch right now; null for a harness Auto cannot route. */
@@ -609,7 +759,7 @@ export type AppRPCSchema = {
 				 * `renameTask`'s customTitle: this does NOT mark the title user-edited,
 				 * so an agent may still rename it.
 				 */
-				params: { projectId: string; description: string; title?: string; status?: TaskStatus; existingBranch?: string; scratch?: boolean; draft?: boolean; opsWorkDir?: string; priority?: TaskPriority; taskType?: TaskType; epicId?: string };
+				params: { projectId: string; description: string; title?: string; status?: TaskStatus; existingBranch?: string; scratch?: boolean; draft?: boolean; opsWorkDir?: string; opsWorktree?: boolean; priority?: TaskPriority; taskType?: TaskType; epicId?: string; ownWorktree?: boolean };
 				response: Task;
 			};
 			/** Stored PR a review task reviews; looks it up once for tasks created before it was stored. */
@@ -676,7 +826,7 @@ export type AppRPCSchema = {
 				// attached remote browser, so the chime would play a second time on
 				// the same machine). Unset for CLI / branch-merge / agent
 				// approval, where no renderer played locally and the push is the sound.
-				params: { taskId: string; projectId: string; newStatus: TaskStatus; force?: boolean; clientPlayedSound?: boolean; clearBlocked?: boolean };
+				params: { taskId: string; projectId: string; newStatus: TaskStatus; force?: boolean; clientPlayedSound?: boolean; clearBlocked?: boolean; approvedAttachedRepo?: string | null };
 				response: Task;
 			};
 			setTaskBlocked: {
@@ -732,6 +882,10 @@ export type AppRPCSchema = {
 					existingBranch?: string | null;
 					draft?: boolean;
 					taskType?: TaskType | null;
+					ownWorktree?: boolean;
+					/** Operations only: the folder choice, resolved like createTask; null clears it. */
+					opsWorkDir?: string | null;
+					opsWorktree?: boolean;
 				};
 				response: Task;
 			};
@@ -772,6 +926,11 @@ export type AppRPCSchema = {
 				params: { taskId: string; projectId: string; fingerprint: string | null };
 				response: Task;
 			};
+			/** Unanswered merge offers, replayed on connect like `listPendingCompletionRequests`. */
+			listPendingMergeOffers: {
+				params: Record<string, never>;
+				response: PendingMergeOffer[];
+			};
 			getPtyUrl: {
 				params: { taskId: string; resume?: boolean };
 				// `hibernated` marks a recovery offer the user must accept explicitly:
@@ -787,7 +946,8 @@ export type AppRPCSchema = {
 				response: { url: string } | { gone: true };
 			};
 			resumeTask: {
-				params: { taskId: string };
+				/** `accountId` resumes every Claude pane on that account (null: system login); ignored with `restart`. */
+				params: { taskId: string; restart?: boolean; accountId?: string | null };
 				response: string;
 			};
 			restartTask: {
@@ -844,8 +1004,9 @@ export type AppRPCSchema = {
 			// `server` names ONE declared dev server; absent means the default
 			// (`devScript`), or the only declared server when there is no default.
 			// `all` fans the action out over every declared server instead.
+			// `focus`: the user asked for the pane from the UI, so focus moves to it.
 			runDevServer: {
-				params: { taskId: string; projectId: string; opId?: string; env?: Record<string, string>; args?: string[]; server?: string; all?: boolean };
+				params: { taskId: string; projectId: string; opId?: string; env?: Record<string, string>; args?: string[]; server?: string; all?: boolean; focus?: boolean };
 				response: DevServerStatus;
 			};
 			checkDevServer: {
@@ -860,7 +1021,7 @@ export type AppRPCSchema = {
 			// what keeps the UI's Restart button on the same configuration. `args`
 			// behaves the same way: omitted reuses, `[]` clears.
 			restartDevServer: {
-				params: { taskId: string; projectId: string; env?: Record<string, string>; args?: string[]; server?: string; all?: boolean };
+				params: { taskId: string; projectId: string; env?: Record<string, string>; args?: string[]; server?: string; all?: boolean; focus?: boolean };
 				response: DevServerStatus;
 			};
 			getDevServerStatus: {
@@ -891,7 +1052,9 @@ export type AppRPCSchema = {
 				response: BranchStatus;
 			};
 			getUnsavedWork: {
-				params: { taskId: string; projectId: string };
+				// `expectedAttachedRepo`: the attached repo the caller is about to approve for removal; a task
+				// attached to anything else is an error, so the check and the approval name the same repo.
+				params: { taskId: string; projectId: string; expectedAttachedRepo?: string | null };
 				response: UnsavedWork;
 			};
 			refreshTaskPrStatus: {
@@ -922,6 +1085,14 @@ export type AppRPCSchema = {
 			commitTaskViaAgent: {
 				params: { taskId: string; projectId: string };
 				response: { delivery: AgentPromptDelivery };
+			};
+			inspectOpsFolder: {
+				params: { path: string };
+				response: { repoRoot: string | null; defaultBranch: string | null };
+			};
+			setTaskAttachedRepo: {
+				params: { taskId: string; projectId: string; path: string | null };
+				response: Task;
 			};
 			mergeTask: {
 				params: { taskId: string; projectId: string; expectRoute?: MergeRoute; compareRef?: string };
@@ -961,7 +1132,7 @@ export type AppRPCSchema = {
 			};
 			getAppVersion: {
 				params: void;
-				response: { version: string; buildChannel: string };
+				response: { version: string; buildChannel: string; leanProtocolForcedByEnv: boolean; projectClaudeFolderSupported: boolean };
 			};
 			checkSystemRequirements: {
 				params: void;
@@ -971,10 +1142,30 @@ export type AppRPCSchema = {
 				params: void;
 				response: RosettaWarningInfo;
 			};
-			/** macOS: task terminals still run on a tmux server started outside launchd. */
+			/** macOS: the running bundle sits where it cannot update itself (DMG, translocation). */
+			getLaunchLocationIssue: {
+				params: void;
+				response: LaunchLocationIssue;
+			};
+			/** Copy the bundle into Applications, then quit and relaunch from there; `ok: true` arrives just before the quit. */
+			moveAppToApplications: {
+				params: void;
+				response: { ok: true; destination: string } | { ok: false; error: string };
+			};
+			/** macOS: the live tmux server can lose (or has lost) folder access for task terminals. */
 			getTmuxServerNotice: {
 				params: void;
-				response: { predatesLaunchd: boolean };
+				response: TmuxServerNotice;
+			};
+			/** What a `restartTmuxServer` would end right now; null when the server cannot be read. */
+			getTmuxRestartImpact: {
+				params: void;
+				response: TmuxRestartImpact | null;
+			};
+			/** Kill the default tmux server; open task terminals end and offer to resume. */
+			restartTmuxServer: {
+				params: void;
+				response: { ok: true };
 			};
 			checkGhAvailable: {
 				params: void;
@@ -1022,6 +1213,16 @@ export type AppRPCSchema = {
 			consumePendingTaskNavigation: {
 				params: void;
 				response: TaskNavigationTarget | null;
+			};
+			/** Resolve a `<seq:N>` / `<pr:N>` reference; a bare one uses `contextProjectId`. */
+			resolveTaskPrRef: {
+				params: { ref: string; contextProjectId?: string };
+				response: TaskPrRefResolution | null;
+			};
+			/** Hover preview of a reference; `fresh` re-reads a PR from GitHub. */
+			previewTaskPrRef: {
+				params: { ref: string; contextProjectId?: string; fresh?: boolean };
+				response: TaskPrRefPreview | null;
 			};
 			openNewWindow: {
 				params: void;
@@ -1081,12 +1282,32 @@ export type AppRPCSchema = {
 				params: { taskId: string; projectId: string; kind: "images" | "artifacts"; itemIds: string[] };
 				response: Task;
 			};
+			/** Pins (keeps) or unpins one shared item: a pinned item is never removed by automatic cleanup. */
+			setSharedMediaPinned: {
+				params: { taskId: string; projectId: string; mediaId: string; pinned: boolean };
+				response: Task;
+			};
+			/** Read-only: what deleting these clips would remove and free. `skipRefused` reports refused clips instead of throwing. */
+			previewSharedMediaDelete: {
+				params: { taskId: string; projectId: string; mediaIds: string[]; skipRefused?: boolean };
+				response: SharedMediaDeleteSummary;
+			};
+			/** Deletes stored show-media clip files, tombstoning their records. */
+			deleteSharedMedia: {
+				params: { taskId: string; projectId: string; mediaIds: string[]; skipRefused?: boolean };
+				response: { task: Task; summary: SharedMediaDeleteSummary };
+			};
 			toggleTaskWatch: {
 				params: { taskId: string; projectId: string; watched: boolean };
 				response: Task;
 			};
 			setTaskManualCompletion: {
 				params: { taskId: string; projectId: string; manualCompletion: boolean };
+				response: Task;
+			};
+			/** The user picks who completes the task; `agent` opts it in to `task move --status completed --force`. */
+			setTaskCompletionOwner: {
+				params: { taskId: string; projectId: string; owner: TaskCompletionOwner };
 				response: Task;
 			};
 			/**
@@ -1106,6 +1327,11 @@ export type AppRPCSchema = {
 			setTaskForeignCode: {
 				params: { taskId: string; projectId: string; foreignCode: boolean };
 				response: Task;
+			};
+			/** The project's last explicit AWS profile pick; null when it never made one. */
+			getRememberedBedrockProfile: {
+				params: { projectId: string };
+				response: { profile: string | null } | null;
 			};
 			/** Persist a deferred launch on a todo task ("Start in…"). */
 			scheduleTaskLaunch: {
@@ -1129,6 +1355,27 @@ export type AppRPCSchema = {
 				params: { taskId: string; projectId: string };
 				response: Task[];
 			};
+			/** Arm a "start after" condition on a todo task from the launch modal. */
+			setTaskLaunchAfter: {
+				params: {
+					taskId: string;
+					projectId: string;
+					prerequisiteTaskId: string;
+					until: LaunchAfterUntil;
+					variant: LaunchVariant | null;
+				};
+				response: Task;
+			};
+			/** Remove a "start after" condition without starting the task. */
+			clearTaskLaunchAfter: {
+				params: { taskId: string; projectId: string };
+				response: Task;
+			};
+			/** Start a waiting task now with its condition's agent (chip → "Start now"). */
+			startTaskLaunchAfterNow: {
+				params: { taskId: string; projectId: string };
+				response: void;
+			};
 			/** Queue a scheduled message ("Send later") on a task with a live agent. */
 			scheduleMessage: {
 				params: {
@@ -1146,9 +1393,30 @@ export type AppRPCSchema = {
 				params: { taskId: string; projectId: string; messageId: string };
 				response: Task;
 			};
+			/** Per task, how many `dev3 message`s wait behind an open agent prompt (#2342). */
+			getHeldAgentMessageCounts: {
+				params: Record<string, never>;
+				response: Record<string, number>;
+			};
+			/** The user sees no prompt: deliver the task's prompt-held messages now. */
+			sendHeldAgentMessagesNow: {
+				params: { taskId: string };
+				response: { released: number };
+			};
 			/** Deliver a pending scheduled message immediately and remove it. */
 			sendScheduledMessageNow: {
 				params: { taskId: string; projectId: string; messageId: string };
+				response: Task;
+			};
+			/** Save the task's message draft; blank `text` clears it. */
+			saveMessageDraft: {
+				/** `expectedUpdatedAt`: the draft version the caller read; a mismatch never re-arms, and `strict` refuses. */
+				params: { taskId: string; projectId: string; text: string; sendOnStop?: boolean; expectedUpdatedAt?: string | null; strict?: boolean };
+				response: Task;
+			};
+			/** Send the saved message draft to the live agent now and clear it. */
+			sendMessageDraft: {
+				params: { taskId: string; projectId: string };
 				response: Task;
 			};
 			/**
@@ -1160,7 +1428,7 @@ export type AppRPCSchema = {
 			 */
 			sendAgentMessageNow: {
 				params: { taskId: string; projectId: string; text: string };
-				response: { spilledPath: string | null; status: AgentPromptDelivery["status"] };
+				response: SentAgentMessage;
 			};
 			/**
 			 * An artifact message: text a human submitted from inside an artifact,
@@ -1171,7 +1439,7 @@ export type AppRPCSchema = {
 			 */
 			sendArtifactMessageToAgent: {
 				params: { taskId: string; text: string; artifactTitle: string; version: number; versionCount: number };
-				response: { spilledPath: string | null };
+				response: SentAgentMessage;
 			};
 			/** Review comments (`Task.review`): one RPC per mutation so an agent resolving through the CLI never races a whole-array write. */
 			addReviewComment: {
@@ -1314,7 +1582,10 @@ export type AppRPCSchema = {
 					agentId: string | null;
 					configId: string | null;
 					accountId?: string | null;
+					bedrockProfile?: string | null;
 					handoff?: boolean;
+					/** The user asked for this pane from the UI: focus moves to it. Absent → background. */
+					focus?: boolean;
 				};
 				response: SpawnAgentResult;
 			};
@@ -1399,7 +1670,8 @@ export type AppRPCSchema = {
 				response: void;
 			};
 			openInApp: {
-				params: { appName: string; path: string };
+				/** `appId` must name a default or user-configured app; anything else is refused. */
+				params: { appId: string; path: string };
 				response: void;
 			};
 			/**
@@ -1583,7 +1855,7 @@ export type AppRPCSchema = {
 				response: PRInfo[];
 			};
 			setTmuxTheme: {
-				params: { theme: "dark" | "light"; preference?: "dark" | "light" | "system"; appearancePreset?: "default" | "cmux" | "clarity" };
+				params: { theme: "dark" | "light"; preference?: "dark" | "light" | "beige" | "system" | "clarity" | "cmux"; appearancePreset?: "default" | "cmux" | "clarity"; beigeTone?: { depth: number; warmth: number } };
 				response: void;
 			};
 			/**
@@ -1705,6 +1977,12 @@ export type AppRPCSchema = {
 				params: { projectId: string | null; taskId: string | null };
 				response: void;
 			};
+			getAutoHibernateSuggestion: { params: {}; response: AutoHibernateSuggestion | null };
+			presentAutoHibernateSuggestion: { params: { id: string }; response: void };
+			respondAutoHibernateSuggestion: {
+				params: { id: string; action: "hibernate" | "snooze" | "hold"; taskIds: string[] };
+				response: void;
+			};
 			/**
 			 * Renderer reports its streamer-mode state together with the projects
 			 * marked `sensitive`, so the backend can drop OS-level notifications the
@@ -1722,7 +2000,8 @@ export type AppRPCSchema = {
 			 * releases it with a refusal.
 			 */
 			respondToAgentCompletionRequest: {
-				params: { requestId: string; approved: boolean };
+				// `attachedRepo`: the repo the dialog's unsaved-work check covered. Only that one may be removed; none means none.
+				params: { requestId: string; approved: boolean; attachedRepo?: string | null };
 				response: void;
 			};
 			/**
@@ -1743,7 +2022,8 @@ export type AppRPCSchema = {
 			 * releases it with a refusal.
 			 */
 			respondToAgentCancellationRequest: {
-				params: { requestId: string; approved: boolean };
+				// `attachedRepo`: the repo the dialog's unsaved-work check covered. Only that one may be removed; none means none.
+				params: { requestId: string; approved: boolean; attachedRepo?: string | null };
 				response: void;
 			};
 			/**
@@ -1760,7 +2040,8 @@ export type AppRPCSchema = {
 			 * task to To Do (agent stopped, worktree and dev3 branch deleted).
 			 */
 			respondToAgentResetRequest: {
-				params: { requestId: string; approved: boolean };
+				// `attachedRepo`: the repo the dialog's unsaved-work check covered. Only that one may be removed; none means none.
+				params: { requestId: string; approved: boolean; attachedRepo?: string | null };
 				response: void;
 			};
 			listPendingResetRequests: {
@@ -1847,6 +2128,8 @@ export type AppRPCSchema = {
 		};
 		messages: {
 			taskUpdated: { projectId: string; task: Task };
+			/** A task left `projectId`: deleted, or moved to another project (which also sends `taskUpdated`). */
+			taskRemoved: { projectId: string; taskId: string };
 			projectUpdated: { project: Project };
 			/** A board-copy write failed; sent once per failure streak, cleared by the next write that succeeds. */
 			boardCopyFailed: { projectId: string; projectName: string; reason: BoardCopyFailureReason };
@@ -1861,10 +2144,9 @@ export type AppRPCSchema = {
 			projectPtyDied: { projectId: string };
 			/** An in-app account sign-in changed phase; `state: null` = it was closed. */
 			accountLoginChanged: { kind: AgentAccountKind; state: AccountLoginState | null };
-			terminalBell: { taskId: string };
 			gitOpCompleted: { taskId: string; projectId: string; operation: string; ok: boolean };
 			branchMerged: { taskId: string; projectId: string; taskTitle: string; branchName: string; fingerprint: string | null; subject: TaskDialogSubject; shouldPrompt?: boolean; shouldNotify?: boolean };
-			manualCompletionChanged: { taskId: string; projectId: string; manualCompletion: boolean; taskSeq?: number; taskTitle?: string; projectName?: string };
+			manualCompletionChanged: { taskId: string; projectId: string; manualCompletion: boolean; selfCompletion?: boolean; taskSeq?: number; taskTitle?: string; projectName?: string };
 			/**
 			 * A branch-merged completion prompt was resolved by declining it
 			 * (`dismissMergeCompletionPrompt`). Lets other connected clients — a
@@ -1978,16 +2260,26 @@ export type AppRPCSchema = {
 			agentsUpdated: CodingAgent[];
 			/** Navigate to the task selected by the CLI. */
 			openTaskNavigation: TaskNavigationTarget;
+			/** Automatic hibernation notification; the renderer owns localized copy. */
+			taskAutoHibernated: { projectId: string; taskId: string };
+			autoHibernateSuggestionChanged: { suggestion: AutoHibernateSuggestion | null };
 			/**
 			 * CLI-initiated in-app toast (`dev3 notify`). When `taskId`/`projectId`
 			 * are present the toast is clickable and navigates to that task.
 			 */
+			/**
+			 * A launch fell back to PATH because a custom executable saved before custom
+			 * paths became strict no longer exists. Once per agent and path per host run.
+			 */
+			staleAgentPath: { agentId: string; agentName: string; path: string; command: string };
+			/** agents.json was unreadable; see AgentsStoreNotice. Also served by getAgentsStoreNotice. */
+			agentsStoreNotice: AgentsStoreNotice;
 			cliToast: {
 				taskId: string | null;
 				projectId: string | null;
 				message: string;
 				/** Renderer translation key for `message`, which stays the English fallback. */
-				messageKey?: "kanban.launchAccountRemoved";
+				messageKey?: CliToastMessageKey;
 				level: "info" | "success" | "error";
 				/** Optional in-app toast lifetime in milliseconds; omitted uses the default. */
 				durationMs?: number;
@@ -2032,12 +2324,15 @@ export type AppRPCSchema = {
 				preview: string;
 			};
 			/**
-			 * CLI-initiated attention signal (`dev3 attention`). Lights the red bell
-			 * badge on the task card with a hoverable `reason`, same surface the
-			 * terminal bell uses. `clear: true` (`dev3 attention --clear`) lowers the
-			 * badge and drops every accumulated reason instead of adding one.
+			 * Attention signal (`dev3 attention`, or a task newly entering User
+			 * questions). Lights the red badge on the task card with a hoverable
+			 * `reason`; `kind: "questions"` carries no reason, the renderer words it.
+			 * `clear: true` (`dev3 attention --clear`) lowers the badge and drops
+			 * every accumulated reason instead of adding one.
 			 */
-			cliAttention: { taskId: string; reason: string; clear?: boolean };
+			cliAttention: { taskId: string; reason: string; kind?: "questions"; clear?: boolean };
+			/** A task's count of messages waiting behind an open agent prompt changed; 0 clears it. */
+			heldAgentMessages: { taskId: string; count: number };
 			/**
 			 * CLI-shared images (`dev3 show-image`). Carries the task's shared images
 			 * so the renderer can raise the attention badge and open the lightbox
@@ -2115,6 +2410,8 @@ export type AppRPCSchema = {
 				checks: PRCheckInfo[];
 				prTitle: string | null;
 				isDraft: boolean | null;
+				authorLogin?: string | null;
+				lastCommitAt?: string | null;
 			};
 			/** An automation changed (CRUD, a run fired, nextRunAt advanced) — refresh the Automations panel. */
 			automationsUpdated: { projectId: string };

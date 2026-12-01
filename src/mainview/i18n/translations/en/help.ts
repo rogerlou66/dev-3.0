@@ -77,7 +77,7 @@ const help = {
 		"Points dev-3.0 at a git repository on this machine — pick a folder you already have, clone a URL, or create an empty repo. Nothing in it is modified by adding it. Every task on the resulting board gets its own branch, folder and terminal. The Operations option makes a board with no git at all, for work that is not code.",
 	"help.dashboard.opsBoard.title": "The Operations board",
 	"help.dashboard.opsBoard.body":
-		"A board for work that is not about a repository: research, one-off scripts, notes to an agent, anything you would otherwise not know where to file. Its tasks get a managed folder instead of a git worktree, so there is no branch, no diff and no pull request — everything else, including the agent and the terminal, works exactly as on a git board. Every install starts with this one, and you can add more.",
+		"A board for work that is not about a repository: research, one-off scripts, notes to an agent, anything you would otherwise not know where to file. Its tasks get a managed folder instead of a git worktree, so by default there is no branch and no diff; pick a repository as the working folder, or attach one from the Git bar, to get its diff and review — everything else, including the agent and the terminal, works exactly as on a git board. Every install starts with this one, and you can add more.",
 	"help.dashboard.firstRun.title": "Getting started",
 	"help.dashboard.firstRun.body":
 		"Shown until you add your first repository, then it is replaced by the Productivity Stats card. The shortest path is: add a project, open its board, write one task in plain words, and press Save & Start — that launches an agent on it straight away.",
@@ -92,6 +92,8 @@ const help = {
 	"help.inspector.sessionBar.title": "Session & agents",
 	"help.inspector.sessionBar.body":
 		"Drive who works on the task: drop a second agent into the same session, unleash a swarm of bug hunters, and split, zoom or rearrange tmux panes.",
+	"help.task.completionStrip.title": "Ready to complete",
+	"help.task.completionStrip.body": "The branch merged, or the agent says the work is done. Complete when nothing is left; until then the strip waits here and blocks nothing. The gear opens the setting that stops merge offers.",
 	"help.inspector.gitBar.title": "Git & PR",
 	"help.inspector.gitBar.body":
 		"Everything branch-related: view the diff, rebase onto the base branch, push, open a pull request, merge. Git operations run in a visible terminal so you always see what happens.",
@@ -196,7 +198,7 @@ const help = {
 		"N variants means N independent agents solving the same task in parallel, each in its own worktree and branch. Compare the results, keep the best one — the rest are cancelled.",
 	"help.modal.addProject.title": "Add a project",
 	"help.modal.addProject.body":
-		"Point dev3 at a local git repo, clone a remote first, or create an Operations board — a virtual project whose tasks run agents in managed folders, without git. Turn Auto-configure on to save the install and dev commands dev3 finds to .dev3/config.local.json.",
+		"Point dev3 at a local git repo, clone a remote first, or create an Operations board — a virtual project whose tasks run agents in managed folders, without git. Switch Git workflow off to add any folder whose tasks run in it directly. Turn Auto-configure on to save the install and dev commands dev3 finds to .dev3/config.local.json.",
 	"help.modal.importConversations.title": "Import conversations",
 	"help.modal.importConversations.body":
 		"Claude Code and Codex conversations that ran in this project's folder outside dev3 become ordinary tasks: a title, a retelling of the conversation as the description, and the `imported` label. Claude names its own conversations; a Codex one is named after the first request. Work from the last week keeps a worktree; older work lands in Completed.",
@@ -209,9 +211,9 @@ const help = {
 	"help.modal.automation.title": "Automation",
 	"help.modal.automation.body":
 		"A schedule that fires an agent on a recurring cadence. Pick the cadence, timezone, prompt, and agent — each run creates an ordinary task on the board.",
-	"help.modal.scheduleMessage.title": "Send later",
+	"help.modal.scheduleMessage.title": "Message the agent",
 	"help.modal.scheduleMessage.body":
-		"Queue a one-shot prompt to reach the live agent (or a chosen tmux pane) at a later time — a nudge, a follow-up, or a reminder without babysitting the session.",
+		"Write to the live agent outside its terminal, so nothing typed into the pane can submit it. The text autosaves as the task's draft; keep it as a note (Not now), send it now, when the agent stops, or at a later time (optionally to a chosen tmux pane).",
 	"help.modal.bugHunters.title": "Bug hunters",
 	"help.modal.bugHunters.body":
 		"Unleash a swarm of parallel agents on this task's code, each hunting bugs from a different angle in its own worktree. Choose how many and which agent; findings come back for you to triage.",
@@ -219,7 +221,7 @@ const help = {
 	// ── Viewers & workspace ──
 	"help.viewer.images.title": "Shared images",
 	"help.viewer.images.body":
-		"Screenshots and renders an agent surfaced with `dev3 show-image`, newest first. Step through the history, download an image (also on right-click), copy its path, or reveal the original file on disk. Video and audio shared with `dev3 show-media` play in place: play, pause, seek and volume are on the player, and nothing starts on its own.",
+		"Screenshots and renders an agent surfaced with `dev3 show-image`, newest first. Step through the history, download an image (also on right-click), copy its path, or reveal the original file on disk. Video and audio shared with `dev3 show-media` play in place: nothing starts on its own. A video gets its own transport: frame step (, and .), speed from 0.25× to 2× (< and >), and Comment (C), which pins a note to the paused moment; markers on the timeline jump back to it, and Send hands all of them to the agent with their timestamps.",
 	"help.viewer.artifact.title": "Artifact",
 	"help.viewer.artifact.body":
 		"An interactive HTML report an agent built with `dev3 show-artifact`, sandboxed and opened as a popup over the task — the same way images open. Go fullscreen, step through past artifacts, or download it as HTML (or a ZIP when it bundles images). Escape closes it.",
@@ -269,7 +271,7 @@ const help = {
 		"Three glyphs, three sizes of list. The folder shows only this project's tasks. The ring shows every project in the same space, and is struck through when this project is in none of them. The globe shows every task on the machine, which is how you find work you left running somewhere else.",
 	"help.sidebar.showHidden.title": "Tasks you hid from this list",
 	"help.sidebar.showHidden.body":
-		"Hiding a task drops its whole variant group out of Active Tasks and nothing else: it keeps working, keeps notifying, and stays on the board. This eye sits by the filter funnel, appears only while something is hidden, and brings those rows back, dimmed and marked, until you press it again. A red dot on it means one of them is asking for you. The funnel's is:hidden token does the same from the filter, for the tasks you hid. Hibernated and disconnected tasks are left out too and come back with this eye or the is:hibernated token; waking or recovering one puts it back in the list.",
+		"Hiding a task drops its whole variant group out of Active Tasks and nothing else: it keeps working, keeps notifying, and stays on the board. This eye sits by the filter funnel, appears only while something is hidden, and brings those rows back, dimmed and marked, until you press it again. A red dot on it means one of them is asking for you. The funnel's is:hidden token does the same from the filter, for the tasks you hid. Hibernated tasks and tasks with no agent are left out too and come back with this eye or the is:hibernated token; waking or recovering one puts it back in the list.",
 	"help.tips.card.title": "Did you know?",
 	"help.tips.card.body":
 		"One short pointer at a time towards something dev3 does that no button on screen announces — a shortcut, a drag, a CLI command. Dismiss it and it never returns; there is a switch in Settings if you would rather have none of them.",

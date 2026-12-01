@@ -1,13 +1,15 @@
 import { copyFileSync, existsSync, lstatSync, readFileSync, readlinkSync, realpathSync, writeFileSync } from "node:fs";
+import { isInProjectTaskPath } from "../shared/project-storage";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { load } from "js-toml";
 import { buildCodexHooks, AGENT_STATUS_HOOK_EVENTS, mentionsDev3Cli } from "../shared/agent-hooks";
 import { type CliVersion, isCliVersionAtLeast, parseCliVersion } from "../shared/agent-model-cli-requirements";
 import type { HookCliDialect } from "../shared/dev3-cli-path";
+import { ensureCodexDev3Rules } from "./codex-rules";
 import { createLogger } from "./logger";
 import { spawn } from "./spawn";
-import { agentBinaryPathOverride } from "./executable";
+import { agentBinaryPathOverride, enforcedCustomBinaryPaths } from "./executable";
 import { resolveBinaryPath } from "./rpc-handlers/shared-pure";
 import { loadSettings } from "./settings";
 import { DEV3_CODEX_DARK_PROFILE, DEV3_CODEX_LIGHT_PROFILE } from "./theme-state";
@@ -679,7 +681,7 @@ export function isDev3TrustPath(projectPath: string, dev3Home: string): boolean 
 	const normalize = (value: string) => value.replaceAll("\\", "/").replace(/\/+$/, "");
 	const root = normalize(dev3Home);
 	const target = normalize(projectPath);
-	return [`${root}/worktrees/`, `${root}/ops/`].some((prefix) => target.startsWith(prefix));
+	return [`${root}/worktrees/`, `${root}/ops/`].some((prefix) => target.startsWith(prefix)) || isInProjectTaskPath(target);
 }
 
 /**
@@ -841,7 +843,7 @@ async function probeCodex(flag: "--version" | "--help"): Promise<string | null> 
 export async function resolveCodexInstallRoots(platform: NodeJS.Platform = process.platform): Promise<string[] | undefined> {
 	if (platform !== "darwin") return undefined;
 	const settings = await loadSettings();
-	const override = agentBinaryPathOverride("builtin-codex", "codex", settings.agentBinaryPaths, settings.agentCustomBinaryPaths);
+	const override = agentBinaryPathOverride("builtin-codex", "codex", settings.agentBinaryPaths, enforcedCustomBinaryPaths(settings));
 	const launcher = resolveBinaryPath("codex", override).resolvedPath;
 	if (!launcher) return undefined;
 	return codexInstallReadRoots(launcher);
@@ -1709,6 +1711,7 @@ export async function ensureCodexConfigFile(homePath: string): Promise<void> {
 	const codexVersion = await detectCodexVersion();
 	if (codexVersion === null) return;
 	const syntax = getCodexSyntaxForVersion(codexVersion);
+	ensureCodexDev3Rules(join(homePath, ".codex"), homePath);
 
 	try {
 		let content: string | null = null;

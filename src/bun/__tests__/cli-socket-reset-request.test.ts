@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import type { Project, Task, CliRequest } from "../../shared/types";
+import { isStatusGuardBlocked, type Project, type Task, type CliRequest } from "../../shared/types";
 
 // ---- Mocks (same boundary set as cli-socket-handlers.test.ts) ----
 
@@ -155,7 +155,7 @@ async function openRequest(task: Task, params: Record<string, unknown> = {}) {
 }
 
 describe("task.requestReset (T17, T17b)", () => {
-	it("pushes its OWN dialog channel and resets with the consent captured when it opened", async () => {
+	it("pushes its OWN dialog channel even for an out-of-task caller, and resets with the consent captured when it opened", async () => {
 		const task = makeTask({ status: "review-by-user", lifecycleStartedAt: STARTED });
 		const { resp, event, requestId } = await openRequest(task);
 		expect(event).toBe("agentResetRequested");
@@ -170,31 +170,65 @@ describe("task.requestReset (T17, T17b)", () => {
 		expect(resetTaskToTodo).toHaveBeenCalledWith({
 			taskId: task.id,
 			projectId: "proj-1",
-			consent: { worktreePath: "/tmp/wt", lifecycleStartedAt: STARTED },
+			consent: { worktreePath: "/tmp/wt", lifecycleStartedAt: STARTED, attachedRepo: null, approvedAttachedRepo: null },
 		});
 		expect(moveTask).not.toHaveBeenCalled();
 	});
 
-	it("an out-of-task caller (no sourceTaskId) still needs the dialog — origin grants no consent", async () => {
-		const { resp, event, requestId } = await openRequest(makeTask());
-		expect(event).toBe("agentResetRequested");
-		resolveAgentRequest(requestId, { approved: false });
-		expect((await resp).data).toEqual({ approved: false });
-		expect(resetTaskToTodo).not.toHaveBeenCalled();
+	it("approves for removal the attached repo the dialog reports it checked, and none when its unsaved-work check failed", async () => {
+		const task = makeTask({ status: "review-by-user", lifecycleStartedAt: STARTED, attachedRepo: "/ops/s/ab/work/wt-a" });
+		const ask = async (decision: { approved: boolean; attachedRepo?: string | null }) => {
+			const { resp, requestId } = await openRequest(task);
+			vi.mocked(resetTaskToTodo).mockResolvedValue({ task: { ...task, status: "todo" as const }, keptBranches: [] });
+			resolveAgentRequest(requestId, decision);
+			await resp;
+			const calls = vi.mocked(resetTaskToTodo).mock.calls;
+			return calls[calls.length - 1]![0].consent;
+		};
+
+		// `attachedRepo` stays the staleness key from when the dialog opened; only `approvedAttachedRepo` follows the check.
+		const key = "/ops/s/ab/work/wt-a";
+		expect(await ask({ approved: true, attachedRepo: key })).toMatchObject({ attachedRepo: key, approvedAttachedRepo: key, lifecycleStartedAt: STARTED });
+		expect(await ask({ approved: true, attachedRepo: "/ops/s/ab/work/wt-b" })).toMatchObject({ attachedRepo: key, approvedAttachedRepo: "/ops/s/ab/work/wt-b" });
+		expect(await ask({ approved: true })).toMatchObject({ attachedRepo: key, approvedAttachedRepo: null });
 	});
 
-	it("declined changes nothing (the task's own agent asking)", async () => {
-		const { resp, requestId } = await openRequest(makeTask(), { sourceTaskId: "task-abc12345-1111-2222-3333-444444444444" });
+	it("flags the dialog when the task's branch survives the reset (owned Operations worktree)", async () => {
+		const plain = await openRequest(makeTask({ status: "in-progress", lifecycleStartedAt: STARTED }));
+		expect(listPendingAgentRequests("reset")[0].dialog.branchKept).toBeUndefined();
+		resolveAgentRequest(plain.requestId, { approved: false });
+		await plain.resp;
+
+		const owned = await openRequest(makeTask({ status: "in-progress", lifecycleStartedAt: STARTED, attachedRepo: "/repo", opsWorktree: true }));
+		expect(listPendingAgentRequests("reset")[0].dialog.branchKept).toBe(true);
+		resolveAgentRequest(owned.requestId, { approved: false });
+		await owned.resp;
+	});
+
+	it("parks its own agent's task in Has Questions while it waits and puts it back to work on decline", async () => {
+		const own = "task-abc12345-1111-2222-3333-444444444444";
+		let stored = makeTask({ lifecycleStartedAt: STARTED });
+		vi.mocked(moveTask).mockImplementation(async (p) => {
+			if (p.newStatus && !isStatusGuardBlocked(stored.status, p)) stored = { ...stored, status: p.newStatus };
+			return { ...stored };
+		});
+		const { resp, requestId } = await openRequest(stored, { sourceTaskId: own });
+		vi.mocked(data.loadTasks).mockImplementation(async () => [{ ...stored }]);
+		await vi.waitFor(() => expect(stored.status).toBe("user-questions"));
+		expect(moveTask).toHaveBeenCalledWith(expect.objectContaining({ newStatus: "user-questions", ifStatus: "in-progress", skipQuestionsBadge: true }));
+		expect(moveTask).not.toHaveBeenCalledWith(expect.objectContaining({ newStatus: "todo" }));
+
 		resolveAgentRequest(requestId, { approved: false });
+
 		expect((await resp).data).toEqual({ approved: false });
+		expect(stored.status).toBe("in-progress");
 		expect(resetTaskToTodo).not.toHaveBeenCalled();
-		expect(moveTask).not.toHaveBeenCalled();
 	});
 
 	it("a run that ends first voids the request as stale — never approved (T9b)", async () => {
 		const { resp } = await openRequest(makeTask({ lifecycleStartedAt: STARTED }));
 		expect(voidAgentRequest("reset", "task-abc12345-1111-2222-3333-444444444444")).toBe(true);
-		expect((await resp).data).toEqual({ approved: false, stale: true });
+		expect((await resp).data).toMatchObject({ approved: false, stale: true });
 		expect(resetTaskToTodo).not.toHaveBeenCalled();
 	});
 
@@ -211,7 +245,7 @@ describe("task.requestReset (T17, T17b)", () => {
 		}
 	});
 
-	it("a clean To Do card, a completed task: plain move, no dialog", async () => {
+	it("a clean To Do card, a completed task: plain move, no dialog; a To Do card with a worktree asks", async () => {
 		for (const task of [makeTask({ status: "todo", worktreePath: null }), makeTask({ status: "completed", worktreePath: null })]) {
 			vi.clearAllMocks();
 			setupTask(task);
@@ -224,20 +258,26 @@ describe("task.requestReset (T17, T17b)", () => {
 			expect(pushFn).not.toHaveBeenCalled();
 			expect(resetTaskToTodo).not.toHaveBeenCalled();
 		}
-	});
 
-	it("a legacy To Do card that still owns a worktree asks, like an active one", async () => {
+		// A legacy To Do card that still owns a worktree asks, like an active one.
 		const { event, requestId, resp } = await openRequest(makeTask({ status: "todo", worktreePath: "/tmp/wt" }));
 		expect(event).toBe("agentResetRequested");
 		resolveAgentRequest(requestId, { approved: false });
 		await resp;
 	});
 
-	it("approval.status knows the reset kind", async () => {
+	it("approval.status knows the reset kind and reports a stale void as stale", async () => {
 		setupTask(makeTask());
 		const resp = await handleRequest({ id: "r", method: "approval.status", params: { taskId: "task-abc12345", projectId: "proj-1", kind: "reset" } });
 		expect(resp.ok).toBe(true);
 		expect(resp.data).toMatchObject({ kind: "reset", state: "none" });
+
+		// A stale void is reported as stale.
+		const opened = await openRequest(makeTask({ lifecycleStartedAt: STARTED }));
+		voidAgentRequest("reset", "task-abc12345-1111-2222-3333-444444444444");
+		await opened.resp;
+		const status = await handleRequest({ id: "r", method: "approval.status", params: { taskId: "task-abc12345", projectId: "proj-1", kind: "reset" } });
+		expect(status.data).toMatchObject({ kind: "reset", state: "answered", approved: false, stale: true, resetNeeded: true });
 	});
 });
 
@@ -277,14 +317,6 @@ describe("task.requestReset — joined waiters", () => {
 			expect(resp.error).toContain("worktree is locked");
 		}
 		expect(resetTaskToTodo).toHaveBeenCalledTimes(1);
-	});
-
-	it("a stale void is reported as stale in approval.status", async () => {
-		const { resp } = await openRequest(makeTask({ lifecycleStartedAt: STARTED }));
-		voidAgentRequest("reset", "task-abc12345-1111-2222-3333-444444444444");
-		await resp;
-		const status = await handleRequest({ id: "r", method: "approval.status", params: { taskId: "task-abc12345", projectId: "proj-1", kind: "reset" } });
-		expect(status.data).toMatchObject({ kind: "reset", state: "answered", approved: false, stale: true, resetNeeded: true });
 	});
 
 	it("an answer from another dialog kind cannot settle a reset", async () => {
