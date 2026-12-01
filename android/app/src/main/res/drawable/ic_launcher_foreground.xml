@@ -1,20 +1,21 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- Generated from branding/dev3-mark.svg, centered in the 66dp adaptive-icon safe zone. -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
 	android:width="108dp"
 	android:height="108dp"
 	android:viewportWidth="108"
 	android:viewportHeight="108">
 	<path
-		android:pathData="M30,32 L50,54 L30,76"
+		android:pathData="M28.26,43.86 L38.4,54.0 L28.26,64.14"
 		android:fillColor="@android:color/transparent"
-		android:strokeColor="@android:color/white"
-		android:strokeWidth="8"
+		android:strokeColor="#4596FE"
+		android:strokeWidth="5.46"
 		android:strokeLineCap="round"
 		android:strokeLineJoin="round" />
 	<path
-		android:pathData="M58,74 L82,74"
-		android:fillColor="@android:color/transparent"
-		android:strokeColor="@android:color/white"
-		android:strokeWidth="8"
-		android:strokeLineCap="round" />
+		android:pathData="M48.93,40.74 h5.46 a1.95,1.95 0 0 1 1.95,1.95 v3.12 a1.95,1.95 0 0 1 -1.95,1.95 h-5.46 a1.95,1.95 0 0 1 -1.95,-1.95 v-3.12 a1.95,1.95 0 0 1 1.95,-1.95 z M48.93,50.88 h5.46 a1.95,1.95 0 0 1 1.95,1.95 v3.12 a1.95,1.95 0 0 1 -1.95,1.95 h-5.46 a1.95,1.95 0 0 1 -1.95,-1.95 v-3.12 a1.95,1.95 0 0 1 1.95,-1.95 z M48.93,61.02 h5.46 a1.95,1.95 0 0 1 1.95,1.95 v3.12 a1.95,1.95 0 0 1 -1.95,1.95 h-5.46 a1.95,1.95 0 0 1 -1.95,-1.95 v-3.12 a1.95,1.95 0 0 1 1.95,-1.95 z M60.63,40.74 h5.46 a1.95,1.95 0 0 1 1.95,1.95 v3.12 a1.95,1.95 0 0 1 -1.95,1.95 h-5.46 a1.95,1.95 0 0 1 -1.95,-1.95 v-3.12 a1.95,1.95 0 0 1 1.95,-1.95 z M60.63,50.88 h5.46 a1.95,1.95 0 0 1 1.95,1.95 v3.12 a1.95,1.95 0 0 1 -1.95,1.95 h-5.46 a1.95,1.95 0 0 1 -1.95,-1.95 v-3.12 a1.95,1.95 0 0 1 1.95,-1.95 z"
+		android:fillColor="#E6EDF3" />
+	<path
+		android:pathData="M72.33,40.74 h5.46 a1.95,1.95 0 0 1 1.95,1.95 v3.12 a1.95,1.95 0 0 1 -1.95,1.95 h-5.46 a1.95,1.95 0 0 1 -1.95,-1.95 v-3.12 a1.95,1.95 0 0 1 1.95,-1.95 z"
+		android:fillColor="#4596FE" />
 </vector>
