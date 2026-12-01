@@ -112,7 +112,7 @@ export const BUILTIN_TIPS: readonly Tip[] = [
 		bodyKey: "tip.terminalPreview.body",
 		icon: "\u{F0489}", // nf-md-monitor
 		score: 5,
-		contexts: ["board", "terminal"],
+		contexts: ["board"],
 	},
 	{
 		id: "builtin:tip.task-overview-hover",

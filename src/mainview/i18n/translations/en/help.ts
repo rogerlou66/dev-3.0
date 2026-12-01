@@ -246,7 +246,7 @@ const help = {
 		"Every tmux session dev3 is running across all tasks. Copy an attach command to open one in your own terminal, or kill a stale session to free it up.",
 	"help.sidebar.activeTasks.title": "Active tasks",
 	"help.sidebar.activeTasks.body":
-		"Every task with a live agent, across all projects. Click to jump to it; hover for a live terminal preview.",
+		"Every task with a live agent, across all projects. Click a task to open it.",
 
 	// ── Form fields ──
 	"help.field.taskBranch.title": "Why this branch?",

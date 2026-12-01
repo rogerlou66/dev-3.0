@@ -69,10 +69,6 @@ interface ActiveTaskRowProps {
 	/** True when hiding this row will drop it out of the list, so it earns the
 	 *  exit animation. False in reveal mode, where it only dims in place. */
 	animateOut: boolean;
-	onMouseEnter: (taskId: string, anchor: HTMLElement, target: EventTarget | null) => void;
-	onMouseLeave: () => void;
-	/** Closes the hover terminal preview before navigating away. */
-	closePreview: () => void;
 }
 
 /**
@@ -102,9 +98,6 @@ function ActiveTaskRow({
 	onSetPriority,
 	onSetHidden,
 	animateOut,
-	onMouseEnter,
-	onMouseLeave,
-	closePreview,
 }: ActiveTaskRowProps) {
 	const t = useT();
 	const markers = labelTaskMarkers(placeTaskMarkers(useTaskMarkerEntries(), { task, surface: "sidebar" }), t, { task, surface: "sidebar" });
@@ -195,7 +188,6 @@ function ActiveTaskRow({
 
 	async function handleSetHidden(e: React.MouseEvent) {
 		e.stopPropagation();
-		closePreview();
 		try {
 			if (animateOut && !reducedMotion) {
 				setHiding(true);
@@ -226,10 +218,6 @@ function ActiveTaskRow({
 				openTask();
 			}}
 			{...contextMenu.handlers}
-			onContextMenu={(e) => {
-				closePreview();
-				contextMenu.handlers.onContextMenu(e);
-			}}
 			onKeyDown={(e) => {
 				// Row is a div (so the nested buttons are valid HTML); restore
 				// native button keyboard activation.
@@ -245,10 +233,6 @@ function ActiveTaskRow({
 					openTask();
 				}
 			}}
-			onMouseEnter={(e) => {
-				if (!task.shuttingDown) onMouseEnter(task.id, e.currentTarget, e.target);
-			}}
-			onMouseLeave={onMouseLeave}
 			className={`group relative flex w-full items-stretch text-left transition-[color,background-color,opacity,transform] duration-200 ease-[cubic-bezier(0.2,0,0,1)] motion-reduce:transition-none cursor-pointer focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-accent/60 ${
 				task.shuttingDown
 					? "grayscale opacity-40 pointer-events-none"
@@ -394,7 +378,6 @@ function ActiveTaskRow({
 						agents={agents}
 						navigate={navigate}
 						projectId={taskProject.id}
-						onOpen={closePreview}
 						size="sm"
 						testId={`variant-indicator-${task.id}`}
 					/>

@@ -391,7 +391,6 @@ function ProjectView({
 							navigate={navigate}
 							agents={agents}
 							bellCounts={bellCounts}
-							bellReasons={bellReasons}
 							taskPorts={taskPorts}
 							disableGlobalFindShortcut={inlineDiff.isOpen}
 						/>

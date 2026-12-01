@@ -477,7 +477,6 @@ export type CompletionOfferStyle = "dialog" | "inline";
 /** The dialog answers fastest, so a finished task's agent, worktree and memory go soonest. */
 export const DEFAULT_COMPLETION_OFFER_STYLE: CompletionOfferStyle = "dialog";
 
-/** Dashboard Board card layouts; every one keeps the board's fixed 58px row. */
 export const DASHBOARD_CARD_STYLES = ["classic", "avatar-ring", "title-bar"] as const;
 export type DashboardCardStyle = (typeof DASHBOARD_CARD_STYLES)[number];
 export const DEFAULT_DASHBOARD_CARD_STYLE: DashboardCardStyle = "classic";

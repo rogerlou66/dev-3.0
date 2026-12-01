@@ -9,7 +9,6 @@ import { groupTasksIntoTiers } from "./sidebarTiers";
 import { toast } from "../toast";
 import { useStatusColors } from "../hooks/useStatusColors";
 import { useTaskPrBadges } from "../hooks/useTaskPrBadges";
-import { useTerminalPreview } from "../hooks/useTerminalPreview";
 import { useLatestCallback } from "../hooks/useLatestCallback";
 import { useVariantGroups } from "../hooks/useStableMap";
 import { api } from "../rpc";
@@ -24,7 +23,6 @@ import FilterFunnel from "./FilterFunnel";
 import { useRememberedFilter } from "../hooks/useRememberedFilter";
 import TipCard from "./TipCard";
 import { useTipRotation } from "../hooks/useTipRotation";
-import TerminalPreviewPopover from "./TerminalPreviewPopover";
 import { getTaskAgentMeta } from "../utils/taskAgentMeta";
 import Tooltip from "./Tooltip";
 import { EyeIcon, PanelLeftIcon } from "./TaskIcons";
@@ -102,7 +100,6 @@ export interface ActiveTasksSidebarProps {
 	navigate: (route: Route) => void;
 	agents: CodingAgent[];
 	bellCounts: Map<string, number>;
-	bellReasons?: Map<string, string[]>;
 	taskPorts: Map<string, PortInfo[]>;
 	disableGlobalFindShortcut?: boolean;
 }
@@ -187,13 +184,11 @@ function ActiveTasksSidebar({
 	navigate,
 	agents,
 	bellCounts,
-	bellReasons,
 	taskPorts,
 	disableGlobalFindShortcut = false,
 }: ActiveTasksSidebarProps) {
 	const t = useT();
 	const statusColors = useStatusColors();
-	const preview = useTerminalPreview();
 	// Feature-discovery tips in the task view (terminal context leads the rotation).
 	const { tip: currentTip, tipState, applyTipState } = useTipRotation("terminal");
 	// One filter for the whole sidebar, like its scope: it follows the user across tasks and projects.
@@ -563,7 +558,6 @@ function ActiveTasksSidebar({
 
 	const handleTaskClick = useLatestCallback((task: Task) => {
 		if (task.shuttingDown) return;
-		preview.close();
 		const targetProjectId = task.projectId || project?.id;
 		if (!targetProjectId) return;
 		if (task.id === activeTaskId && project && targetProjectId === project.id) {
@@ -576,8 +570,6 @@ function ActiveTasksSidebar({
 			activeTaskId: task.id,
 		});
 	});
-	const handlePreviewEnter = useLatestCallback(preview.handlers.onMouseEnter);
-	const handlePreviewLeave = useLatestCallback(preview.handlers.onMouseLeave);
 
 	const projectLabels = project?.labels ?? NO_LABELS;
 
@@ -891,9 +883,6 @@ function ActiveTasksSidebar({
 											onSetPriority={handleSetPriority}
 											onSetHidden={handleSetHidden}
 											animateOut={!task.hidden && !revealHidden}
-											onMouseEnter={handlePreviewEnter}
-											onMouseLeave={handlePreviewLeave}
-											closePreview={preview.close}
 										/>
 									</div>
 								);
@@ -902,25 +891,6 @@ function ActiveTasksSidebar({
 					))
 				)}
 			</div>
-
-			{(() => {
-				const hoveredTask = preview.state.activeTaskId
-					? tasks.find((t) => t.id === preview.state.activeTaskId)
-					: null;
-				return (
-					<TerminalPreviewPopover
-						{...preview.state}
-						taskId={hoveredTask?.id ?? null}
-						projectId={project?.id ?? hoveredTask?.projectId ?? ""}
-						overview={hoveredTask?.overview ?? null}
-						userOverview={hoveredTask?.userOverview ?? null}
-						description={hoveredTask?.description ?? null}
-						attentionReasons={hoveredTask ? bellReasons?.get(hoveredTask.id) : undefined}
-						task={hoveredTask}
-						agents={agents}
-					/>
-				);
-			})()}
 		</nav>
 	);
 }
