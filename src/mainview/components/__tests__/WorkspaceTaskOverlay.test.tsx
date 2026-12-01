@@ -3,11 +3,14 @@ import userEvent from "@testing-library/user-event";
 import type { Project, Task } from "../../../shared/types";
 import { I18nProvider } from "../../i18n";
 import { __resetBackLayersForTests, closeTopBackLayer } from "../../back-navigation";
+import { MobileProvider } from "../../hooks/useMobile";
 import WorkspaceTaskOverlay from "../WorkspaceTaskOverlay";
 
 const getTasks = vi.fn();
+let desktopShell = false;
 
 vi.mock("../../rpc", () => ({
+	get isElectrobun() { return desktopShell; },
 	api: { request: { getTasks: (params: { projectId: string }) => getTasks(params) } },
 }));
 
@@ -65,7 +68,7 @@ function renderOverlay(overrides?: Partial<React.ComponentProps<typeof Workspace
 		onTaskMissing: vi.fn(),
 		...overrides,
 	};
-	return { props, ...render(<I18nProvider><WorkspaceTaskOverlay {...props} /></I18nProvider>) };
+	return { props, ...render(<MobileProvider><I18nProvider><WorkspaceTaskOverlay {...props} /></I18nProvider></MobileProvider>) };
 }
 
 type Point = [x: number, y: number];
@@ -145,15 +148,29 @@ describe("WorkspaceTaskOverlay", () => {
 	});
 
 	describe("swipe to close", () => {
-		function renderAt(width = 390) {
+		function renderAt({ width = 390, screenWidth = width, native = false, coarse = true }: {
+			width?: number;
+			screenWidth?: number;
+			native?: boolean;
+			coarse?: boolean;
+		} = {}) {
+			desktopShell = native;
 			vi.stubGlobal("innerWidth", width);
+			vi.stubGlobal("screen", { width: screenWidth });
+			vi.spyOn(navigator, "maxTouchPoints", "get").mockReturnValue(5);
 			const matchMedia = window.matchMedia;
-			vi.spyOn(window, "matchMedia").mockImplementation((query) =>
-				query === "(max-width: 767px)" ? { ...matchMedia(query), matches: width < 768 } : matchMedia(query));
+			vi.spyOn(window, "matchMedia").mockImplementation((query) => {
+				const media = matchMedia(query);
+				if (query === "(max-width: 767px)") return { ...media, matches: width < 768 };
+				if (query === "(pointer: coarse)") return { ...media, matches: coarse };
+				if (query === "(pointer: fine)") return { ...media, matches: !coarse };
+				return media;
+			});
 			return renderOverlay().props;
 		}
 
 		afterEach(() => {
+			desktopShell = false;
 			vi.unstubAllGlobals();
 			vi.restoreAllMocks();
 		});
@@ -242,9 +259,27 @@ describe("WorkspaceTaskOverlay", () => {
 			expect(props.onRequestClose).not.toHaveBeenCalled();
 		});
 
-		it("keeps the desktop overlay open on an edge swipe", () => {
-			const props = renderAt(1024);
-			swipe(screen.getByLabelText("terminal content"), [20, 200], [140, 201]);
+		it.each([
+			{ environment: "wide desktop browser", width: 1440 },
+			{ environment: "narrow desktop browser", width: 600, screenWidth: 1440 },
+			{ environment: "desktop shell on a small screen", width: 390, screenWidth: 390, native: true },
+			{ environment: "small-screen browser with a fine primary pointer", width: 390, coarse: false },
+			{ environment: "tablet at the wide layout breakpoint", width: 768, screenWidth: 820 },
+		])("passes touch gestures through in a $environment", (environment) => {
+			const props = renderAt(environment);
+			for (const target of [
+				screen.getByLabelText("terminal content"),
+				screen.getByRole("heading"),
+				screen.getByRole("button", { name: "Open full page" }),
+			]) {
+				const onMove = vi.fn();
+				target.addEventListener("touchmove", onMove);
+				touch(target, "touchstart", [20, 200]);
+				const move = touch(target, "touchmove", [140, 201]);
+				touch(target, "touchend", [140, 201]);
+				expect(move.defaultPrevented).toBe(false);
+				expect(onMove).toHaveBeenCalledOnce();
+			}
 			expect(props.onRequestClose).not.toHaveBeenCalled();
 		});
 	});
