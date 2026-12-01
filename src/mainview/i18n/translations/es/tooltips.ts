@@ -10,7 +10,7 @@ export const tooltips = {
 		"Una terminal desechable para comandos rápidos. Corre como tarea scratch en el tablero Operations, así que no toca los worktrees de tus proyectos.",
 	"ttip.header.projectTerminal": "Una terminal en la carpeta raíz del proyecto — el árbol de trabajo principal, no el worktree de una tarea.",
 	"ttip.header.remoteAccess":
-		"Sirve esta app a tu teléfono u otro navegador mediante un túnel seguro. Observa a los agentes y responde sus preguntas desde cualquier lugar.",
+		"Abre la aplicación desde un navegador que pueda acceder a la dirección de red seleccionada.",
 	"ttip.header.stats": "Tareas completadas, líneas cambiadas y velocidad de los agentes en el tiempo — por proyecto y en total.",
 	"ttip.header.github": "Abre el repositorio de GitHub de este proyecto en tu navegador.",
 	"ttip.header.reportBug": "¿Algo en dev-3.0 no funciona? Crea un issue de GitHub desde aquí mismo.",

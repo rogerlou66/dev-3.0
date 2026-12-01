@@ -1689,11 +1689,6 @@ svg .hdr-draw { stroke-dasharray: 1; stroke-dashoffset: 0; }
 .header-anim:is(:hover, :focus-visible) .hdr-qr3 { animation: hdr-qr-blink 2.4s ease-in-out .6s infinite; }
 .header-anim:is(:hover, :focus-visible) .hdr-qr4 { animation: hdr-qr-blink 2.4s ease-in-out .9s infinite; }
 .header-anim:is(:hover, :focus-visible) .hdr-qr5 { animation: hdr-qr-blink 2.4s ease-in-out 1.2s infinite; }
-.header-anim.remote-access-active .hdr-qr1 { animation: hdr-qr-blink 2.4s ease-in-out infinite; }
-.header-anim.remote-access-active .hdr-qr2 { animation: hdr-qr-blink 2.4s ease-in-out .3s infinite; }
-.header-anim.remote-access-active .hdr-qr3 { animation: hdr-qr-blink 2.4s ease-in-out .6s infinite; }
-.header-anim.remote-access-active .hdr-qr4 { animation: hdr-qr-blink 2.4s ease-in-out .9s infinite; }
-.header-anim.remote-access-active .hdr-qr5 { animation: hdr-qr-blink 2.4s ease-in-out 1.2s infinite; }
 
 /* -- Gauge: the needle revs to the redline and falls back -- */
 @keyframes hdr-needle {
@@ -1829,9 +1824,7 @@ svg .hdr-draw { stroke-dasharray: 1; stroke-dashoffset: 0; }
 
 @media (prefers-reduced-motion: reduce) {
 	.header-anim:is(:hover, :focus-visible) [class^="hdr-"],
-	.header-anim:is(:hover, :focus-visible) [class*=" hdr-"],
-	.header-anim.remote-access-active [class^="hdr-"],
-	.header-anim.remote-access-active [class*=" hdr-"] {
+	.header-anim:is(:hover, :focus-visible) [class*=" hdr-"] {
 		animation: none;
 	}
 
@@ -2181,12 +2174,11 @@ svg .th-draw { stroke-dasharray: 1; stroke-dashoffset: 0; }
 /* ---- Icon act: loop under a resting cursor, play once otherwise -----------
    Keyboard focus can sit on a control indefinitely, and a tap on a touch screen
    leaves :hover stuck until the next tap elsewhere, so neither may run the act
-   forever. Only a real hovering pointer loops. State-driven loops (the active
-   Remote Access QR, the busy rescan) are untouched. Both overrides must stay
+   forever. Only a real hovering pointer loops. The busy rescan indicator keeps spinning. Both overrides must stay
    authored after every family block: the :hover one ties on specificity. */
 .tmux-anim:focus-visible:not(:hover) :is([class^="tmx-"], [class*=" tmx-"]),
 .git-anim:focus-visible:not(:hover) :is([class^="gtx-"], [class*=" gtx-"]),
-.header-anim:not(.remote-access-active, .hdr-rescan-busy):focus-visible:not(:hover) :is([class^="hdr-"], [class*=" hdr-"]),
+.header-anim:not(.hdr-rescan-busy):focus-visible:not(:hover) :is([class^="hdr-"], [class*=" hdr-"]),
 .task-anim:focus-visible:not(:hover) :is([class^="th-"], [class*=" th-"]) {
 	animation-iteration-count: 1;
 }
@@ -2194,7 +2186,7 @@ svg .th-draw { stroke-dasharray: 1; stroke-dashoffset: 0; }
 @media (hover: none) {
 	.tmux-anim:hover :is([class^="tmx-"], [class*=" tmx-"]),
 	.git-anim:hover :is([class^="gtx-"], [class*=" gtx-"]),
-	.header-anim:not(.remote-access-active, .hdr-rescan-busy):hover :is([class^="hdr-"], [class*=" hdr-"]),
+	.header-anim:not(.hdr-rescan-busy):hover :is([class^="hdr-"], [class*=" hdr-"]),
 	.task-anim:hover :is([class^="th-"], [class*=" th-"]) {
 		animation-iteration-count: 1;
 	}

@@ -1,5 +1,7 @@
 # Which meaning of "remote is active" gates the update countdown
 
+The description of tunnel startup from the Remote dialog was superseded on 2026-12-01 by [Local interface access](../../12/01/remote-dialog-local-interfaces.md).
+
 ## Context
 
 The update-ready toast in `GlobalHeader.tsx` runs a 5-minute countdown and then

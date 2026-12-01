@@ -426,7 +426,8 @@ describe("resolveListenPort", () => {
 	});
 });
 
-import { getLocalInterfaces, resolveAccessHost, getAccessUrl, generateQrDataUrl } from "../remote-access-server";
+import { getLocalInterfaces, resolveAccessHost, getAccessUrl, generateQrDataUrl, getSignInLink } from "../remote-access-server";
+import { getTunnelUrl } from "../cloudflare-tunnel";
 
 describe("getLocalInterfaces", () => {
 	it("always includes loopback 127.0.0.1 last and marked internal", () => {
@@ -471,6 +472,23 @@ describe("getAccessUrl host override", () => {
 		const url = await getAccessUrl("127.0.0.1");
 		expect(url).toContain("http://127.0.0.1:");
 		expect(url).toContain("?token=test-token");
+	});
+
+	it("keeps interface links and QR codes local even while the headless server has an active tunnel", async () => {
+		vi.stubEnv("DEV3_REMOTE_STATIC_CODE", "example-test-code");
+		vi.mocked(getTunnelUrl).mockReturnValue("https://tunnel.example");
+		try {
+			const host = "127.0.0.1";
+			const localUrl = await getAccessUrl(host);
+			expect(new URL(localUrl).hostname).toBe(host);
+			expect(await getSignInLink(host)).toBe(localUrl + "#code=example-test-code");
+			await generateQrDataUrl(host);
+			const { default: QRCode } = await import("qrcode");
+			expect(QRCode.toDataURL).toHaveBeenLastCalledWith(localUrl, expect.anything());
+			expect(new URL(await getAccessUrl()).hostname).toBe("tunnel.example");
+		} finally {
+			vi.mocked(getTunnelUrl).mockReturnValue(null);
+		}
 	});
 
 	it("generateQrDataUrl threads the host through to the QR image", async () => {

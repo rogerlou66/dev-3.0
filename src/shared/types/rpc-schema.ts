@@ -52,7 +52,7 @@ import type { PRCheckInfo, PRCIStatus, PRInfo, PRMergeState, PRReviewDecision, P
 import type { ExposedPort, PortInfo, ResourceUsage, SystemLoadSnapshot, SystemMemorySnapshot, WorktreeDiskUsage, WorktreeOrphanGroup } from "./system-resources";
 import type { PtyThroughputStats, TmuxLayout, TmuxSessionInfo, TmuxWindowEntry } from "./tmux";
 import type { DevServerStatus, DevServerSummary } from "./dev-server";
-import type { RemoteAccessStatus, RemoteNetInterface } from "./remote";
+import type { RemoteAccessQRData, RemoteAccessStatus } from "./remote";
 import type { AgentCheckResult, AgentSkillInfo, HarnessReadinessReport, LaunchLocationIssue, RequirementCheckResult, RosettaWarningInfo, TmuxRestartImpact, TmuxServerNotice } from "./environment";
 import type { ExplorerListing, FolderListing, ProjectFolder } from "./file-explorer";
 import type { AgentUsageReport, ProductivityStats } from "./usage-stats";
@@ -1896,9 +1896,9 @@ export type AppRPCSchema = {
 				params: { projectId: string; base64: string; filename?: string; mimeType?: string };
 				response: { path: string } | null;
 			};
-			getRemoteAccessQR: {
-				params: { tunnel?: boolean; host?: string };
-				response: { qrDataUrl: string; accessUrl: string; tunnelState: string; tunnelBinaryInstalled: boolean; tunnelProvider: "cloudflare" | "custom" | "misconfigured"; tunnelFailureReason: string | null; interfaces: RemoteNetInterface[]; selectedHost: string; staticCodeActive: boolean; signInLink: string | null; serverStatus: RemoteAccessStatus };
+			getLocalRemoteAccessQR: {
+				params: { host?: string };
+				response: RemoteAccessQRData;
 			};
 			getRemoteAccessStatus: {
 				params: void;
@@ -1907,14 +1907,6 @@ export type AppRPCSchema = {
 			retryRemoteAccess: {
 				params: void;
 				response: RemoteAccessStatus;
-			};
-			startTunnel: {
-				params: void;
-				response: { url: string | null; state: string };
-			};
-			stopTunnel: {
-				params: void;
-				response: void;
 			};
 			exposePort: {
 				params: { taskId: string; port: number };
@@ -2437,7 +2429,7 @@ export type AppRPCSchema = {
 			zoomReset: {};
 			osc52Clipboard: { taskId: string; text: string; len: number };
 			qrTokenConsumed: {};
-			showRemoteAccessQR: { qrDataUrl: string; accessUrl: string; tunnelState: string; tunnelBinaryInstalled: boolean; tunnelProvider: "cloudflare" | "custom" | "misconfigured"; tunnelFailureReason?: string | null; autoStartTunnel?: boolean; staticCodeActive?: boolean; signInLink?: string | null };
+			showRemoteAccessQR: RemoteAccessQRData;
 			/**
 			 * Universal menu-action dispatch. The bun side fires this whenever the
 			 * native menu emits an `application-menu-clicked` event whose action is

@@ -386,7 +386,7 @@ const settings = {
 	"settings.browserNotificationsBlocked": "Las notificaciones están bloqueadas para este sitio: vuelve a activarlas en la configuración del sitio de tu navegador.",
 	"settings.browserNotificationsInsecure": "Las notificaciones necesitan un contexto seguro (HTTPS o localhost). En una dirección http:// de red local se sustituyen por toasts en la app: ábrelo mediante el túnel de Cloudflare para notificaciones reales.",
 	"settings.remoteTunnel": "Proveedor de túnel",
-	"settings.remoteTunnelDesc": "Cómo se crean los túneles públicos: tanto la URL de acceso remoto como los puertos expuestos por tarea. El Cloudflare quick tunnel integrado no requiere configuración; con tu propio túnel puedes usar cualquier CLI tipo ngrok.",
+	"settings.remoteTunnelDesc": "Elige cómo se crean los túneles para los puertos de las tareas y el servicio remoto sin interfaz gráfica.",
 	"settings.remoteTunnelCloudflare": "Cloudflare Quick Tunnel (integrado)",
 	"settings.remoteTunnelCustom": "Comando personalizado (túnel propio)",
 	"settings.remoteTunnelCommand": "Comando del túnel",

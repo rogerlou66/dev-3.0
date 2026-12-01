@@ -12,7 +12,7 @@ export const tooltips = {
 		"A throwaway terminal for quick one-off commands. It runs as a scratch task in the Operations board, so nothing touches your project worktrees.",
 	"ttip.header.projectTerminal": "A terminal in this project's root folder — the main working tree, not a task worktree.",
 	"ttip.header.remoteAccess":
-		"Serve this app to your phone or another browser through a secure tunnel. Watch agents and answer their questions from anywhere.",
+		"Open the app from a browser that can reach the selected network address.",
 	"ttip.header.stats": "Tasks completed, lines changed and agent velocity over time — per project and overall.",
 	"ttip.header.github": "Open this project's GitHub repository in your browser.",
 	"ttip.header.reportBug": "Something in dev-3.0 misbehaves? File a GitHub issue right from here.",

@@ -821,7 +821,7 @@ describe("tunnel recovery", () => {
 		await failHealthChecks("main", 2);
 		const restart = tunnelManager.checkHealth("main");
 		await tick(10);
-		expect(getTunnelState()).toBe("starting"); // not "idle": the modal must not auto-start a second one
+		expect(getTunnelState()).toBe("starting");
 		const explicit = startTunnel(8080);
 		await tick(10);
 		expect(mockSpawn).toHaveBeenCalledTimes(1);
@@ -1402,7 +1402,7 @@ describe("misconfigured custom provider (blank command)", () => {
 		expect(getMainTunnelFailureReason()).toBe("command-empty");
 	});
 
-	it("reports the binary as unavailable so the modal explains instead of toggling", () => {
+	it("reports the binary as unavailable for an empty custom command", () => {
 		expect(isTunnelBinaryAvailable()).toBe(false);
 	});
 });

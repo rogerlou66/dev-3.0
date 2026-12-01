@@ -82,7 +82,7 @@ describe("animated icon families", () => {
 
 	it("keeps state-driven loops out of the play-once overrides", () => {
 		const overrides = CSS.slice(CSS.indexOf(".tmux-anim:focus-visible:not(:hover)"));
-		expect(overrides).toContain(".header-anim:not(.remote-access-active, .hdr-rescan-busy):focus-visible");
-		expect(overrides).toContain(".header-anim:not(.remote-access-active, .hdr-rescan-busy):hover");
+		expect(overrides).toContain(".header-anim:not(.hdr-rescan-busy):focus-visible");
+		expect(overrides).toContain(".header-anim:not(.hdr-rescan-busy):hover");
 	});
 });

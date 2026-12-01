@@ -1,5 +1,7 @@
 # 155 — `dev3 remote` waits for tunnel reachability, not just announcement
 
+The Remote dialog portion was superseded on 2026-12-01 by [Local interface access](../../12/01/remote-dialog-local-interfaces.md). The reachability checks still apply to tunnels started by the headless service.
+
 ## Context
 
 `dev3 remote` starts a Cloudflare quick tunnel (`*.trycloudflare.com`) at boot and prints the public URL + QR. The first version (decision-less, added with the Linux install polish) waited until `cloudflared` *reported* a hostname, then applied a fixed 4s settle. In practice the hostname is announced 2-10s before Cloudflare's edge actually routes it. A user who clicked the link during that window got `DNS_PROBE_FINISHED_NXDOMAIN` — the browser resolved the name too early, cached the negative answer, and then hung long after the record went live.

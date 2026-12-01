@@ -44,7 +44,6 @@ import { applyFullShellEnvToProcess, getShellRcFiles, getUserShell, resolveShell
 import { resetEnvFromDev3Pane } from "./pane-launch-env";
 import { startSocketServer, stopSocketServer } from "./cli-socket-server";
 import { writeSystemClipboard } from "./system-clipboard";
-import { stopTunnel } from "./cloudflare-tunnel";
 import { killModelSidecarNow } from "./model-sidecar";
 import { installAgentSkills } from "./agent-skills";
 import { retireLowBattery } from "./low-battery";
@@ -819,7 +818,6 @@ function runGlobalQuitCleanup(): void {
 	// `Expose port` button or by `--expose-ports`. Leaving them running
 	// would orphan tunnels (and trycloudflare quotas) on app exit.
 	import("./port-tunnels").then(({ cleanupAllTunnels }) => cleanupAllTunnels()).catch(() => { /* shutdown — best-effort */ });
-	try { stopTunnel(); } catch (err) { log.warn("stopTunnel failed", { error: String(err) }); }
 	// A sign-in terminal is ours alone: stop it and release its staged dir.
 	import("./account-login-terminal").then(({ accountLogins }) => accountLogins.closeAll()).catch(() => { /* shutdown — best-effort */ });
 	// The model-catalog proxy dies with the app — an orphan would keep holding a

@@ -386,7 +386,7 @@ const settings = {
 	"settings.browserNotificationsBlocked": "Notifications are blocked for this site — re-enable them in your browser's site settings.",
 	"settings.browserNotificationsInsecure": "Notifications need a secure context (HTTPS or localhost). Over a plain http:// LAN address they fall back to in-app toasts — open via the Cloudflare tunnel for real notifications.",
 	"settings.remoteTunnel": "Tunnel provider",
-	"settings.remoteTunnelDesc": "How public tunnels are created — the remote-access URL and per-task exposed ports alike. The built-in Cloudflare quick tunnel needs no setup; bring your own tunnel to run any ngrok-like CLI instead.",
+	"settings.remoteTunnelDesc": "Choose how dev3 runs tunnels for exposed task ports and the headless remote service.",
 	"settings.remoteTunnelCloudflare": "Cloudflare Quick Tunnel (built-in)",
 	"settings.remoteTunnelCustom": "Custom command (bring your own tunnel)",
 	"settings.remoteTunnelCommand": "Tunnel command",

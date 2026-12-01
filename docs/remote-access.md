@@ -20,6 +20,10 @@ The access URL is signed with a short-lived JWT — **65 seconds, single use** �
 auto-refreshes every 60 seconds. Once you scan it, the client keeps a rolling trusted session for
 24 hours and reconnects on reload without rescanning.
 
+The **Remote** button in the browser shows a QR code for the selected local network interface.
+Opening the dialog, switching interfaces, or refreshing an expired code never creates a public
+tunnel. A server bound to loopback offers only a same-machine address.
+
 ## Android tablet app
 
 Open the dev3 Android app and scan the same QR code. The tablet loads the shared boards, task
@@ -171,9 +175,8 @@ https://something.trycloudflare.com/?token=<one-time>#code=<your-code>
 
 The code rides the **fragment** (`#…`). Browsers resolve fragments locally and never put
 them on the wire, so the code reaches no server log, no tunnel log and no `Referer` header.
-The app strips it from the address bar on the first paint. In the desktop app the same link
-is behind **Copy sign-in link** in the Remote Access modal — copied to the clipboard, never
-shown on screen, because that modal is the one people screenshot.
+The app strips it from the address bar on the first paint. In the browser's Remote dialog,
+**Copy sign-in link** copies a link for the selected local interface to the clipboard.
 
 What the fragment does **not** do: it is still part of the URL, so it enters the browser's
 own history, and a bookmark holds the code for as long as the bookmark lives. Anyone who

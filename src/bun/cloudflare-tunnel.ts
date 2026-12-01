@@ -125,13 +125,8 @@ export const TUNNEL_RECOVERY = {
 
 const tunnels = new Map<string, TunnelEntry>();
 
-/**
- * Why the LAST main-tunnel start failed, for the Remote Access modal — the
- * entry itself is deleted on failure, so the reason has to outlive it.
- * `command-not-found` and `command-empty` both point the user at the tunnel
- * settings rather than a generic "failed".
- */
 export type TunnelFailureReason = "command-not-found" | "command-empty" | "no-url";
+// Keep the reason after a failed start releases its entry so recovery can skip invalid commands.
 let mainTunnelFailureReason: TunnelFailureReason | null = null;
 
 export function getMainTunnelFailureReason(): TunnelFailureReason | null {

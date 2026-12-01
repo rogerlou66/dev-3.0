@@ -394,7 +394,7 @@ const settings = {
 	"settings.browserNotificationsBlocked": "Уведомления заблокированы для этого сайта — включите их в настройках сайта в браузере.",
 	"settings.browserNotificationsInsecure": "Уведомлениям нужен защищённый контекст (HTTPS или localhost). По обычному http:// в локальной сети они заменяются всплывающими тостами — открой через Cloudflare-туннель для настоящих уведомлений.",
 	"settings.remoteTunnel": "Провайдер туннеля",
-	"settings.remoteTunnelDesc": "Как создаются публичные туннели — и URL удалённого доступа, и открытые порты задач. Встроенный Cloudflare quick tunnel не требует настройки; свой туннель запускает любой CLI в духе ngrok.",
+	"settings.remoteTunnelDesc": "Выберите, как создавать туннели для портов задач и удалённого сервиса без графического интерфейса.",
 	"settings.remoteTunnelCloudflare": "Cloudflare Quick Tunnel (встроенный)",
 	"settings.remoteTunnelCustom": "Своя команда (свой туннель)",
 	"settings.remoteTunnelCommand": "Команда туннеля",
