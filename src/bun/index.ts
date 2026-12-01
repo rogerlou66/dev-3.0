@@ -63,7 +63,8 @@ import { createAppWindow, focusFocusedWindow, getFocusedWindow, getWindowCount, 
 import type { WindowState } from "./window-state";
 import { pushEverywhere } from "./push-targets";
 import electrobunConfig, { cliBinaryName } from "../../electrobun.config";
-import { BUILD_BRANCH, BUILD_COMMIT, BUILD_TIME, UPDATES_DISABLED } from "../shared/build-info.generated";
+import { BUILD_BRANCH, BUILD_COMMIT, BUILD_COMMIT_STAMP, BUILD_TIME, UPDATES_DISABLED } from "../shared/build-info.generated";
+import { displayVersion } from "../shared/display-version";
 import { existsSync, writeSync } from "node:fs";
 import { homedir } from "node:os";
 import { rehydrateTaskLifecycles } from "./lifecycle/rehydrate";
@@ -501,7 +502,7 @@ async function openMainWindow(restore?: WindowState, background = false) {
 		restore,
 		background,
 		title: makeTitle(
-			APP_VERSION,
+			displayVersion(APP_VERSION, BUILD_COMMIT_STAMP),
 			lastBuildTime,
 			buildChannel,
 			buildSourceLabel(BUILD_BRANCH, BUILD_COMMIT, UPDATES_DISABLED || buildChannel === "dev"),
@@ -921,7 +922,7 @@ Electrobun.events.on("application-menu-clicked", async (e) => {
 	} else if (e.data.action === MENU_ACTIONS.about) {
 		// The channel baked into the bundle — `getLocalVersion` reads its version.json.
 		const local = await getLocalVersion().catch(() => null);
-		sendToFocusedWindow("showAbout", { version: APP_VERSION, buildChannel: local?.channel });
+		sendToFocusedWindow("showAbout", { version: displayVersion(APP_VERSION, BUILD_COMMIT_STAMP), buildChannel: local?.channel });
 	} else if (e.data.action === MENU_ACTIONS.openSettings) {
 		sendToFocusedWindow("navigateToSettings");
 	} else if (e.data.action === MENU_ACTIONS.openNewTask) {

@@ -56,6 +56,14 @@ try {
 	if (out) buildOrder = Number(out) || 0;
 } catch { /* non-git env */ }
 
+// HEAD's commit time, appended to the shown version so fork builds of one upstream version differ.
+let buildCommitStamp = "";
+try {
+	const proc = Bun.spawnSync(["git", "log", "-1", "--format=%cd", "--date=format-local:%Y%m%d.%H%M", "HEAD"]);
+	const out = proc.stdout.toString().trim();
+	if (/^\d{8}\.\d{4}$/.test(out)) buildCommitStamp = out;
+} catch { /* non-git env */ }
+
 // Get version from package.json
 let buildVersion = "0.0.0";
 try {
@@ -69,8 +77,9 @@ export const BUILD_COMMIT = ${JSON.stringify(buildCommit)};
 export const BUILD_BRANCH = ${JSON.stringify(buildBranch)};
 export const BUILD_VERSION = ${JSON.stringify(buildVersion)};
 export const BUILD_ORDER = ${JSON.stringify(buildOrder)};
+export const BUILD_COMMIT_STAMP = ${JSON.stringify(buildCommitStamp)};
 export const UPDATES_DISABLED = ${JSON.stringify(process.env.DEV3_DISABLE_UPDATES === "1")};
 `;
 
 await Bun.write(outPath, content);
-console.log(`[build-info] v${buildVersion} ${buildBranch || "detached"}@${buildCommit} #${buildOrder} ${buildTime} → src/shared/build-info.generated.ts`);
+console.log(`[build-info] v${buildVersion}${buildCommitStamp ? `-${buildCommitStamp}` : ""} ${buildBranch || "detached"}@${buildCommit} #${buildOrder} ${buildTime} → src/shared/build-info.generated.ts`);

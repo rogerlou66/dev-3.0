@@ -63,7 +63,8 @@ import { handleAgentExitedHook } from "./commands/agent-exited";
 import { handleClaudeStopFailure } from "./commands/claude-stop-failure";
 import { handleDoctor } from "./commands/doctor";
 import { TOLERATE_APP_OFFLINE_FLAG } from "../shared/agent-hooks";
-import { BUILD_TIME, BUILD_COMMIT, BUILD_VERSION } from "../shared/build-info.generated";
+import { BUILD_TIME, BUILD_COMMIT, BUILD_COMMIT_STAMP, BUILD_VERSION } from "../shared/build-info.generated";
+import { displayVersion } from "../shared/display-version";
 import { CLI_EXIT_CODE_INSTANCE_NOT_FOUND, CLI_EXIT_CODE_SUCCESS } from "../shared/cli-exit-codes";
 import { INSTANCE_FLAG, INSTANCE_SELECTOR_SYNTAX, parseInstanceSelector } from "../shared/cli-instance";
 import { installEpipeGuard, isEpipeError } from "./epipe";
@@ -270,7 +271,7 @@ async function main(): Promise<void> {
 
 	const ownArgs = rawArgs.includes("--") ? rawArgs.slice(0, rawArgs.indexOf("--")) : rawArgs;
 	if (ownArgs.includes("--version") || ownArgs.includes("-v")) {
-		process.stdout.write(`dev3 v${BUILD_VERSION} (${BUILD_COMMIT}) ${BUILD_TIME}\n`);
+		process.stdout.write(`dev3 v${displayVersion(BUILD_VERSION, BUILD_COMMIT_STAMP)} (${BUILD_COMMIT}) ${BUILD_TIME}\n`);
 		process.exit(CLI_EXIT_CODE_SUCCESS);
 	}
 

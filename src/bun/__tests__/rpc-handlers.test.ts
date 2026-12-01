@@ -1,4 +1,6 @@
 import { describe, it, expect, vi, beforeAll, beforeEach, afterEach } from "vitest";
+import { BUILD_COMMIT_STAMP } from "../../shared/build-info.generated";
+import { displayVersion } from "../../shared/display-version";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import type { GlobalSettings, Project, Task, TaskDiffResponse } from "../../shared/types";
 import { LOCAL_MERGE_SHARED_FOLDER_ERROR, MAX_TASK_NOTES_KEPT, OWN_WORKTREE_NOT_A_REPO_ERROR, buildTaskDialogSubject, getPreparingStageProgress, resolveTaskCompareBaseBranch } from "../../shared/types";
@@ -9204,7 +9206,7 @@ describe("handlers.getAppVersion", () => {
 
 		const result = await handlers.getAppVersion();
 		expect(result).toEqual({
-			version: "0.3.0",
+			version: displayVersion("0.3.0", BUILD_COMMIT_STAMP),
 			buildChannel: "dev",
 			leanProtocolForcedByEnv: process.env.DEV3_LEAN_PROTOCOL === "1",
 			projectClaudeFolderSupported: process.platform === "darwin",

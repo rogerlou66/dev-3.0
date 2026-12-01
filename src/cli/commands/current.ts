@@ -5,7 +5,8 @@ import { detectContext, detectContextDiagnostics, readProjectDirect, readTaskDir
 import { sendRequest } from "../socket-client";
 import { spaceFields } from "../spaces";
 import { printDetail, exitError } from "../output";
-import { BUILD_TIME, BUILD_COMMIT, BUILD_VERSION } from "../../shared/build-info.generated";
+import { BUILD_TIME, BUILD_COMMIT, BUILD_COMMIT_STAMP, BUILD_VERSION } from "../../shared/build-info.generated";
+import { displayVersion } from "../../shared/display-version";
 import { MANUAL_COMPLETION_HINT, SELF_COMPLETION_HINT, describeTaskEpic, describeTaskOrigin, type ShownTask } from "../task-json";
 
 /**
@@ -123,7 +124,7 @@ export async function handleCurrent(socketPath: string | null, opts: { brief?: b
 				// now returns the full stored Project, not just id/name/path).
 				printCustomColumns(project);
 
-				process.stdout.write(`\nCLI build: v${BUILD_VERSION} (${BUILD_COMMIT}) ${BUILD_TIME}\n`);
+				process.stdout.write(`\nCLI build: v${displayVersion(BUILD_VERSION, BUILD_COMMIT_STAMP)} (${BUILD_COMMIT}) ${BUILD_TIME}\n`);
 
 				return;
 			}
@@ -199,7 +200,7 @@ export async function handleCurrent(socketPath: string | null, opts: { brief?: b
 	// Custom columns surface offline too (gap the online branch used to have).
 	printCustomColumns(project);
 
-	process.stdout.write(`\nCLI build: v${BUILD_VERSION} (${BUILD_COMMIT}) ${BUILD_TIME}\n`);
+	process.stdout.write(`\nCLI build: v${displayVersion(BUILD_VERSION, BUILD_COMMIT_STAMP)} (${BUILD_COMMIT}) ${BUILD_TIME}\n`);
 }
 
 /** A task running in the project folder of a gitless git project. Operations boards say so on their own. */

@@ -40,7 +40,8 @@ import { startRemoteAccessServer, pushToBrowserClients, getServerPort, getAccess
 import { startTunnel, stopTunnel, isTunnelBinaryAvailable, getTunnelUrl, retryMainTunnel } from "./cloudflare-tunnel";
 import { renderHeadlessBanner, startQrAutoRefresh, stopQrAutoRefresh, markQrConsumed, printExposedPortsLive } from "./remote-console";
 import { writeRemoteState, clearRemoteStateIfOwnedBy } from "./remote-state";
-import { BUILD_TIME, BUILD_VERSION } from "../shared/build-info.generated";
+import { BUILD_COMMIT_STAMP, BUILD_TIME, BUILD_VERSION } from "../shared/build-info.generated";
+import { displayVersion } from "../shared/display-version";
 import { rehydrateTaskLifecycles } from "./lifecycle/rehydrate";
 import { configureHandoffWorker } from "./conversation-handoff-runner";
 import { configureClonefileWorker } from "./cow-clone";
@@ -69,7 +70,7 @@ process.on("unhandledRejection", (reason) => {
 	console.error("UNHANDLED REJECTION:", reason);
 });
 
-log.info(`=== dev-3.0 headless starting [${BUILD_TIME}] v${BUILD_VERSION} ===`);
+log.info(`=== dev-3.0 headless starting [${BUILD_TIME}] v${displayVersion(BUILD_VERSION, BUILD_COMMIT_STAMP)} ===`);
 log.info("All data at", { dir: DEV3_HOME });
 log.info("Log files", { dir: getLogPath() });
 {

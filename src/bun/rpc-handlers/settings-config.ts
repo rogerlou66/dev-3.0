@@ -19,6 +19,8 @@ import { agentKey } from "../../shared/agent-adapters/registry";
 import type { AgentLiveModels } from "../../shared/agent-live-models";
 import * as github from "../github";
 import { getLocalVersion } from "../app-version";
+import { BUILD_COMMIT_STAMP } from "../../shared/build-info.generated";
+import { displayVersion } from "../../shared/display-version";
 import * as rosetta from "../rosetta";
 import { clearProjectFoldersCache } from "../project-folders";
 import * as repoConfig from "../repo-config";
@@ -663,7 +665,7 @@ async function getAppVersion(): Promise<{ version: string; buildChannel: string;
 	log.info("-> getAppVersion");
 	const local = await getLocalVersion();
 	const result = {
-		version: local.version,
+		version: displayVersion(local.version, BUILD_COMMIT_STAMP),
 		buildChannel: local.channel,
 		leanProtocolForcedByEnv: process.env.DEV3_LEAN_PROTOCOL === "1",
 		projectClaudeFolderSupported: projectClaudeFolderSupported(process.platform),
