@@ -670,7 +670,7 @@ function WorkspaceBoard({ projects, query, dispatch, navigate, bellCounts, bellR
 					</section>
 				);
 				})}
-				{onOpenAddProject && <button type="button" onClick={onOpenAddProject} className="flex h-9 w-full items-center px-3 text-xs font-medium text-fg-muted transition-colors hover:bg-accent/5 hover:text-accent">+ {t("dashboard.addProject")}</button>}
+				{onOpenAddProject && <button type="button" onClick={() => onOpenAddProject()} className="flex h-9 w-full items-center px-3 text-xs font-medium text-fg-muted transition-colors hover:bg-accent/5 hover:text-accent">+ {t("dashboard.addProject")}</button>}
 			</div>
 			</div>
 		</div>}
