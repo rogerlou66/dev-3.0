@@ -7,7 +7,7 @@
 	"scripts": {
 		"dev": "bun scripts/dev.ts",
 		"build": "bun scripts/generate-build-info.ts && bun scripts/generate-changelog.ts && vite build && bun run build:cli && bun scripts/electrobun.ts build",
-		"build:prod": "bun scripts/generate-build-info.ts && bun scripts/generate-changelog.ts && vite build && bun run build:cli && bun scripts/electrobun.ts build --channel prod",
+		"build:prod": "bun scripts/generate-build-info.ts && bun scripts/generate-changelog.ts && vite build && bun run build:cli && bun scripts/electrobun.ts build --env=stable",
 		"build:cli": "bun scripts/build-cli.ts",
 		"build:native": "bun scripts/build-native.ts",
 		"start": "bun scripts/dev.ts --start",
