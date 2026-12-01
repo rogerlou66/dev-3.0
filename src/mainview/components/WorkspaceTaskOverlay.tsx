@@ -5,8 +5,11 @@ import type { NavigationGuard } from "../navigation-guard";
 import { api } from "../rpc";
 import { useT } from "../i18n";
 import { useBackLayer } from "../hooks/useBackLayer";
+import { useNarrowViewport } from "../hooks/useNarrowViewport";
 import { dismissTopOverlayLayer, getOverlayLayerElements } from "../utils/overlay-layers";
+import { CAROUSEL_MAX_WIDTH } from "./MobileBoardCarousel";
 import TaskWorkspaceView from "./TaskWorkspaceView";
+import { installWorkspaceSwipeBack } from "./workspace-swipe-back";
 
 const FOCUSABLE_SELECTOR = [
 	"a[href]",
@@ -59,6 +62,10 @@ function WorkspaceTaskOverlay({
 	const project = projects.find((candidate) => candidate.id === projectId);
 
 	useBackLayer(onRequestClose);
+	const narrow = useNarrowViewport(CAROUSEL_MAX_WIDTH);
+	useEffect(() => {
+		if (narrow && dialogRef.current) return installWorkspaceSwipeBack(dialogRef.current, onRequestClose);
+	}, [narrow, onRequestClose]);
 
 	const refresh = useCallback(async () => {
 		setLoadError(null);
