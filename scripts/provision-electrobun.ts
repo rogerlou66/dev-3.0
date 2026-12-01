@@ -39,7 +39,9 @@ function contentDigest(path: string): string | undefined {
 	if (!stat.isDirectory()) return;
 	const rows: string[] = [];
 	function visit(dir: string, prefix: string): boolean {
-		for (const child of readdirSync(dir, { withFileTypes: true })) {
+		const children = readdirSync(dir, { withFileTypes: true });
+		if (!children.length) return false;
+		for (const child of children) {
 			const name = prefix + child.name;
 			const file = join(dir, child.name);
 			if (child.isFile()) rows.push(`${name}\0${sha256(readFileSync(file))}\n`);
