@@ -42,7 +42,7 @@ const BRANCH_STATUS_POLL_TIMEOUT_MS = 20_000;
 const BRANCH_STATUS_REFRESH_TIMEOUT_MS = 45_000;
 
 function requestBranchStatus(
-	params: { taskId: string; projectId: string; compareRef?: string; refresh?: boolean },
+	params: { taskId: string; projectId: string; compareRef?: string; refresh?: boolean; skipGitHub?: boolean },
 	timeoutMs: number,
 ): Promise<BranchStatus> {
 	let timer: ReturnType<typeof setTimeout>;
@@ -102,7 +102,9 @@ export function useTaskBranchStatus({
 	const prStatus = prStatusEntry?.taskId === task.id ? prStatusEntry.status : null;
 	const mergeDialogShownRef = useRef<string | null>(null);
 	const polling = usePollingSettings();
-	const autoPollEnabled = polling.enabled.branchStatusPoll;
+	const checkGitHubOnOpen = polling.ready && polling.enabled.taskOpenGitHub;
+	const autoPollEnabled = polling.ready && polling.enabled.branchStatusPoll;
+	const pollPrStatus = polling.ready && polling.enabled.prStatus;
 	const autoPollIntervalMs = polling.intervalMs.branchStatusPoll;
 
 	const baseBranch = resolveTaskCompareBaseBranch(task, project);
@@ -176,13 +178,14 @@ export function useTaskBranchStatus({
 	const prNumber = branchStatus?.prNumber ?? task.prNumber;
 	useEffect(() => {
 		if (!canShowStatus || prNumber == null) return;
-		return startVisibilityAwarePoll({
-			fn: async () => {
-				await api.request.refreshTaskPrStatus({ taskId: task.id, projectId: project.id, force: false }).catch(() => {});
-			},
-			intervalMs: 60_000,
-		});
-	}, [canShowStatus, prNumber, project.id, task.id]);
+		const refresh = async () => {
+			await api.request.refreshTaskPrStatus({ taskId: task.id, projectId: project.id, force: false }).catch(() => {});
+		};
+		if (pollPrStatus) {
+			return startVisibilityAwarePoll({ fn: refresh, intervalMs: 60_000, runOnStart: checkGitHubOnOpen });
+		}
+		if (checkGitHubOnOpen) void refresh();
+	}, [canShowStatus, checkGitHubOnOpen, pollPrStatus, prNumber, project.id, task.id]);
 
 	const applyStatus = useCallback((key: string, status: BranchStatus) => {
 		writeCachedBranchStatus(key, status);
@@ -289,17 +292,21 @@ export function useTaskBranchStatus({
 
 		let cancelled = false;
 
+		let initial = true;
 		const fetchStatus = async () => {
+			const skipGitHub = initial && !checkGitHubOnOpen;
+			initial = false;
 			try {
 				const status = await requestBranchStatus({
 					taskId: task.id,
 					projectId: project.id,
 					compareRef: compareRef || undefined,
+					...(skipGitHub && { skipGitHub: true }),
 				}, BRANCH_STATUS_POLL_TIMEOUT_MS);
 
 				if (!cancelled) {
 					applyStatus(cacheKey, status);
-					await offerMergeCompletionIfMergedRef.current(status, { force: false });
+					if (!skipGitHub) await offerMergeCompletionIfMergedRef.current(status, { force: false });
 				}
 			} catch (err) {
 				// Polling retries on the next tick; the error keeps the UI from spinning forever.
@@ -326,6 +333,7 @@ export function useTaskBranchStatus({
 		applyStatus,
 		autoPollEnabled,
 		autoPollIntervalMs,
+		checkGitHubOnOpen,
 		cacheKey,
 		canShowStatus,
 		compareRef,

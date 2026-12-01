@@ -18,6 +18,7 @@ describe("resolvePolling", () => {
 			mergeDetection: true,
 			prStatus: true,
 			projectPrList: true,
+			taskOpenGitHub: true,
 			branchStatusPoll: true,
 			branchStatusFetch: true,
 			pullButtonFetch: true,

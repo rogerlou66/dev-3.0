@@ -359,11 +359,12 @@ export interface GlobalSettings {
 	polling?: PollingSettings;
 }
 
-/** A poller the user can switch off as a whole. */
+/** An automatic Git or GitHub check the user can switch off. */
 export type PollingGroup =
 	| "mergeDetection"
 	| "prStatus"
 	| "projectPrList"
+	| "taskOpenGitHub"
 	| "branchStatusPoll"
 	| "branchStatusFetch"
 	| "pullButtonFetch";

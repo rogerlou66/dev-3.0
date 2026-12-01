@@ -887,7 +887,7 @@ export type AppRPCSchema = {
 				response: { notInstalled: true; installCommand: string; linuxHint?: boolean } | void;
 			};
 			getBranchStatus: {
-				params: { taskId: string; projectId: string; compareRef?: string; refresh?: boolean };
+				params: { taskId: string; projectId: string; compareRef?: string; refresh?: boolean; skipGitHub?: boolean };
 				response: BranchStatus;
 			};
 			getUnsavedWork: {

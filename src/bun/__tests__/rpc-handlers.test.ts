@@ -6240,6 +6240,31 @@ describe("handlers.getBranchStatus", () => {
 			expect(result.mergedByContent).toBe(true);
 		});
 
+		it.each([
+			{ cachedBranch: "fix/mine", expectedNumber: 1300, expectedState: "OPEN" },
+			{ cachedBranch: "fix/other", expectedNumber: null, expectedState: null },
+		])("uses local git and branch-matched PR data when lookup is disabled ($cachedBranch)", async ({ cachedBranch, expectedNumber, expectedState }) => {
+			const project = makeProject();
+			const task = makeTask({
+				worktreePath: "/tmp/wt", branchName: "fix/mine", prNumber: 1300, prUrl: "https://gh/pr/1300",
+				prStatusCache: {
+					number: 1300, url: "https://gh/pr/1300", ciStatus: null, reviewState: null, unresolvedCount: 0,
+					mergeState: { mergeable: "UNKNOWN", status: "UNKNOWN", state: "OPEN" }, checks: [], prTitle: "PR", isDraft: false,
+					headRefName: cachedBranch, cachedAt: "2026-09-28T00:00:00.000Z",
+				},
+			});
+			vi.mocked(data.getProject).mockResolvedValue(project);
+			vi.mocked(data.getTask).mockResolvedValue(task);
+			mockClean();
+			const result = await handlers.getBranchStatus({ taskId: task.id, projectId: project.id, skipGitHub: true });
+			expect(result).toMatchObject({ ahead: 0, behind: 3, prNumber: expectedNumber, prState: expectedState, mergedByContent: false });
+			expect(git.isContentMergedInto).toHaveBeenCalledWith("/tmp/wt", expect.any(String), project, { skipGitHub: true });
+			expect(github.findOpenPullRequest).not.toHaveBeenCalled();
+			expect(github.getPullRequestSnapshot).not.toHaveBeenCalled();
+			expect(github.isPullRequestMerged).not.toHaveBeenCalled();
+			expect(git.fetchOriginBranches).not.toHaveBeenCalled();
+		});
+
 		it("shows the saved merged PR of this branch without asking GitHub about it", async () => {
 			const project = makeProject();
 			const task = makeTask({
@@ -6525,6 +6550,22 @@ describe("handlers.getBranchStatus", () => {
 			release(true);
 			await pending;
 			expect(settled).toBe(true);
+		});
+
+		it("keeps concurrent local and remote branch checks independent", async () => {
+			const { project, task } = setup();
+			const params = { taskId: task.id, projectId: project.id };
+			vi.mocked(loadSettings).mockResolvedValueOnce({} as GlobalSettings);
+			vi.mocked(github.findOpenPullRequest).mockResolvedValue({
+				isGitHub: true, pr: { number: 42, url: "", author: null, title: null },
+			});
+
+			const [local, remote] = await Promise.all([
+				handlers.getBranchStatus({ ...params, skipGitHub: true }), handlers.getBranchStatus(params),
+			]);
+			expect(local.prNumber).toBeNull();
+			expect(remote.prNumber).toBe(42);
+			expect(github.findOpenPullRequest).toHaveBeenCalledTimes(1);
 		});
 
 		it("a refresh does not reuse an in-flight poll", async () => {

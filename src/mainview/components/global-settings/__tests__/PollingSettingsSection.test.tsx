@@ -80,6 +80,16 @@ describe("PollingSettingsSection", () => {
 		expect(onChange).toHaveBeenLastCalledWith({ off: { projectPrList: true } });
 	});
 
+	it("can turn off the task-open lookup separately from branch status polling", async () => {
+		const user = userEvent.setup();
+		const { onChange } = renderSection({ off: { branchStatusPoll: true } });
+		const lookup = screen.getByRole("switch", { name: "settings.pollingTaskOpenGitHub", checked: true });
+
+		await user.click(lookup);
+
+		expect(onChange).toHaveBeenLastCalledWith({ off: { branchStatusPoll: true, taskOpenGitHub: true } });
+	});
+
 	it("disables the seconds field while the task branch status is off", () => {
 		renderSection({ off: { branchStatusPoll: true } });
 		expect(field("settings.pollingBranchStatus", "settings.pollingEvery").disabled).toBe(true);

@@ -1,4 +1,5 @@
 import {
+	type AppRPCSchema,
 	type BranchStatus,
 	type MergeRoute,
 	type PRInfo,
@@ -39,7 +40,7 @@ import {
 	writeMergeCommitMessage,
 } from "../git-op-script";
 import { launchDialectId } from "../../shared/platform-launch";
-import { savedPrMergedFromBranch } from "../../shared/task-pull-requests";
+import { savedPrMergedFromBranch, trustedPrStatusCache } from "../../shared/task-pull-requests";
 import { lifecycleActorRuntime } from "../lifecycle/service";
 import {
 	PR_DETECTION_TIMEOUT_MS,
@@ -237,7 +238,9 @@ export function _resetPollingFetchThrottles(): void {
 	behindFetchLastAttempt.clear();
 }
 
-async function getBranchStatusImpl(params: { taskId: string; projectId: string; compareRef?: string; refresh?: boolean }): Promise<BranchStatus> {
+type BranchStatusParams = AppRPCSchema["bun"]["requests"]["getBranchStatus"]["params"];
+
+async function getBranchStatusImpl(params: BranchStatusParams): Promise<BranchStatus> {
 	const project = await data.getProject(params.projectId);
 	const task = await data.getTask(project, params.taskId);
 
@@ -282,10 +285,10 @@ async function getBranchStatusImpl(params: { taskId: string; projectId: string; 
 			await git.fetchCompareRef(project.path, compareRefBranch, undefined, fetchOptions);
 		}
 	};
-	if (params.refresh) {
+	if (params.refresh && !params.skipGitHub) {
 		branchStatusFetchLastAttempt.set(task.id, Date.now());
 		await refreshRemoteRefs();
-	} else if (await shouldAutoFetchBranchStatus(task.id)) {
+	} else if (!params.skipGitHub && await shouldAutoFetchBranchStatus(task.id)) {
 		// Fire-and-forget: the poll answers from local refs, the next poll reads the fetched ones.
 		void refreshRemoteRefs().catch((err) => {
 			log.debug("getBranchStatus: background fetch failed (non-fatal)", { taskId: task.id, error: String(err) });
@@ -296,6 +299,8 @@ async function getBranchStatusImpl(params: { taskId: string; projectId: string; 
 	// PR discovery shares the rich status cache with the board and inspector.
 	const savedMerged = !params.refresh && savedPrMergedFromBranch(task, branchForPush);
 	const prDetection: Promise<github.OpenPullRequestProbe> = (async () => {
+		// Keep PR actions available for unprobed remotes, including SSH aliases.
+		if (params.skipGitHub) return { pr: null, isGitHub: true };
 		try {
 			const probe = await github.findOpenPullRequest(project, task.worktreePath!, branchForPush, {
 				timeoutMs: PR_DETECTION_TIMEOUT_MS, prNumber: savedMerged ? null : task.prNumber,
@@ -341,8 +346,11 @@ async function getBranchStatusImpl(params: { taskId: string; projectId: string; 
 		// and it points at a stranger's PR. Show it only while GitHub says the PR
 		// is about this branch. No answer at all (offline, non-GitHub remote) keeps
 		// the stored pair — better a stale badge than one that blinks out.
-		const snapshot = await github.getPullRequestSnapshot(project, task.worktreePath, task.prNumber);
-		if (!snapshot || !branchForPush || snapshot.headRefName === branchForPush) {
+		const cache = task.prStatusCache?.number === task.prNumber ? trustedPrStatusCache(task) : null;
+		const snapshot = params.skipGitHub
+			? cache && { headRefName: cache.headRefName, state: cache.mergeState?.state }
+			: await github.getPullRequestSnapshot(project, task.worktreePath, task.prNumber);
+		if (!snapshot || !branchForPush || snapshot.headRefName === branchForPush || (params.skipGitHub && !snapshot.headRefName)) {
 			prInfo = { number: task.prNumber, url: task.prUrl };
 			prState = snapshot?.state ?? null;
 		} else {
@@ -362,11 +370,11 @@ async function getBranchStatusImpl(params: { taskId: string; projectId: string; 
 	// diff of a brand-new branch as a merge. This task's own merged PR still proves
 	// the "squash-merged, then rebased away" shape that leaves no local trace.
 	const prNumberForMergeProof = prInfo?.number ?? null;
-	const mergedByContent = await git.isContentMergedInto(task.worktreePath, ref, project) === true
+	const mergedByContent = await git.isContentMergedInto(task.worktreePath, ref, project, { skipGitHub: params.skipGitHub }) === true
 		|| (status.ahead === 0
 			&& prNumberForMergeProof != null
 			&& ((savedMerged && prNumberForMergeProof === task.prNumber)
-				|| await github.isPullRequestMerged(project, task.worktreePath, prNumberForMergeProof, branchForPush || null) === true));
+				|| (!params.skipGitHub && await github.isPullRequestMerged(project, task.worktreePath, prNumberForMergeProof, branchForPush || null) === true)));
 	const mergeCompletionFingerprint = mergedByContent
 		? (await getMergeCompletionFingerprint(task, branchForPush)).fingerprint
 		: null;
@@ -412,9 +420,9 @@ async function getUnsavedWork(params: { taskId: string; projectId: string }): Pr
 	return { ...uncommitted, unpushed, preservedOutsideBranch, ahead: counts.ahead, baseUnreachable: counts.baseUnreachable };
 }
 
-async function getBranchStatus(params: { taskId: string; projectId: string; compareRef?: string; refresh?: boolean }) {
+async function getBranchStatus(params: BranchStatusParams) {
 	log.debug("→ getBranchStatus", params);
-	const dedupKey = `${params.taskId}:${params.compareRef ?? ""}:${params.refresh ? "refresh" : ""}`;
+	const dedupKey = `${params.taskId}:${params.compareRef ?? ""}:${params.refresh ? "refresh" : ""}:${params.skipGitHub ? "local" : "remote"}`;
 	const runtime = lifecycleActorRuntime(params.taskId);
 	const inFlight = runtime.branchChecks ??= new Map();
 	const existing = inFlight.get(dedupKey);

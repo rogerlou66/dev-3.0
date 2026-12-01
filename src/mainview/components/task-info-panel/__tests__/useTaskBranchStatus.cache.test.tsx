@@ -8,6 +8,8 @@ import { useTaskBranchStatus } from "../useTaskBranchStatus";
 const getBranchStatus = vi.fn();
 const refreshTaskPrStatus = vi.fn().mockResolvedValue({ outcome: "updated" });
 
+vi.mock("../../../global-settings-cache", () => ({ getCachedGlobalSettings: () => ({}) }));
+
 vi.mock("../../../rpc", () => ({
 	api: { request: { getBranchStatus: (...args: unknown[]) => getBranchStatus(...args), refreshTaskPrStatus: (...args: unknown[]) => refreshTaskPrStatus(...args) } },
 }));

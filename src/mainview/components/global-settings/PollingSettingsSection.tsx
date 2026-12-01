@@ -77,6 +77,13 @@ const POLLING_GROUP_DEFINITIONS: PollingGroupDefinition[] = [
 		fields: [{ unit: "minutes", key: "projectPrList", labelKey: "settings.pollingEvery" }],
 	},
 	{
+		group: "taskOpenGitHub",
+		anchor: "polling-task-open-github",
+		titleKey: "settings.pollingTaskOpenGitHub",
+		descriptionKey: "settings.pollingTaskOpenGitHubDesc",
+		fields: [],
+	},
+	{
 		group: "branchStatusPoll",
 		anchor: "polling-branch-status",
 		titleKey: "settings.pollingBranchStatus",
@@ -149,7 +156,7 @@ export default function PollingSettingsSection({
 								offLabel={t("settings.off")}
 								onToggle={() => setGroupOff(group, enabled)}
 							/>
-							<div className="flex flex-wrap items-end gap-3 mt-3">
+							<div className="flex flex-wrap items-end gap-3 mt-3 empty:hidden">
 								{fields.map((field) => {
 									const { key, labelKey, unit } = field;
 									const limits = UNIT_LIMITS[unit];

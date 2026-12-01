@@ -6,11 +6,13 @@ import { clearBranchStatusCache } from "../branchStatusCache";
 import { useTaskBranchStatus } from "../useTaskBranchStatus";
 
 const getBranchStatus = vi.fn();
+const getGlobalSettings = vi.fn();
+const refreshTaskPrStatus = vi.fn().mockResolvedValue(undefined);
 const offerMergeCompletion = vi.fn();
 let cachedSettings: Partial<GlobalSettings> | null = null;
 
 vi.mock("../../../rpc", () => ({
-	api: { request: { getBranchStatus: (...args: unknown[]) => getBranchStatus(...args) } },
+	api: { request: { getGlobalSettings: () => getGlobalSettings(), refreshTaskPrStatus: (...args: unknown[]) => refreshTaskPrStatus(...args), getBranchStatus: (...args: unknown[]) => getBranchStatus(...args) } },
 }));
 
 vi.mock("../../../global-settings-cache", () => ({
@@ -34,9 +36,9 @@ function wrapper({ children }: { children: ReactNode }) {
 	return <I18nProvider>{children}</I18nProvider>;
 }
 
-function renderPoll() {
+function renderPoll(openTask: Task = task) {
 	return renderHook(
-		() => useTaskBranchStatus({ task, project, dispatch: vi.fn(), navigate: vi.fn(), isTaskActive: true }),
+		() => useTaskBranchStatus({ task: openTask, project, dispatch: vi.fn(), navigate: vi.fn(), isTaskActive: true }),
 		{ wrapper },
 	);
 }
@@ -54,7 +56,7 @@ describe("useTaskBranchStatus — Settings → Polling", () => {
 		vi.clearAllMocks();
 		vi.useFakeTimers();
 		clearBranchStatusCache();
-		cachedSettings = null;
+		cachedSettings = {};
 		getBranchStatus.mockResolvedValue(status());
 	});
 
@@ -97,6 +99,46 @@ describe("useTaskBranchStatus — Settings → Polling", () => {
 		await act(async () => { await result.current.handleRefreshStatus(); });
 		expect(getBranchStatus).toHaveBeenCalledTimes(2);
 		expect(getBranchStatus).toHaveBeenLastCalledWith(expect.objectContaining({ refresh: true }));
+	});
+
+	it("keeps a task with a known PR local on open and refreshes GitHub only when asked", async () => {
+		cachedSettings = { polling: { off: { taskOpenGitHub: true, branchStatusPoll: true, prStatus: true } } };
+		const { result } = renderPoll({ ...task, prNumber: 42 });
+		await advance(120_000);
+		expect(getBranchStatus).toHaveBeenCalledTimes(1);
+		expect(getBranchStatus).toHaveBeenCalledWith(expect.objectContaining({ skipGitHub: true }));
+		expect(refreshTaskPrStatus).not.toHaveBeenCalled();
+
+		await act(async () => { await result.current.handleRefreshStatus(); });
+		expect(getBranchStatus.mock.lastCall?.[0]).toMatchObject({ refresh: true });
+		expect(getBranchStatus.mock.lastCall?.[0].skipGitHub).toBeUndefined();
+		expect(refreshTaskPrStatus).toHaveBeenCalledOnce();
+	});
+
+	it("uses local git before preferences arrive and ignores a read superseded by a settings push", async () => {
+		cachedSettings = null;
+		let resolveSettings!: (settings: Partial<GlobalSettings>) => void;
+		getGlobalSettings.mockImplementationOnce(() => new Promise(resolve => { resolveSettings = resolve; }));
+		renderPoll({ ...task, prNumber: 7 });
+		await advance(0);
+		expect(getBranchStatus).toHaveBeenCalledWith(expect.objectContaining({ skipGitHub: true }));
+		pushSettings({ off: { taskOpenGitHub: true, branchStatusPoll: true, prStatus: true } });
+		await act(async () => { resolveSettings({}); });
+		await advance(120_000);
+		expect(getBranchStatus).toHaveBeenCalledOnce();
+		expect(refreshTaskPrStatus).not.toHaveBeenCalled();
+	});
+
+	it("skips GitHub for the initial load and keeps explicitly enabled timers running", async () => {
+		cachedSettings = { polling: { off: { taskOpenGitHub: true } } };
+		renderPoll({ ...task, prNumber: 42 });
+		await advance(0);
+		expect(getBranchStatus.mock.lastCall?.[0].skipGitHub).toBe(true);
+		expect(refreshTaskPrStatus).not.toHaveBeenCalled();
+		await advance(19_000);
+		expect(getBranchStatus.mock.lastCall?.[0].skipGitHub).toBeUndefined();
+		await advance(60_000);
+		expect(refreshTaskPrStatus).toHaveBeenCalledOnce();
 	});
 
 	it("starts polling when a settings push switches it back on", async () => {

@@ -17,14 +17,15 @@ export function needsReviewedPrLookup(task: Task): boolean {
  * review task reviews. The answer arrives as an ordinary `taskUpdated` push, so
  * every surface renders the same stored link; a miss simply shows no link.
  */
-export function useReviewedPrBackfill(tasks: Task[]): void {
+export function useReviewedPrBackfill(tasks: Task[], enabled: boolean): void {
 	useEffect(() => {
+		if (!enabled) return;
 		for (const task of tasks) {
 			if (!needsReviewedPrLookup(task)) continue;
 			askedThisSession.add(task.id);
 			api.request.resolveReviewedPr({ projectId: task.projectId, taskId: task.id }).catch(() => {});
 		}
-	}, [tasks]);
+	}, [enabled, tasks]);
 }
 
 /** Test seam: forget which tasks were already asked about. */

@@ -13,6 +13,7 @@ export const POLLING_GROUPS: readonly PollingGroup[] = [
 	"mergeDetection",
 	"prStatus",
 	"projectPrList",
+	"taskOpenGitHub",
 	"branchStatusPoll",
 	"branchStatusFetch",
 	"pullButtonFetch",

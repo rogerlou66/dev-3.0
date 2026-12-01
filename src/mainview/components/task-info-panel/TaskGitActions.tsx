@@ -15,6 +15,7 @@ import { RescanIcon } from "../HeaderIcons";
 import TaskPrStatusPopover from "../TaskPrStatusPopover";
 import { inspectorPRBadge, isLivePullRequest, reviewedPrLink } from "../../utils/taskPrBadge";
 import ReviewedPrLink from "../ReviewedPrLink";
+import { usePollingSettings } from "../../hooks/usePollingSettings";
 import { useReviewedPrBackfill } from "../../hooks/useReviewedPrBackfill";
 import { prBadgeDisplayState, prStateTone } from "../../utils/prStateTone";
 
@@ -262,7 +263,8 @@ export default function TaskGitActions({
 
 	const prState = prInfo ? prBadgeDisplayState(prInfo, branchStatus, trustedPrStatusCache(task)) : null;
 	const reviewedPr = reviewedPrLink(task, prInfo);
-	useReviewedPrBackfill(useMemo(() => [task], [task]));
+	const polling = usePollingSettings();
+	useReviewedPrBackfill(useMemo(() => [task], [task]), polling.ready && polling.enabled.taskOpenGitHub);
 	const prTone = prState ? prStateTone(prState) : null;
 	const prBadge = prInfo && prTone && prState ? (
 		<TaskPrStatusPopover prInfo={prInfo} projectId={project.id} taskId={task.id} onShowUnresolved={openUnresolvedInDiff} earlierPullRequests={earlierPullRequests(task)} displayState={prState}>

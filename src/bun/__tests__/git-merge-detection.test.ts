@@ -197,6 +197,9 @@ describe("isContentMergedInto", () => {
 		// headRefOid equals the current local HEAD.
 		const headSha = g("git rev-parse HEAD", repo.local).trim();
 		ghPrListResponse = JSON.stringify([{ number: 42, headRefOid: headSha }]);
+		const beforeLocalCheck = spawnedCommands.length;
+		expect(await isContentMergedInto(repo.local, "origin/main", undefined, { skipGitHub: true })).toBe(false);
+		expect(spawnedCommands.slice(beforeLocalCheck).some(([bin]) => bin === "gh")).toBe(false);
 		const result = await isContentMergedInto(repo.local, "origin/main");
 		expect(result).toBe(true);
 	});

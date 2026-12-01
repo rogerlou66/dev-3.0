@@ -17,6 +17,7 @@ interface UseTaskPrBadgesOptions {
 	 * poll that costs the board one lookup would cost it one per project.
 	 */
 	discoverProjectIds?: string[];
+	taskSurface?: boolean;
 	/** Ignore `taskPrStatus` pushes for projects this surface is not showing. */
 	knowsProject?: (projectId: string) => boolean;
 }
@@ -29,7 +30,7 @@ interface UseTaskPrBadgesOptions {
  * surface that only listens to `taskUpdated` shows a `prStatusCache` that goes
  * stale mid-session.
  */
-export function useTaskPrBadges({ tasks, discoverProjectIds, knowsProject }: UseTaskPrBadgesOptions): Map<string, TaskPRBadgeInfo> {
+export function useTaskPrBadges({ tasks, discoverProjectIds, knowsProject, taskSurface = false }: UseTaskPrBadgesOptions): Map<string, TaskPRBadgeInfo> {
 	// Branch-matched identities from the discovery poll: they are not on the task
 	// yet, so hydration would drop them on the next task update without this.
 	const discovered = useRef(new Map<string, PRIdentity>());
@@ -39,7 +40,8 @@ export function useTaskPrBadges({ tasks, discoverProjectIds, knowsProject }: Use
 	);
 	const [map, setMap] = useState<Map<string, TaskPRBadgeInfo>>(() => hydrateTaskPRMap(tasks, undefined, identityOf));
 	// Review tasks link the PR they review; legacy ones get it looked up once.
-	useReviewedPrBackfill(tasks);
+	const polling = usePollingSettings();
+	useReviewedPrBackfill(tasks, !taskSurface || (polling.ready && polling.enabled.taskOpenGitHub));
 
 	const rehydrate = useCallback(() => {
 		setMap((prev) => {
@@ -50,7 +52,6 @@ export function useTaskPrBadges({ tasks, discoverProjectIds, knowsProject }: Use
 
 	useEffect(rehydrate, [rehydrate]);
 
-	const polling = usePollingSettings();
 	const discoveryEnabled = polling.enabled.projectPrList;
 	const discoveryIntervalMs = polling.intervalMs.projectPrList;
 

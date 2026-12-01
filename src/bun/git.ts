@@ -2656,6 +2656,7 @@ export async function isContentMergedInto(
 	worktreePath: string,
 	ref: string,
 	project?: Pick<Project, "githubAuthHost" | "githubAuthLogin">,
+	options: { skipGitHub?: boolean } = {},
 ): Promise<boolean> {
 	// A branch with nothing of its own against `ref` makes every content strategy
 	// below trivially say "merged" — which is how a brand-new task branch that had
@@ -2751,7 +2752,7 @@ export async function isContentMergedInto(
 	// When both local strategies fail (main diverged before AND after the squash
 	// on the same files), ask GitHub directly if a merged PR exists for this branch.
 	// This is the definitive source of truth for GitHub-hosted repos.
-	if (await isBranchMergedViaGitHubPR(worktreePath, project)) {
+	if (!options.skipGitHub && await isBranchMergedViaGitHubPR(worktreePath, project)) {
 		return true;
 	}
 

@@ -349,7 +349,7 @@ function ActiveTasksSidebar({
 	// one `gh` call per project per minute instead of one. See
 	// decisions/2026/08/30/sidebar-pr-badge-without-discovery-poll.md.
 	const knowsProject = useCallback((projectId: string) => projectById.has(projectId), [projectById]);
-	const taskPrMap = useTaskPrBadges({ tasks: activeTasks, knowsProject });
+	const taskPrMap = useTaskPrBadges({ tasks: activeTasks, knowsProject, taskSurface: true });
 
 	// Token-DSL facet resolver, shared with the "Go to" palette (the Kanban board
 	// keeps its own board-scoped one). Labels/statuses/spaces resolve per the

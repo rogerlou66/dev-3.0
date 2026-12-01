@@ -513,6 +513,15 @@ export const SETTINGS_ENTRIES = [
 		storage: "global",
 	},
 	{
+		id: "polling-task-open-github",
+		category: "polling",
+		titleKey: "settings.pollingTaskOpenGitHub",
+		descriptionKey: "settings.pollingTaskOpenGitHubDesc",
+		anchor: "polling-task-open-github",
+		globalField: "polling",
+		storage: "global",
+	},
+	{
 		id: "polling-branch-status",
 		category: "polling",
 		titleKey: "settings.pollingBranchStatus",
