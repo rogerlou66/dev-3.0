@@ -1476,7 +1476,7 @@ describe("TaskHeader", () => {
 	describe("branch status display", () => {
 		it("shows an error with Retry when the status poll fails, and Retry forces a refresh", async () => {
 			const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
-			mockedApi.request.getBranchStatus.mockRejectedValueOnce(new Error("git exploded"));
+			mockedApi.request.getBranchStatus.mockRejectedValue(new Error("git exploded"));
 
 			await act(async () => {
 				// A task id no earlier test cached a status for.
