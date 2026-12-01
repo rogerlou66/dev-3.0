@@ -48,6 +48,21 @@ function task(id: string, projectId: string, status: Task["status"]): Task {
 }
 
 describe("WorkspaceBoard", () => {
+	it("opens Add Project without passing the click event as space IDs", async () => {
+		vi.mocked(api.request.getWorkspaceBoardTasks).mockResolvedValue([{ projectId: "p1", tasks: [] }]);
+		const onOpenAddProject = vi.fn();
+		const user = userEvent.setup();
+		render(
+			<I18nProvider>
+				<WorkspaceBoard projects={[projects[0]]} query="" dispatch={vi.fn()} navigate={vi.fn()}
+					bellCounts={new Map()} onOpenCreateTask={vi.fn()} onOpenAddProject={onOpenAddProject} />
+			</I18nProvider>,
+		);
+
+		await user.click(await screen.findByRole("button", { name: /add project/i }));
+		expect(onOpenAddProject).toHaveBeenCalledWith();
+	});
+
 	it("hands each card its live signals, without polling a PR list per project", async () => {
 		const live = { ...task("11111111-live", "p1", "in-progress"), prNumber: 42, prUrl: "https://example.test/pull/42" };
 		vi.mocked(api.request.getWorkspaceBoardTasks).mockResolvedValue([{ projectId: "p1", tasks: [live] }]);
