@@ -13,6 +13,7 @@ import type {
 	ShortcutOverrides,
 	TerminalPathOpenMode,
 	CompletionOfferStyle,
+	DashboardCardStyle,
 } from "../../shared/types";
 import type { ShellFlavor } from "../../shared/posix-shell";
 import type { TerminalBackendIdentity } from "../../shared/terminal-backend-identity";
@@ -386,6 +387,11 @@ export function useGlobalSettingsController(focus: SettingsPresetFocus) {
 		(enabled: boolean) => {
 			persistSettingChange({ suggestCompletingTasksAfterMerge: enabled });
 		},
+		[persistSettingChange],
+	);
+
+	const handleDashboardCardStyleChange = useCallback(
+		(style: DashboardCardStyle) => persistSettingChange({ dashboardCardStyle: style }),
 		[persistSettingChange],
 	);
 
@@ -988,6 +994,7 @@ export function useGlobalSettingsController(focus: SettingsPresetFocus) {
 		handleAutoHibernateChange,
 		handleAutoHibernateConfirmChange,
 		handleCompletionOfferStyleChange,
+		handleDashboardCardStyleChange,
 		handleConfirmBeforeQuitToggle,
 		handleConfirmClosePaneToggle,
 		handleCoordinatorDefaultChange,

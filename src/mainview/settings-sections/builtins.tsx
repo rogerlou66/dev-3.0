@@ -41,6 +41,8 @@ function BuiltinAppearanceSection() {
 			onBeigeToneChange={s.handleBeigeToneChange}
 			onLocaleChange={s.handleLocaleChange}
 			onSimplifyModeToggle={s.handleSimplifyModeToggle}
+			dashboardCardStyle={s.globalSettings.dashboardCardStyle}
+			onDashboardCardStyleChange={s.handleDashboardCardStyleChange}
 		/>
 	);
 }

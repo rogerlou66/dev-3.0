@@ -98,6 +98,14 @@ function WorkspaceBoard({ projects, query, dispatch, navigate, bellCounts, bellR
 	}, [load]);
 
 	useEffect(() => {
+		function onSettingsUpdated(e: Event) {
+			setGlobalSettings((e as CustomEvent<GlobalSettings>).detail);
+		}
+		window.addEventListener("rpc:globalSettingsUpdated", onSettingsUpdated);
+		return () => window.removeEventListener("rpc:globalSettingsUpdated", onSettingsUpdated);
+	}, []);
+
+	useEffect(() => {
 		function onTaskUpdated(event: Event) {
 			const { projectId, task } = (event as CustomEvent<{ projectId: string; task: Task }>).detail;
 			setTasksByProject((previous) => {
@@ -397,6 +405,7 @@ function WorkspaceBoard({ projects, query, dispatch, navigate, bellCounts, bellR
 					: undefined}
 				compact
 				threeRow
+				cardStyle={globalSettings.dashboardCardStyle}
 			/>
 		);
 	}
