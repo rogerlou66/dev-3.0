@@ -74,7 +74,7 @@ describe("dev/start command chain", () => {
 		// Windows has no bare executable, so vite and electrobun are resolved as files.
 		const flat = devPlan("dev", "bun").map((s) => s.command.join(" "));
 		expect(flat).toContain("bun node_modules/vite/bin/vite.js build");
-		expect(flat).toContain("bun node_modules/electrobun/bin/electrobun.cjs build");
+		expect(flat).toContain("bun scripts/electrobun.ts build");
 		expect(devPlan("dev", "bun").map((s) => s.label)).toEqual([
 			"build info",
 			"changelog",

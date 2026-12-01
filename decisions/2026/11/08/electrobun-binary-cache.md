@@ -1,5 +1,8 @@
 # Electrobun's downloaded binaries are snapshotted into a machine-level cache
 
+Superseded on 2026-12-01 by [verified Electrobun build inputs](../../12/01/verify-electrobun-build-inputs.md). Builds now verify pinned archives before using their contents.
+
+
 ## Context
 Electrobun downloads its CLI (`bin/electrobun`, 61 MB) and core binaries (`dist-<os>-<arch>/`, 75 MB) from GitHub releases on first use and stores them inside `node_modules/electrobun`. Anything that re-extracts the package deletes them. During a GitHub outage `bun run dev` died in every fresh worktree with `Failed to download electrobun CLI: Download failed: 504`.
 

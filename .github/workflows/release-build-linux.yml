@@ -167,7 +167,11 @@ jobs:
           bun scripts/generate-changelog.ts
           bunx vite build
           bun run build:cli
-          bun scripts/electrobun.ts build --env=${{ inputs.channel }} || echo "::warning::electrobun build exited with $? (recovering artifacts)"
+          bun scripts/electrobun.ts build --env=${{ inputs.channel }} || {
+            status=$?
+            if [ "$status" -eq 78 ]; then exit "$status"; fi
+            echo "::warning::electrobun build exited with $status (recovering artifacts)"
+          }
 
       - name: Debug build output
         if: always()

@@ -78,6 +78,9 @@ jobs:
           path: ./node_modules
           key: bun-deps-macos-${{ inputs.arch }}-${{ hashFiles('bun.lock', 'patches/**') }}
 
+      - name: Verify pinned Electrobun build inputs
+        run: bun scripts/provision-electrobun.ts
+
       - name: Import code signing certificate
         env:
           MAC_CERTIFICATE_P12: ${{ secrets.MAC_CERTIFICATE_P12 }}
@@ -100,25 +103,6 @@ jobs:
           sed -i '' 's/notarize: false/notarize: true/' electrobun.config.ts
           echo "Patched electrobun.config.ts for signing:"
           grep -E 'codesign|notarize' electrobun.config.ts
-
-      # Zig-built electrobun binaries (extractor/launcher/libasar) ship with
-      # zero headerpad; Apple codesign silently overwrites the start of
-      # __text when adding LC_CODE_SIGNATURE, producing a signed, notarized
-      # binary that segfaults on launch (issue #563, ziglang/zig#23704,
-      # blackboardsh/electrobun#485, decision 107). Reserve a signature slot
-      # BEFORE electrobun build signs them. No-op once upstream is fixed.
-      - name: Fix Mach-O headerpad in electrobun binaries
-        run: |
-          ARCH=$(uname -m); [ "$ARCH" = "x86_64" ] && ARCH=x64
-          DIST="node_modules/electrobun/dist-macos-${ARCH}"
-          if [ ! -d "$DIST" ]; then
-            EBVER=$(bun -p 'require("./node_modules/electrobun/package.json").version')
-            echo "dist missing before build — pre-fetching electrobun core v${EBVER}"
-            curl -fsSL "https://github.com/blackboardsh/electrobun/releases/download/v${EBVER}/electrobun-core-darwin-${ARCH}.tar.gz" -o "$RUNNER_TEMP/electrobun-core.tar.gz"
-            mkdir -p "$DIST"
-            tar xzf "$RUNNER_TEMP/electrobun-core.tar.gz" -C "$DIST"
-          fi
-          bun scripts/fix-macho-headerpad.ts fix "$DIST"
 
       # Self-contained tmux shipped inside the app bundle and CLI tarball
       # (decisions/137). Built natively on this runner's arch; the cache makes
@@ -161,7 +145,11 @@ jobs:
           bun scripts/generate-changelog.ts
           bunx vite build
           bun run build:cli
-          bun scripts/electrobun.ts build --env=${{ inputs.channel }} || echo "::warning::electrobun build exited with $? (recovering artifacts)"
+          bun scripts/electrobun.ts build --env=${{ inputs.channel }} || {
+            status=$?
+            if [ "$status" -eq 78 ]; then exit "$status"; fi
+            echo "::warning::electrobun build exited with $status (recovering artifacts)"
+          }
 
       - name: Debug build output
         if: always()

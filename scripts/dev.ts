@@ -1,22 +1,9 @@
-/**
- * The `bun run dev` / `bun run start` orchestrator.
- *
- * The package scripts used to be one POSIX shell line: `A && B && VAR=x $(cmd)
- * electrobun dev`. Environment-variable prefixes, `$(...)` substitution and
- * `${VAR:-0}` defaulting are all shell syntax PowerShell does not speak, so on
- * Windows the dev loop could not start at all. This runs the identical steps as
- * a process chain with no shell involved, and resolves every tool through a
- * concrete file inside `node_modules` rather than a PATH lookup (Windows has no
- * `vite` executable — only `vite.cmd` — and `electrobun.cjs` needs a runtime).
- */
+/** Runs the dev/start process chain without platform-specific shell syntax. */
 
 import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
-import electrobunConfig from "../electrobun.config";
 import { WORKER_ENTRIES } from "./build-cli";
-import { binaryCacheLayout, restoreElectrobunBinaries, storeElectrobunBinaries } from "./electrobun-binary-cache";
 import { type QaScopeMode, qaScopeResetHint, qaScopeRoot, seedQaScope, stopQaScopeTmux } from "./qa-scope";
-import { stripPowerShell7ModulePathsInPlace } from "./windows-powershell-env";
 
 /** Lazy: `import.meta.dir` is a Bun-runtime value, absent when tests import this. */
 function repoRoot(): string {
@@ -25,7 +12,7 @@ function repoRoot(): string {
 
 /** Tools resolved as files so no shell wrapper or PATH entry is required. */
 const VITE_BIN = "node_modules/vite/bin/vite.js";
-const ELECTROBUN_BIN = "node_modules/electrobun/bin/electrobun.cjs";
+const ELECTROBUN_BIN = "scripts/electrobun.ts";
 
 export type DevMode = "dev" | "start";
 
@@ -271,21 +258,7 @@ function main(): void {
 	const mode: DevMode = process.argv.includes("--start") ? "start" : "dev";
 	const { shell, reason } = devShell(process.argv, process.env, process.platform, linuxHasWebkit);
 	if (reason) console.log(`[dev] headless (${reason}): serving the UI through dev3 remote, not a desktop window`);
-	// Only the desktop shell runs electrobun; a fresh worktree has none of its binaries.
-	const binaryCache = shell === "desktop" ? binaryCacheLayout(repoRoot()) : null;
-	// Same environment scripts/electrobun.ts gives every other electrobun run.
-	if (shell === "desktop") stripPowerShell7ModulePathsInPlace("dev");
-	if (binaryCache) {
-		const restored = restoreElectrobunBinaries(binaryCache, electrobunConfig.build.bunVersion);
-		if (restored.length > 0) console.log(`[dev] electrobun binaries restored from ${binaryCache.cacheRoot}: ${restored.join(", ")}`);
-	}
 	for (const step of devPlan(mode, process.execPath, shell)) runOrExit(step);
-	if (binaryCache) {
-		// After the build on purpose: only binaries that just worked are worth keeping.
-		const stored = storeElectrobunBinaries(binaryCache);
-		if (stored.length > 0) console.log(`[dev] electrobun binaries saved to ${binaryCache.cacheRoot}: ${stored.join(", ")}`);
-	}
-
 	let qaScope: Record<string, string> | undefined;
 	// Headless defaults to a throwaway board: the real one usually belongs to an
 	// installed `dev3 remote` on the same machine. `DEV3_QA_SCOPE=0` opts back in.
