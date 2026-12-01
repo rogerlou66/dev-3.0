@@ -1,5 +1,7 @@
 # Trust the branch, not the project
 
+Partially superseded on 2026-12-01 by `decisions/2026/12/01/secure-foreign-setup-and-proxy-presets.md`. Foreign tasks also skip setup from the trusted checkout.
+
 ## Context
 
 GitHub issue #1315 reported that adding a directory as a dev3 project is silently

@@ -581,6 +581,28 @@ describe("setup-script wrapper — one flavour per backend", () => {
 	const setupProject = (overrides: Partial<Project> = {}) =>
 		makeProject({ setupScript: "bun install\n", ...overrides });
 
+	it.each([
+		["native", "parallel"],
+		["native", "blocking"],
+		["tmux", "parallel"],
+		["tmux", "blocking"],
+	] as const)("skips setup for foreign code on %s in %s mode", async (terminalBackend, setupScriptLaunchMode) => {
+		const task = makeTask({ foreignCode: true, terminalBackend });
+		await launchTaskPty(setupProject({ setupScriptLaunchMode }), task, WORKTREE, null, null, true);
+
+		expect(sharedPure.buildSetupStartupWrapper).not.toHaveBeenCalled();
+		expect(terminalBackend === "native" ? pty.createNativeTaskSession : pty.createSession).toHaveBeenCalledTimes(1);
+	});
+
+	it("refuses to retry setup while the task is marked as foreign code", async () => {
+		const task = makeTask({ foreignCode: true });
+		vi.mocked(data.loadProjects).mockResolvedValue([setupProject()]);
+		vi.mocked(data.getTask).mockResolvedValue(task);
+
+		await expect(tmuxPtyHandlers.rerunSetupScript({ taskId: task.id })).rejects.toThrow(/foreign code/i);
+		expect(watch.watchSetupFailure).not.toHaveBeenCalled();
+	});
+
 	it("asks for the native flavour and keeps the launch free of any tmux call", async () => {
 		await launchTaskPty(setupProject(), makeTask({ terminalBackend: "native" }), WORKTREE, null, null, true);
 

@@ -619,6 +619,22 @@ describe("mergeWithDefaults — preserves user-defined order", () => {
 		});
 	});
 
+	it.each(["medium", "high", "xhigh"])("launches fresh and upgraded Default cost-trick %s presets with normal permissions", async (effort) => {
+		const claude = DEFAULT_AGENTS.find((agent) => agent.id === "builtin-claude")!;
+		const preset = claude.configurations.find((config) => config.id === `claude-fable5-cost-trick-default-${effort}`)!;
+		const stored = { ...preset, name: "My proxy preset", additionalArgs: ["--verbose", "--dangerously-skip-permissions"], version: 1 };
+		const merged = mergeWithDefaults([{ ...claude, configurations: [stored] }])[0];
+		const upgraded = merged.configurations.find((config) => config.id === preset.id)!;
+		expect(upgraded).toMatchObject({ name: stored.name, additionalArgs: ["--verbose"], version: 2 });
+		for (const config of [preset, upgraded]) {
+			const command = await resolveAgentCommand(claude, config, makeCtx());
+			expect(command).not.toContain("--dangerously-skip-permissions");
+			expect(command).not.toContain("bypassPermissions");
+		}
+		const bypass = claude.configurations.find((config) => config.id === `claude-fable5-cost-trick-bypass-${effort}`)!;
+		expect(await resolveAgentCommand(claude, bypass, makeCtx())).toContain("--dangerously-skip-permissions");
+	});
+
 	it("upgrades the Luna-era Codex default to the current default and leads the Astra rows with it", () => {
 		const codex = DEFAULT_AGENTS.find((agent) => agent.id === "builtin-codex")!;
 		const stored: CodingAgent[] = [{

@@ -133,7 +133,7 @@ Labels, same session-start pass: \`dev3 label list\` first and reuse existing on
 const SKILL_REVIEW_TASK_AND_DESCRIPTION = `
 ### Creating a review task
 
-\`dev3 task create --pr <number> --title "Review of #<number>"\`. \`--pr\` is what makes it a review: dev3 fetches the PR's head branch (forks too), the worktree **starts on it**, and the code counts as somebody else's (\`foreignCode\`: that branch's \`setupScript\`/\`devScript\`/\`env\` and \`.mcp.json\` are ignored, deliberately). It implies \`--type pr-review\`, so never write your own review instructions — the role brief is injected above your text. An unresolvable \`--pr\` exits 18, creating nothing. A non-PR branch: \`--branch origin/feat/x\`.
+\`dev3 task create --pr <number> --title "Review of #<number>"\`. \`--pr\` is what makes it a review: dev3 fetches the PR's head branch (forks too), the worktree **starts on it**, and the code counts as somebody else's (\`foreignCode\`: that branch's \`setupScript\`/\`devScript\`/\`env\` and \`.mcp.json\` are ignored, and setup is skipped even when configured in the trusted checkout). It implies \`--type pr-review\`, so never write your own review instructions — the role brief is injected above your text. An unresolvable \`--pr\` exits 18, creating nothing. A non-PR branch: \`--branch origin/feat/x\`.
 
 ## Editing a description never reaches a running agent
 

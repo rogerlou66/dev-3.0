@@ -138,6 +138,12 @@ const DEPRECATED_CONFIG_IDS = new Set([
 	"codex-6-astra-medium-bypass",
 ]);
 
+const COST_TRICK_DEFAULT_PERMISSION_FIX = new Set([
+	"claude-fable5-cost-trick-default-medium",
+	"claude-fable5-cost-trick-default-high",
+	"claude-fable5-cost-trick-default-xhigh",
+]);
+
 /** A model slug dev3 once shipped on a built-in Cursor preset, which the Cursor
  *  CLI has since retired — a launch on one dies with `Cannot use this model`.
  *
@@ -238,6 +244,15 @@ function mergeAgentWithDefault(
 	function mergeConfig(storedCfg: AgentConfiguration): AgentConfiguration {
 		const defCfg = defConfigById.get(storedCfg.id);
 		if (!defCfg) return storedCfg; // user-created config, keep as-is
+
+		// Version 2 changes only the shipped permission flag. Preserve unrelated local edits.
+		if (def.id === "builtin-claude" && COST_TRICK_DEFAULT_PERMISSION_FIX.has(storedCfg.id) && (storedCfg.version ?? 0) < 2) {
+			storedCfg = {
+				...storedCfg,
+				version: 2,
+				additionalArgs: storedCfg.additionalArgs?.filter((arg) => arg !== "--dangerously-skip-permissions"),
+			};
+		}
 
 		const storedVersion = storedCfg.version ?? 0;
 		const defVersion = defCfg.version ?? 0;

@@ -1,5 +1,7 @@
 # 140 — Claude sessions always get `--allow-dangerously-skip-permissions`
 
+Partially superseded on 2026-12-01 by `decisions/2026/12/01/secure-foreign-setup-and-proxy-presets.md`. Default cost-trick presets also start with normal permissions.
+
 ## Context
 Claude Code exposes two distinct flags: `--dangerously-skip-permissions` (turns full bypass ON by default) and `--allow-dangerously-skip-permissions` (only makes bypass *available* to toggle into with Shift+Tab, off by default). Previously only the Plan presets carried the soft `--allow-` flag explicitly; the Auto presets carried neither, so a user in Auto mode had no way to escalate to full bypass mid-session. Bypass/Default/Accept-Edits/cost-trick presets already carry the hard `--dangerously-skip-permissions`.
 

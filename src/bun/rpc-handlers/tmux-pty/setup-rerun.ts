@@ -44,6 +44,7 @@ export async function rerunSetupScript(params: { taskId: string }): Promise<void
 	if (!task || !project) throw new Error(`Cannot re-run setup: task ${params.taskId} not found`);
 	if (!task.worktreePath) throw new Error("Task has no worktree");
 	assertTaskWorkspacePresent(project, task.worktreePath, task);
+	if (task.foreignCode) throw new Error("Setup is disabled for tasks marked as foreign code");
 
 	const rootProject = rootProjectFor(project, task);
 	const resolved = await resolveOperationalProjectConfig(rootProject, task.worktreePath, { foreignCode: task.foreignCode });
