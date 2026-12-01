@@ -240,7 +240,7 @@ const help = {
 		"Todas las sesiones tmux que dev3 mantiene en todas las tareas. Copia un comando de attach para abrir una en tu propia terminal, o mata una sesión obsoleta para liberarla.",
 	"help.sidebar.activeTasks.title": "Tareas activas",
 	"help.sidebar.activeTasks.body":
-		"Todas las tareas con un agente vivo, en todos los proyectos. Haz clic para saltar; pasa el cursor para una vista previa en vivo de la terminal.",
+		"Todas las tareas con un agente vivo, en todos los proyectos. Haz clic en una tarea para abrirla.",
 
 	// ── Form fields ──
 	"help.field.taskBranch.title": "¿Por qué esta rama?",

@@ -26,8 +26,7 @@ function hoverPreviewEnabled(): boolean {
 	return !coarse && !narrow;
 }
 
-// An open menu can cover neighbouring cards or rows (the sidebar is narrower than a
-// context menu), so pointing at one of them must not slide a preview under the menu.
+// An open menu can cover neighbouring cards. Keep previews closed while it is visible.
 // Pickers that are not ARIA menus (labels, move-to, open-in) opt in with data-menu-surface.
 function anyMenuOpen(): boolean {
 	return typeof document !== "undefined" && document.querySelector('[role="menu"], [data-menu-surface]') !== null;
@@ -63,16 +62,7 @@ export interface TerminalPreviewState {
 	scheduleClose: () => void;
 }
 
-/**
- * Hook that manages terminal preview hover logic.
- * Works for both single-task (TaskCard) and multi-task (sidebar) scenarios.
- *
- * For single-task: call `handlers.onMouseEnter(taskId, anchorEl, e.target)` with the same taskId.
- * For multi-task: call it with different taskIds;
- * the hook handles switching between them.
- *
- * Attach `anchorRef` to the element used for positioning.
- */
+/** Manages the live terminal preview when a board card is hovered. */
 export function useTerminalPreview() {
 	const [open, setOpen] = useState(false);
 	const [html, setHtml] = useState<string | null>(null);

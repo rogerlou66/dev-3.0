@@ -17,27 +17,6 @@ beforeEach(async () => {
 	await installTaskMarkerBuiltins();
 });
 
-const terminalPreview = vi.hoisted(() => ({
-	close: vi.fn(),
-	handlers: {
-		onMouseEnter: vi.fn(),
-		onMouseLeave: vi.fn(),
-	},
-	state: {
-		open: false,
-		html: null,
-		loading: false,
-		pos: { top: 0, left: 0 },
-		activeTaskId: null,
-		cancelClose: vi.fn(),
-		scheduleClose: vi.fn(),
-	},
-}));
-
-vi.mock("../../hooks/useTerminalPreview", () => ({
-	useTerminalPreview: () => terminalPreview,
-}));
-
 // Counts row renders: every ActiveTaskRow renders exactly one PriorityBadge.
 const priorityBadgeRenders = vi.hoisted(() => ({ count: 0 }));
 vi.mock("../PriorityBadge", async (importOriginal) => {
@@ -79,7 +58,6 @@ vi.mock("../../rpc", () => ({
 beforeEach(() => {
 	localStorage.removeItem("dev3-sidebar-scope");
 	localStorage.removeItem("dev3-sidebar-show-hidden");
-	terminalPreview.close.mockClear();
 });
 
 const claudeAgent: CodingAgent = {
@@ -508,6 +486,26 @@ function makeTask(overrides?: Partial<Task>): Task {
 		expect(live.compareDocumentPosition(dead) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
 	});
 
+	it("keeps the terminal preview closed while the pointer rests on a task", async () => {
+		const { api } = await import("../../rpc");
+		vi.mocked(api.request.getTerminalPreview).mockClear();
+		vi.useFakeTimers({ shouldAdvanceTime: true });
+		onTestFinished(() => { vi.useRealTimers(); });
+		const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+		render(
+			<I18nProvider>
+				<ActiveTasksSidebar project={project} tasks={[makeTask({ title: "Review pull request" })]}
+					dispatch={vi.fn()} navigate={vi.fn()} agents={[]} bellCounts={new Map()} taskPorts={new Map()} />
+			</I18nProvider>,
+		);
+
+		await user.hover(screen.getByRole("button", { name: "Review pull request" }));
+		await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+
+		expect(screen.queryByRole("button", { name: "Edit overview" })).not.toBeInTheDocument();
+		expect(api.request.getTerminalPreview).not.toHaveBeenCalled();
+	});
+
 	it("returns to the Kanban board when the focused task is clicked again", async () => {
 		const user = userEvent.setup();
 		const navigate = vi.fn();
@@ -528,7 +526,6 @@ function makeTask(overrides?: Partial<Task>): Task {
 
 		await user.click(screen.getByText("Привет! как сам?"));
 		expect(navigate).toHaveBeenCalledWith({ screen: "project", projectId: "p1" });
-		expect(terminalPreview.close).toHaveBeenCalledTimes(1);
 	});
 
 	it("shows agent-first identity with compact config and variant dots", () => {
@@ -596,7 +593,7 @@ function makeTask(overrides?: Partial<Task>): Task {
 		expect(screen.getByRole("dialog", { name: "Siblings" })).toBeInTheDocument();
 	});
 
-	it("closes the terminal preview before opening the sibling overview", async () => {
+	it("opens the sibling overview when the dots button is clicked", async () => {
 		const user = userEvent.setup();
 		render(
 			<I18nProvider>
@@ -615,7 +612,7 @@ function makeTask(overrides?: Partial<Task>): Task {
 
 		await user.click(screen.getByTestId("variant-indicator-t1"));
 
-		expect(terminalPreview.close).toHaveBeenCalledTimes(1);
+		expect(screen.getByRole("dialog", { name: "Siblings" })).toBeInTheDocument();
 	});
 
 	it("mounts the Kanban lifecycle rail on every row, tinted with the task's status color", () => {
@@ -2400,13 +2397,12 @@ describe("ActiveTasksSidebar — row context menu", () => {
 		);
 	}
 
-	it("opens the task menu on right-click and closes the terminal preview", async () => {
+	it("opens the task menu on right-click", async () => {
 		renderRow();
 		fireEvent.contextMenu(screen.getByTestId("sidebar-identity-t1"), { clientX: 30, clientY: 40 });
 
 		expect(await screen.findByTestId("sidebar-task-menu-t1")).toBeInTheDocument();
 		expect(screen.getByTestId("task-menu-labels")).toBeInTheDocument();
-		expect(terminalPreview.close).toHaveBeenCalled();
 	});
 
 	it("opens only the menu on a macOS Ctrl+click, not the task", async () => {
