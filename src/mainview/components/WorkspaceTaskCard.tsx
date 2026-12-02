@@ -1053,19 +1053,27 @@ function WorkspaceTaskCard({ task, project, dispatch, navigate, agents, onLaunch
 				{isPreparing ? preparingStageLabel : agentConfig?.name ?? agent?.name ?? ""}
 			</span>
 		);
-		const labelDots = (
+		const showLabelNames = cardStyle === "title-bar";
+		const labelPickerTrigger = (
 			<>
 				{assignedLabels.length > 0 && (
 					<button
 						ref={pickerAnchorRef}
 						type="button"
-						data-testid="task-card-label-dots"
+						data-testid="task-card-labels"
 						aria-label={assignedLabels.map((label) => label.name).join(", ")}
 						title={assignedLabels.map((label) => label.name).join(", ")}
 						onClick={(e) => { e.stopPropagation(); setPickerOpen(true); }}
-						className="flex h-3.5 flex-shrink-0 items-center gap-0.5 rounded px-0.5 hover:bg-fg/10"
+						className={showLabelNames
+							? "mx-2 mb-1 mt-0.5 flex min-w-0 items-center gap-1 self-start max-w-[calc(100%-1rem)] rounded hover:bg-fg/10"
+							: "flex h-3.5 flex-shrink-0 items-center gap-0.5 rounded px-0.5 hover:bg-fg/10"}
 					>
-						{assignedLabels.map((label) => (
+						{assignedLabels.map((label) => showLabelNames ? (
+							<span key={label.id} className="inline-flex min-w-0 items-center gap-1 rounded px-1 py-px text-dense font-medium leading-tight text-fg-2" style={{ background: `color-mix(in srgb, ${label.color} 16%, transparent)` }}>
+								<span aria-hidden="true" className="h-1 w-1 shrink-0 rounded-full" style={{ background: label.color }} />
+								<span className="truncate">{label.name}</span>
+							</span>
+						) : (
 							<span key={label.id} aria-hidden="true" className="h-1.5 w-1.5 rounded-full" style={{ background: label.color }} />
 						))}
 					</button>
@@ -1354,7 +1362,7 @@ function WorkspaceTaskCard({ task, project, dispatch, navigate, agents, onLaunch
 							{metaMarks}
 							{configText}
 							{variantDots}
-							{labelDots}
+							{labelPickerTrigger}
 							{signals}
 						</div>
 					</div>
@@ -1400,12 +1408,12 @@ function WorkspaceTaskCard({ task, project, dispatch, navigate, agents, onLaunch
 						{variantDots}
 						{bellBadge("flex-shrink-0")}
 						{signals}
-						{labelDots}
 					</div>
 					<div className="relative px-2 py-0.5">
 						{title}
 						{combinedTray("top-0.5")}
 					</div>
+					{labelPickerTrigger}
 					{cardOverlays}
 				</div>
 			);
@@ -1454,7 +1462,7 @@ function WorkspaceTaskCard({ task, project, dispatch, navigate, agents, onLaunch
 						{metaMarks}
 						{configText}
 						{variantDots}
-						{labelDots}
+						{labelPickerTrigger}
 						{signals}
 					</div>
 				</div>

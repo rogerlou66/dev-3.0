@@ -389,6 +389,18 @@ describe("TaskCard", () => {
 			expect(onOpenWorkspaceTask).not.toHaveBeenCalled();
 		});
 
+		it("opens the picker from named labels immediately below the title row", async () => {
+			const user = userEvent.setup();
+			renderCard(makeTask({ labelIds: ["lbl-1", "lbl-2"] }), { ...styled, projectOverride: projectWithLabels });
+
+			const labels = screen.getByRole("button", { name: "Bug, Feature" });
+			expect(screen.getByTestId("task-card-title").parentElement?.nextElementSibling).toBe(labels);
+			expect(within(labels).getByText("Bug")).toBeVisible();
+			expect(within(labels).getByText("Feature")).toBeVisible();
+			await user.click(labels);
+			expect(screen.getByTestId("label-picker")).toBeInTheDocument();
+		});
+
 		it("allows the title to wrap to two lines with the action tray over the first line", () => {
 			renderCard(makeTask({ title: "A long task title with enough words to wrap past the first line of a narrow card" }), styled);
 
