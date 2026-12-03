@@ -1191,7 +1191,6 @@ function WorkspaceTaskCard({ task, project, dispatch, navigate, agents, onLaunch
 		);
 		const combinedTray = (position: string) => (
 			<div data-testid="task-card-tray" className={`${trayReveal} ${position}`}>
-				{cardStyle === "avatar-ring" && priorityIsQuiet && <PriorityBadge priority={task.priority} onChange={handleSetPriority} className="mx-0.5" quietLowLevels />}
 				{hasLifecycleActions && <div data-testid="task-card-hover-actions" className="flex items-center gap-px">{lifecycleButtons}</div>}
 				{!isShuttingDown && <div data-testid="task-card-secondary-actions" className="flex items-center gap-px">{secondaryButtons}</div>}
 			</div>
@@ -1298,13 +1297,16 @@ function WorkspaceTaskCard({ task, project, dispatch, navigate, agents, onLaunch
 			borderColor: `${statusColors["user-questions"]}80`,
 		} : undefined;
 		const title = (
-			<span
-				data-testid="task-card-title"
-				onClick={handleTitleClick}
-				className={`line-clamp-2 min-w-0 flex-1 break-words text-fg streamer-private ${cardStyle === "title-bar" ? "text-sm-plus leading-[18px]" : "text-xs leading-4"} ${cardStyle === "classic" ? "font-semibold" : "font-medium"}`}
-			>
-				{displayTitle}
-			</span>
+			<>
+				<PriorityBadge priority={task.priority} onChange={handleSetPriority} quietLowLevels className={cardStyle === "title-bar" && priorityIsQuiet ? "bg-fg/10" : ""} />
+				<span
+					data-testid="task-card-title"
+					onClick={handleTitleClick}
+					className={`line-clamp-2 min-w-0 flex-1 break-words text-fg streamer-private ${cardStyle === "title-bar" ? "text-sm-plus leading-[18px]" : "text-xs leading-4"} ${cardStyle === "classic" ? "font-semibold" : "font-medium"}`}
+				>
+					{displayTitle}
+				</span>
+			</>
 		);
 
 		if (cardStyle === "avatar-ring") {
@@ -1353,7 +1355,6 @@ function WorkspaceTaskCard({ task, project, dispatch, navigate, agents, onLaunch
 					<div className="flex min-w-0 flex-1 flex-col justify-between">
 						<div className="flex min-w-0 items-start gap-1.5">
 							{title}
-							{!priorityIsQuiet && <PriorityBadge priority={task.priority} onChange={handleSetPriority} className="flex-shrink-0" />}
 						</div>
 						<div data-testid="task-card-identity" className="flex h-3.5 min-w-0 items-center gap-[5px] overflow-hidden text-dense text-fg-muted">
 							{seqMark("font-mono text-fg-3")}
@@ -1399,7 +1400,6 @@ function WorkspaceTaskCard({ task, project, dispatch, navigate, agents, onLaunch
 								: <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full" style={{ background: accentColor, boxShadow: `0 0 5px ${accentColor}` }} />}
 						</button>
 						{seqMark("font-mono text-fg-2")}
-						<PriorityBadge priority={task.priority} onChange={handleSetPriority} quietLowLevels className={priorityIsQuiet ? "bg-fg/10" : ""} />
 						{agentGlyph && <span data-testid="task-card-agent" className="flex flex-shrink-0 items-center">{agentGlyph}</span>}
 						{projectMark}
 						{stateBadge}
@@ -1409,7 +1409,7 @@ function WorkspaceTaskCard({ task, project, dispatch, navigate, agents, onLaunch
 						{bellBadge("flex-shrink-0")}
 						{signals}
 					</div>
-					<div className="relative px-2 py-0.5">
+					<div className="relative flex min-w-0 items-start gap-1.5 px-2 py-0.5">
 						{title}
 						{combinedTray("top-0.5")}
 					</div>
@@ -1453,7 +1453,6 @@ function WorkspaceTaskCard({ task, project, dispatch, navigate, agents, onLaunch
 				<div className="flex min-w-0 flex-1 flex-col gap-px pb-1 pr-[7px] pt-1">
 					<div className="flex h-8 min-w-0 items-start gap-1.5">
 						{title}
-						<PriorityBadge priority={task.priority} onChange={handleSetPriority} className="flex-shrink-0" quietLowLevels />
 					</div>
 					<div data-testid="task-card-identity" className="flex h-3.5 min-w-0 items-center gap-[5px] overflow-hidden font-mono text-dense text-fg-muted">
 						{seqMark("text-accent/70")}

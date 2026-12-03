@@ -33,7 +33,7 @@ const settings = {
 	"settings.dashboardCardStyleAvatarRing": "Avatar ring",
 	"settings.dashboardCardStyleAvatarRingDesc": "The agent icon sits inside the status ring.",
 	"settings.dashboardCardStyleTitleBar": "Title bar",
-	"settings.dashboardCardStyleTitleBarDesc": "The tinted header shows the task number, priority and agent above a one- or two-line title.",
+	"settings.dashboardCardStyleTitleBarDesc": "The tinted header shows the task number and agent above a one- or two-line title.",
 	"settings.languageDesc": "Choose the language used throughout dev-3.0.",
 	"settings.categoryAppearance": "Appearance",
 	"settings.categoryAppearanceDesc": "Interface, theme, language, and display scale.",
