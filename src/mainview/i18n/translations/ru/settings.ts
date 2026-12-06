@@ -33,7 +33,7 @@ const settings = {
 	"settings.dashboardCardStyleAvatarRing": "Кольцо агента",
 	"settings.dashboardCardStyleAvatarRingDesc": "Значок агента внутри кольца статуса.",
 	"settings.dashboardCardStyleTitleBar": "Строка заголовка",
-	"settings.dashboardCardStyleTitleBarDesc": "В шапке цвета статуса видны номер задачи, приоритет и агент. Ниже — заголовок в одну или две строки.",
+	"settings.dashboardCardStyleTitleBarDesc": "В шапке цвета статуса видны номер задачи и агент. Ниже — заголовок в одну или две строки.",
 	"settings.languageDesc": "Выберите язык интерфейса dev-3.0.",
 	"settings.categoryAppearance": "Внешний вид",
 	"settings.categoryAppearanceDesc": "Интерфейс, тема, язык и масштаб отображения.",
